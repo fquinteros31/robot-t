@@ -1,0 +1,9 @@
+.system-status{background:#10221a;border:1px solid #294536;padding:16px 18px;border-radius:12px;margin-bottom:18px;color:#e8f7ee;font-size:14px}
+.system-status summary{font-weight:600;cursor:pointer}
+.system-status summary span{display:inline-block;color:#b0cbbc;font-weight:400;font-size:12px;margin-left:14px}
+.system-status dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:18px;margin:20px 0}
+.system-status dt,.system-status p{font-size:13px;line-height:1.5;color:#b0cbbc}
+.system-status dd{margin:4px 0 0;font-variant-numeric:tabular-nums}
+.system-status [role=alert]{color:#ffbf8f}
+.system-status button{margin:8px 8px 0 0}
+@media(max-width:660px){.system-status summary span{display:block;margin:8px 0 0}}

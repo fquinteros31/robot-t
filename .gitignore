@@ -1,0 +1,56 @@
+# Dependencias, compilación y resultados de pruebas
+node_modules/
+dist/
+coverage/
+.vite/
+.cache/
+test-results/
+playwright-report/
+playwright/.cache/
+blob-report/
+*.tsbuildinfo
+
+# Datos y artefactos de ejecución
+/data/
+/.logs/
+/logs/
+/backups/
+/backtest-history/
+*.log
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.bak
+*.dpapi
+
+# Configuración y credenciales locales
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+.npmrc
+.aws/
+.ssh/
+secrets/
+credentials/
+credentials.json
+secrets.json
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+.auth/
+
+# Archivos locales de herramientas y del sistema
+/.agents/
+/.codex/
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db

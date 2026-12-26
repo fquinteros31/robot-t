@@ -1,0 +1,300 @@
+import { diagnostics } from './diagnostics';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { Bot, Fill, Order, RobotPreset, SessionProbability } from '../shared/types';
+import { migrateLegacyConfig } from '../shared/config-migration';
+import { presetIdentity } from '../shared/robot-kind';
+import type { FixedLowCheckpoint, LowCache } from './low-history';
+import { ManualPnlLedger } from './manual-daily-pnl';
+import { ProtectionActivity } from './protection-activity';
+import { isProtectionSale, type ProtectionMovement } from '../shared/protection-activity';
+
+const positionOrders=(bot:Bot)=>[bot.firstEntryOrder,bot.entryOrder,bot.exitOrder,...(bot.exitOrderHistory??[])];
+
+export class PresetConflictError extends Error {
+  readonly code='PRESET_CONFLICT';
+  readonly status=409;
+  constructor(message:string){super(message);}
+}
+
+function presetRevision(preset:RobotPreset){
+  return typeof preset.revision==='number'&&Number.isInteger(preset.revision)&&preset.revision>=0?preset.revision:0;
+}
+
+export const CURRENT_ROBOT_CONFIG_VERSION=2;
+export const CURRENT_ROBOT_TYPE_VERSION=1;
+
+export class Store {
+  readonly db:DatabaseSync;
+  readonly manualPnl:ManualPnlLedger;
+  readonly protectionActivity:ProtectionActivity;
+  private liveCache?:{stamp:string;rows:Bot[]};
+  constructor(path:string) {
+    if(path!==':memory:') mkdirSync(dirname(path),{recursive:true});
+    this.db=new DatabaseSync(path);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS activation_operations(id TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS activation_operations_retention ON activation_operations(json_extract(receipt,'$.createdAt'))
+        WHERE digest NOT IN ('closed','retired');
+      CREATE TABLE IF NOT EXISTS bots(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS removed_bot_tracking(id TEXT PRIMARY KEY,data TEXT NOT NULL,removed_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS robot_presets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS orders(environment TEXT,client_id TEXT,data TEXT NOT NULL,PRIMARY KEY(environment,client_id));
+      CREATE TABLE IF NOT EXISTS fills(environment TEXT,symbol TEXT,trade_id INTEGER,data TEXT NOT NULL,PRIMARY KEY(environment,symbol,trade_id));
+      CREATE INDEX IF NOT EXISTS fills_by_order ON fills(environment,symbol,json_extract(data,'$.orderId'));
+      CREATE TABLE IF NOT EXISTS confirmed_buy_reports(environment TEXT,client_id TEXT,data TEXT NOT NULL,PRIMARY KEY(environment,client_id));
+      CREATE TABLE IF NOT EXISTS market_low_candles(environment TEXT NOT NULL,step INTEGER NOT NULL,symbol TEXT NOT NULL,open_time INTEGER NOT NULL,low TEXT NOT NULL,PRIMARY KEY(environment,step,symbol,open_time));
+      CREATE INDEX IF NOT EXISTS market_low_retention ON market_low_candles(environment,step,open_time);
+      CREATE TABLE IF NOT EXISTS market_fixed_lows(environment TEXT NOT NULL,symbol TEXT NOT NULL,start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,low TEXT NOT NULL,PRIMARY KEY(environment,symbol,start_time));
+      CREATE TABLE IF NOT EXISTS trades(bot_id TEXT PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,bot_id TEXT,kind TEXT NOT NULL,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS demo_orders(client_id TEXT PRIMARY KEY,data TEXT NOT NULL,params TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS demo_fills(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_probabilities(moneda TEXT NOT NULL,fecha_sesion TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(moneda,fecha_sesion));
+      CREATE TABLE IF NOT EXISTS probability_history(moneda TEXT NOT NULL,fecha_sesion TEXT NOT NULL,calculated_at TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(moneda,fecha_sesion,calculated_at));
+      CREATE TABLE IF NOT EXISTS bot_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO bot_revision VALUES(1,0);
+      CREATE TRIGGER IF NOT EXISTS bots_revision_insert AFTER INSERT ON bots BEGIN UPDATE bot_revision SET revision=revision+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS bots_revision_update AFTER UPDATE ON bots BEGIN UPDATE bot_revision SET revision=revision+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS bots_revision_delete AFTER DELETE ON bots BEGIN UPDATE bot_revision SET revision=revision+1 WHERE id=1; END;
+      CREATE INDEX IF NOT EXISTS bots_live ON bots(id) WHERE json_extract(data,'$.status') NOT IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED');
+      CREATE INDEX IF NOT EXISTS bots_by_preset ON bots(json_extract(data,'$.presetId'));
+      CREATE INDEX IF NOT EXISTS bots_second_opportunity ON bots(id) WHERE json_extract(data,'$.secondOpportunityPending')=1;
+    `);
+    this.manualPnl=new ManualPnlLedger(this.db);
+    this.protectionActivity=new ProtectionActivity(this.db);
+    const configVersion=this.get<number>('robot_config_version')??0;
+    const typeVersion=this.get<number>('robot_type_version')??0;
+    if(configVersion>CURRENT_ROBOT_CONFIG_VERSION||typeVersion>CURRENT_ROBOT_TYPE_VERSION){
+      this.db.close();
+      throw new Error(`La base de datos usa una versión de esquema más nueva (${configVersion}/${typeVersion}) que esta aplicación (${CURRENT_ROBOT_CONFIG_VERSION}/${CURRENT_ROBOT_TYPE_VERSION}).`);
+    }
+    if(configVersion<CURRENT_ROBOT_CONFIG_VERSION){
+      const presets=this.presets(),bots=this.bots();
+      if(path!==':memory:'&&(presets.length||bots.length))this.db.prepare('VACUUM INTO ?').run(`${path}.before-drop-v2-${Date.now()}.bak`);
+      this.transaction(()=>{
+        for(const table of ['robot_presets','bots','trades']){
+          const update=this.db.prepare(`UPDATE ${table} SET data=? WHERE ${table==='trades'?'bot_id':'id'}=?`);
+          for(const row of this.db.prepare(`SELECT * FROM ${table}`).all()){
+            const record=JSON.parse(String(row.data));record.config=migrateLegacyConfig(record.config);
+            if(table==='bots'||table==='trades'){
+              record.cancellationReferencePrice??=record.pursuitUsed?undefined:record.entryReferencePrice;
+              record.generalStartedAt??=record.startedAt;
+              // An outstanding cancellation under the former deadline must not launch a pursuit.
+              if(record.pursuitCancelRequested)record.entryCancelReason='deadline';
+            }
+            update.run(JSON.stringify(record),row[table==='trades'?'bot_id':'id']);
+          }
+        }
+        this.set('robot_config_version',2);if(presets.length||bots.length)this.event(null,'ROBOT_CONFIGURATIONS_MIGRATED_DROP_V2');
+      });
+    }
+    if(typeVersion<CURRENT_ROBOT_TYPE_VERSION){
+      const repeats=this.presets().filter(p=>p.config.loop);
+      if(path!==':memory:'&&repeats.length)this.db.prepare('VACUUM INTO ?').run(`${path}.before-repeat-types-${Date.now()}.bak`);
+      this.transaction(()=>{
+        const presetUpdate=this.db.prepare('UPDATE robot_presets SET data=? WHERE id=?');
+        for(const preset of repeats){preset.identity=presetIdentity(preset.config);presetUpdate.run(JSON.stringify(preset),preset.id);}
+        const sessions=new Map<string,{id:string;buys:number;cycle:number}>(),runs=new Map<string,Bot>();
+        const botUpdate=this.db.prepare('UPDATE bots SET data=? WHERE id=?');
+        for(const bot of this.bots().filter(b=>b.config.loop).sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt))){
+          const key=`${bot.environment}|${bot.presetId??bot.id}|${bot.generalStartedAt??bot.startedAt??bot.id}`;
+          const session=sessions.get(key)??{id:bot.id,buys:0,cycle:0};sessions.set(key,session);
+          if(Number(bot.entryOrder?.executedQty??bot.buyQty??0)>0)session.buys++;
+          bot.loopSessionId=session.id;bot.loopIteration=++session.cycle;bot.loopBuyCount=session.buys;bot.loopPurchaseCounted=Number(bot.entryOrder?.executedQty??bot.buyQty??0)>0;
+          botUpdate.run(JSON.stringify(bot),bot.id);runs.set(bot.id,bot);
+        }
+        const tradeUpdate=this.db.prepare('UPDATE trades SET data=? WHERE bot_id=?');
+        for(const row of this.db.prepare('SELECT bot_id FROM trades').all()){const bot=runs.get(String(row.bot_id));if(bot)tradeUpdate.run(JSON.stringify(bot),bot.id);}
+        this.set('robot_type_version',1);if(repeats.length)this.event(null,'ROBOT_REPEAT_TYPES_MIGRATED');
+      });
+    }
+  }
+  get<T>(key:string):T|undefined { const row=this.db.prepare('SELECT value FROM settings WHERE key=?').get(key); return row?JSON.parse(String(row.value)) as T:undefined; }
+  marketLowCache(environment:string,step:number):LowCache{
+    let prunedAt=-Infinity;
+    const keep=step===1000?2:step===60_000?7:90;
+    const load=this.db.prepare('SELECT open_time,low FROM market_low_candles WHERE environment=? AND step=? AND symbol=? AND open_time>=? AND open_time<?');
+    const save=this.db.prepare('INSERT OR IGNORE INTO market_low_candles VALUES(?,?,?,?,?)');
+    const prune=this.db.prepare('DELETE FROM market_low_candles WHERE environment=? AND step=? AND open_time<?');
+    return {
+      load:(symbol,start,end)=>load.all(environment,step,symbol,start,end).map(row=>({time:Number(row.open_time),low:String(row.low)})),
+      save:(symbol,points,through)=>{
+        this.transaction(()=>{
+          for(const point of points)save.run(environment,step,symbol,point.time,point.low);
+          if(through-prunedAt>=6*60*60_000){
+            prune.run(environment,step,through-keep*86400_000);
+            prunedAt=through;
+          }
+        });
+      },
+    };
+  }
+  marketFixedLows(environment:string):FixedLowCheckpoint{
+    const load=this.db.prepare('SELECT end_time,low FROM market_fixed_lows WHERE environment=? AND symbol=? AND start_time=?');
+    const save=this.db.prepare(`INSERT INTO market_fixed_lows VALUES(?,?,?,?,?)
+      ON CONFLICT(environment,symbol,start_time) DO UPDATE SET end_time=excluded.end_time,low=excluded.low
+      WHERE excluded.end_time>market_fixed_lows.end_time`);
+    return {
+      load:(symbol,start)=>{const row=load.get(environment,symbol,start);return row?{end:Number(row.end_time),low:String(row.low)}:undefined;},
+      save:(symbol,start,end,low)=>{save.run(environment,symbol,start,end,low);},
+    };
+  }
+  set(key:string,value:unknown) { this.db.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').run(key,JSON.stringify(value)); }
+  remove(key:string) { this.db.prepare('DELETE FROM settings WHERE key=?').run(key); }
+  bots():Bot[] {return this.db.prepare('SELECT data FROM bots').all().map(r=>JSON.parse(String(r.data)) as Bot);}
+  private viewCache?:{revision:string;bots:Bot[]};
+  // Only for read-only projections. The engine always receives independent objects.
+  viewSnapshot(){
+    const revision=String(this.db.prepare('SELECT revision FROM bot_revision WHERE id=1').get()!.revision);
+    if(this.viewCache?.revision!==revision)this.viewCache={revision,bots:this.bots()};
+    return this.viewCache;
+  }
+  presetRuns(presetId:string){
+    return this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.presetId')=? ORDER BY rowid")
+      .all(presetId).map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  findBot(id:string):Bot|undefined{
+    const row=this.db.prepare('SELECT data FROM bots WHERE id=?').get(id);
+    return row?JSON.parse(String(row.data)) as Bot:undefined;
+  }
+  hasBot(id:string){return !!this.db.prepare('SELECT 1 FROM bots WHERE id=?').get(id);}
+  liveBots():Bot[]{
+    // Hot scheduling/priority checks must not parse years of completed history.
+    // Triggers track only bot changes, including external writes and rollbacks.
+    // A probability/settings update must not force a scan of all bot history.
+    const stamp=String(this.db.prepare('SELECT revision FROM bot_revision WHERE id=1').get()!.revision);
+    if(this.liveCache?.stamp!==stamp){
+      // Sort the small partial-index result instead of walking the entire table in rowid order.
+      const rows=this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.status') NOT IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED') ORDER BY +rowid").all().map(row=>JSON.parse(String(row.data)) as Bot);
+      this.liveCache={stamp,rows};
+    }
+    return structuredClone(this.liveCache.rows);
+  }
+  secondOpportunityBots():Bot[]{return this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.secondOpportunityPending')=1 ORDER BY rowid").all().map(row=>JSON.parse(String(row.data)) as Bot);}
+  bot(id:string):Bot {const row=this.db.prepare('SELECT data FROM bots WHERE id=?').get(id);if(!row)throw new Error('Robot no encontrado');return JSON.parse(String(row.data)) as Bot;}
+  buyTracking(environment:string,symbol:string,orderId:number,archived=false):Bot|undefined {
+    const table=archived?'removed_bot_tracking':'bots';
+    const row=this.db.prepare(`SELECT data FROM ${table} WHERE json_extract(data,'$.environment')=? AND json_extract(data,'$.config.symbol')=? AND json_extract(data,'$.entryOrder.orderId')=? ORDER BY rowid DESC LIMIT 1`).get(environment,symbol,orderId);
+    return row?JSON.parse(String(row.data)) as Bot:undefined;
+  }
+  claimedBuy(environment:string,symbol:string,orderId:number){
+    const condition="json_extract(data,'$.environment')=? AND json_extract(data,'$.config.symbol')=? AND json_extract(data,'$.entryOrder.orderId')=?";
+    return ['bots','removed_bot_tracking'].some(table=>!!this.db.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get(environment,symbol,orderId));
+  }
+  trackingRemoved(id:string){return !!this.db.prepare('SELECT 1 FROM removed_bot_tracking WHERE id=?').get(id);}
+  removeTracking(bot:Bot){this.transaction(()=>{
+    const at=Date.now();
+    this.db.prepare('INSERT INTO removed_bot_tracking(id,data,removed_at) VALUES(?,?,?)').run(bot.id,JSON.stringify(bot),new Date(at).toISOString());
+    if(bot.exitOrder)this.manualPnl.releaseSale(bot.environment,bot.exitOrder,at);
+    this.db.prepare('DELETE FROM bots WHERE id=?').run(bot.id);
+    this.event(bot.id,'STOPPED_ROBOT_TRACKING_REMOVED');
+  });}
+  presets():RobotPreset[] {return this.db.prepare('SELECT data FROM robot_presets').all().map(r=>JSON.parse(String(r.data)) as RobotPreset);}
+  preset(id:string):RobotPreset {const row=this.db.prepare('SELECT data FROM robot_presets WHERE id=?').get(id);if(!row)throw new Error('Configuración de robot no encontrada');return JSON.parse(String(row.data)) as RobotPreset;}
+  createPreset(preset:RobotPreset,kind='ROBOT_CONFIGURATION_SAVED',write?:()=>void):RobotPreset {
+    const normalized:RobotPreset={...preset,identity:presetIdentity(preset.config),revision:presetRevision(preset),updatedAt:new Date().toISOString()};
+    this.transaction(()=>{
+      if(this.db.prepare('SELECT 1 FROM robot_presets WHERE id=?').get(normalized.id))throw new PresetConflictError('Ya existe una configuración de robot con ese identificador');
+      if(this.presets().some(existing=>presetIdentity(existing.config)===normalized.identity))throw new PresetConflictError(`Ya existe el robot ${normalized.identity}`);
+      this.db.prepare('INSERT INTO robot_presets(id,data) VALUES(?,?)').run(normalized.id,JSON.stringify(normalized));
+      this.event(null,kind);write?.();
+    });
+    return normalized;
+  }
+  updatePreset(id:string,mutate:(fresh:RobotPreset)=>RobotPreset,options:{expectedRevision?:number;bumpRevision?:boolean;kind?:string;write?:()=>void}={}):RobotPreset {
+    return this.transaction(()=>{
+      const row=this.db.prepare('SELECT data FROM robot_presets WHERE id=?').get(id);
+      if(!row)throw new PresetConflictError('Configuración de robot no encontrada');
+      const fresh=JSON.parse(String(row.data)) as RobotPreset;
+      const currentRevision=presetRevision(fresh);
+      if(options.expectedRevision!==undefined&&options.expectedRevision!==currentRevision)throw new PresetConflictError('La configuración del robot cambió mientras se validaba. Recarga e inténtalo de nuevo.');
+      const next=mutate(fresh);
+      const identity=presetIdentity(next.config);
+      if(options.bumpRevision&&this.presets().some(existing=>existing.id!==id&&presetIdentity(existing.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);
+      const saved:RobotPreset={...next,id,identity,revision:options.bumpRevision?currentRevision+1:currentRevision,updatedAt:new Date().toISOString()};
+      const result=this.db.prepare('UPDATE robot_presets SET data=? WHERE id=?').run(JSON.stringify(saved),id);
+      if(result.changes!==1)throw new PresetConflictError('No se pudo actualizar la configuración del robot');
+      if(options.kind!==undefined)this.event(null,options.kind);
+      options.write?.();
+      return saved;
+    });
+  }
+  updatePresetState(id:string,mutate:(fresh:RobotPreset)=>RobotPreset,kind?:string,write?:()=>void):RobotPreset {
+    return this.updatePreset(id,mutate,{bumpRevision:false,kind,write});
+  }
+  savePreset(preset:RobotPreset,kind='ROBOT_CONFIGURATION_SAVED',write?:()=>void) {preset.identity=presetIdentity(preset.config);preset.updatedAt=new Date().toISOString();this.transaction(()=>{this.db.prepare('INSERT OR REPLACE INTO robot_presets VALUES(?,?)').run(preset.id,JSON.stringify(preset));this.event(null,kind);write?.();});}
+  savePresets(presets:RobotPreset[],kind='ROBOT_CONFIGURATIONS_IMPORTED') {const statement=this.db.prepare('INSERT OR REPLACE INTO robot_presets VALUES(?,?)');this.transaction(()=>{for(const preset of presets){preset.identity=presetIdentity(preset.config);preset.updatedAt=new Date().toISOString();statement.run(preset.id,JSON.stringify(preset));}this.event(null,kind);});}
+  deletePreset(id:string) {this.transaction(()=>{this.db.prepare('DELETE FROM robot_presets WHERE id=?').run(id);this.event(null,'ROBOT_CONFIGURATION_DELETED');});}
+  deletePresets(ids?:string[]) {this.transaction(()=>{if(ids){const statement=this.db.prepare('DELETE FROM robot_presets WHERE id=?');for(const id of ids)statement.run(id);}else this.db.prepare('DELETE FROM robot_presets').run();this.event(null,'ROBOT_CONFIGURATIONS_DELETED');});}
+  deleteHistory(id:string) {this.transaction(()=>{this.db.prepare('DELETE FROM trades WHERE bot_id=?').run(id);this.db.prepare('DELETE FROM events WHERE bot_id=?').run(id);this.db.prepare('DELETE FROM bots WHERE id=?').run(id);this.event(null,'ROBOT_HISTORY_DELETED');});}
+  deleteHistories(ids:string[]) {this.transaction(()=>{const trades=this.db.prepare('DELETE FROM trades WHERE bot_id=?'),events=this.db.prepare('DELETE FROM events WHERE bot_id=?'),bots=this.db.prepare('DELETE FROM bots WHERE id=?');for(const id of ids){trades.run(id);events.run(id);bots.run(id);}this.event(null,'CANCELLED_ROBOT_HISTORY_DELETED');});}
+  save(bot:Bot,kind?:string,setting?:{key:string;value:unknown},movements:ProtectionMovement[]=[]){
+    // An older network callback must not restore tracking explicitly removed by the user.
+    if(this.trackingRemoved(bot.id))return;
+    const previous=this.db.prepare('SELECT data FROM bots WHERE id=?').get(bot.id);
+    const prior=previous?JSON.parse(String(previous.data)) as Bot:undefined;
+    if(prior){if(prior.userStopRequested){bot.userStopRequested=true;bot.pursuitCancelRequested=false;if(prior.status==='CANCELLED'&&!prior.entrySubmitted&&!bot.entrySubmitted){bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=prior.finishedAt;bot.error=undefined;}}if(prior.generalCancelRequested)bot.generalCancelRequested=true;}
+    bot.updatedAt=new Date().toISOString();
+    this.transaction(()=>{
+      this.db.prepare('INSERT OR REPLACE INTO bots VALUES(?,?)').run(bot.id,JSON.stringify(bot));
+      if(bot.environment!=='demo')this.markManagedOrders(bot,prior);
+      if(setting)this.set(setting.key,setting.value);
+      if(kind)this.event(bot.id,kind);
+      const exit=bot.exitOrder,state=bot.stopProtection;
+      if(bot.config.stopProtection&&exit&&state){
+        if(kind==='STOP_PROTECTION_EXIT_CONFIRMED'&&state.applied>(prior?.stopProtection?.applied??-1)){
+          movements.push({kind:'tier',at:Date.parse(bot.exitConfirmedAt??bot.updatedAt),tier:state.applied+1,orderId:exit.orderId,
+            stopPrice:exit.stopPrice,trailingDelta:exit.trailingDelta,fallback:state.fallback});
+        }
+        if(kind==='SELL_FILLED_COMPLETED'&&prior?.status!=='COMPLETED'&&isProtectionSale(exit,state.fallback)){
+          movements.push({kind:'sale',at:Date.parse(bot.finishedAt??bot.updatedAt),orderId:exit.orderId,price:bot.averageSellPrice,
+            pnl:bot.realizedPnl,percent:bot.realizedPercent,feesComplete:bot.feesComplete,trailing:!!exit.trailingDelta,market:exit.type==='MARKET'});
+        }
+      }
+      this.protectionActivity.record(bot,movements);
+      if(bot.status==='COMPLETED')this.db.prepare('INSERT OR REPLACE INTO trades VALUES(?,?)').run(bot.id,JSON.stringify(bot));
+    });
+    if(kind||prior?.status!==bot.status||prior?.error!==bot.error)diagnostics.log(bot.error?'warn':'info','ROBOT_STATE',{kind,botId:bot.id,presetId:bot.presetId,environment:bot.environment,symbol:bot.config.symbol,previousStatus:prior?.status,status:bot.status,entrySubmitted:bot.entrySubmitted,entryOrderId:bot.entryOrder?.orderId,entryStatus:bot.entryOrder?.status,executedQty:bot.entryOrder?.executedQty,exitSubmitted:bot.exitSubmitted,exitOrderId:bot.exitOrder?.orderId,exitStatus:bot.exitOrder?.status,userStopRequested:bot.userStopRequested,generalCancelRequested:bot.generalCancelRequested,tradingDisabled:bot.tradingDisabled,loopBuyCount:bot.loopBuyCount,loopRestartAt:bot.loopRestartAt,error:bot.error});
+  }
+  markManagedOrders(bot:Bot,prior?:Bot){
+    const known=new Set(prior?positionOrders(prior).map(order=>order?.orderId):[]);
+    for(const order of positionOrders(bot))if(order&&!known.has(order.orderId))this.manualPnl.markManaged(bot.environment,order);
+  }
+  order(environment:string,order:Order) {this.db.prepare('INSERT OR REPLACE INTO orders VALUES(?,?,?)').run(environment,order.clientOrderId,JSON.stringify(order));}
+  fills(environment:string,symbol:string,fills:Fill[]) {const s=this.db.prepare('INSERT OR REPLACE INTO fills VALUES(?,?,?,?)');this.transaction(()=>{for(const fill of fills)s.run(environment,symbol,fill.id,JSON.stringify(fill));});}
+  orderFills(environment:string,symbol:string,orderId:number):Fill[]{
+    return this.db.prepare("SELECT data FROM fills WHERE environment=? AND symbol=? AND json_extract(data,'$.orderId')=?").all(environment,symbol,orderId).map(row=>JSON.parse(String(row.data)) as Fill);
+  }
+  confirmBuyReport(environment:string,order:Order){
+    this.db.prepare('INSERT OR IGNORE INTO confirmed_buy_reports VALUES(?,?,?)').run(environment,order.clientOrderId,JSON.stringify(order));
+  }
+  buyReport(environment:string,clientId:string):Order|undefined{
+    const row=this.db.prepare('SELECT data FROM confirmed_buy_reports WHERE environment=? AND client_id=?').get(environment,clientId);
+    return row?JSON.parse(String(row.data)) as Order:undefined;
+  }
+  event(botId:string|null,kind:string) {this.db.prepare('INSERT INTO events(bot_id,kind,created_at) VALUES(?,?,?)').run(botId,kind,new Date().toISOString());diagnostics.log('info','ROBOT_EVENT',{botId,kind});}
+  events() {return this.db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT 100').all();}
+  transaction<T>(fn:()=>T):T {this.db.exec('BEGIN IMMEDIATE');try{const v=fn();this.db.exec('COMMIT');return v;}catch(e){this.db.exec('ROLLBACK');this.viewCache=undefined;this.liveCache=undefined;throw e;}}
+  close(){this.db.close();}
+  probability(symbol:string,day:string):SessionProbability|undefined {const row=this.db.prepare('SELECT data FROM session_probabilities WHERE moneda=? AND fecha_sesion=?').get(symbol,day);return row?JSON.parse(String(row.data)):undefined;}
+  saveProbability(value:SessionProbability){
+    this.transaction(()=>{
+      const previous=this.probability(value.moneda,value.fecha_sesion);
+      const at=Date.parse(value.calculatedAt);
+      if(previous&&((!previous.provisional&&value.provisional)||Date.parse(previous.calculatedAt)>at))return;
+      const data=JSON.stringify(value);
+      // Keep minute precision for the panel. Archive each score change and one sample per quarter hour.
+      const bucket=(time:number)=>Math.floor(time/900_000);
+      if(!value.provisional||!previous||previous.probabilidad!==value.probabilidad||
+          bucket(at)!==bucket(Date.parse(previous.calculatedAt))){
+        this.db.prepare('INSERT OR REPLACE INTO probability_history VALUES(?,?,?,?)')
+          .run(value.moneda,value.fecha_sesion,value.calculatedAt,data);
+      }
+      this.db.prepare('INSERT OR REPLACE INTO session_probabilities VALUES(?,?,?)')
+        .run(value.moneda,value.fecha_sesion,data);
+    });
+  }
+}

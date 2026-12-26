@@ -1,0 +1,53 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Bot } from '../shared/types';
+import { START_GRACE_MS } from '../shared/schedule';
+
+export const PRIORITY_LEAD_MS=30_000;
+export interface TradingPriority {paused:boolean;reason?:string;}
+export class BackgroundPausedError extends Error {
+  constructor(){super('Consulta secundaria pausada para priorizar el inicio y la protección de los robots. Se reanudará automáticamente.');}
+}
+export function tradingPriority(bots:Bot[],now:number,busy=false):TradingPriority{
+  if(busy)return {paused:true,reason:'Validando o enviando una entrada de robot'};
+  for(const bot of bots){
+    if(bot.stopProtection?.pending&&now-Date.parse(bot.stopProtection.pending.sentAt)<60_000)return {paused:true,reason:'Confirmando un cambio de protección en '+bot.config.symbol};
+    const due=Date.parse(bot.scheduledAt??'');
+    if(bot.status==='SCHEDULED'&&!bot.userStopRequested&&now>=due-PRIORITY_LEAD_MS&&now<=due+START_GRACE_MS)return {paused:true,reason:`Inicio programado de ${bot.config.symbol}`};
+    if(bot.status==='WAITING_START'&&!bot.config.nearLow&&!bot.userStopRequested&&now>=Date.parse(bot.entrySendAfter??'')-PRIORITY_LEAD_MS)return {paused:true,reason:`Envío diferido de ${bot.config.symbol}`};
+    if(['CREATING','ENTRY_FILLED','EXIT_CREATING'].includes(bot.status))return {paused:true,reason:`Confirmando la entrada o la protección de ${bot.config.symbol}`};
+    if(!['COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED'].includes(bot.status)&&!bot.tradingDisabled&&(!!bot.buyCost||bot.entryOrder?.status==='FILLED'))return {paused:true,reason:`Protegiendo la compra confirmada de ${bot.config.symbol}`};
+    if(bot.status==='ERROR'&&bot.entrySubmitted&&!bot.entryOrder&&!bot.buyCost)return {paused:true,reason:`Verificando una entrada sin confirmación de ${bot.config.symbol}`};
+  }
+  return {paused:false};
+}
+export interface MaintenanceContext {
+  busy?:boolean;
+  runningJobs?:number;
+  pendingCancellations?:number;
+  activeWork?:number;
+}
+export function maintenanceSafety(bots:Bot[],now:number,context:MaintenanceContext={}):TradingPriority{
+  if((context.activeWork??0)>0)return {paused:true,reason:'Hay operaciones del motor en curso'};
+  if((context.runningJobs??0)>0)return {paused:true,reason:'Hay activaciones de la cola en ejecución'};
+  if((context.pendingCancellations??0)>0)return {paused:true,reason:'Hay cancelaciones pendientes de confirmar'};
+  for(const bot of bots){
+    if(bot.stopProtection?.pending)return {paused:true,reason:'Confirmando un cambio de protección en '+bot.config.symbol};
+    if(bot.stopProtection?.recovering)return {paused:true,reason:'Recuperando la protección de '+bot.config.symbol};
+    const terminal=['COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED'].includes(bot.status);
+    if(!terminal&&bot.userStopRequested&&!bot.tradingDisabled)return {paused:true,reason:'Detención pendiente de confirmar en '+bot.config.symbol};
+    if(!terminal&&bot.entrySubmitted&&!bot.entryOrder&&!bot.buyCost)return {paused:true,reason:'Verificando una entrada sin confirmación de '+bot.config.symbol};
+  }
+  return tradingPriority(bots,now,context.busy);
+}
+export class BackgroundGate {
+  private shutdown=new AbortController();
+  private previous?:boolean;
+  constructor(private state:()=>TradingPriority,private pollMs=100,private onChange:(state:TradingPriority)=>void=()=>{}){}
+  allowed=()=>{const state=this.state();if(state.paused!==this.previous){this.previous=state.paused;this.onChange(state);}return !state.paused;};
+  wait=async(signal?:AbortSignal)=>{
+    const cancellation=signal?AbortSignal.any([signal,this.shutdown.signal]):this.shutdown.signal;
+    cancellation.throwIfAborted();
+    while(!this.allowed()){await delay(this.pollMs,undefined,{signal:cancellation});cancellation.throwIfAborted();}
+  };
+  stop(){this.shutdown.abort();}
+}
