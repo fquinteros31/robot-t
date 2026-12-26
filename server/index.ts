@@ -1,4 +1,4 @@
-﻿import { resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { Binance } from './binance';
 import { diagnostics } from './diagnostics';
 import { Runtime } from './runtime';
@@ -13,12 +13,15 @@ process.on('uncaughtExceptionMonitor',(error,origin)=>diagnostics.emergency(`PRO
 
 async function main(){
   let vault:Vault|undefined;
-  const openVault=()=>vault??=new Vault(directory);
+  const openVault=(allowCreate=true)=>vault??=new Vault(directory,{allowCreate});
   const service=await startService({
     port,
     openStore:()=>new Store(resolve(directory,'spot.sqlite')),
-    createRuntime:store=>new Runtime(store,openVault()),
-    openTelegramVault:openVault,
+    createRuntime:store=>{
+      const hasEncryptedProfiles=Boolean(store.get('credentials')||store.get('credentials-real')||store.get('credentials-testnet'));
+      return new Runtime(store,openVault(!hasEncryptedProfiles));
+    },
+    openTelegramVault:()=>openVault(true),
     credentialGateway:credentials=>new Binance(credentials),
     backupDirectory:directory,
     historyDirectory:resolve(directory,'backtest-history'),

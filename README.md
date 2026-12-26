@@ -391,6 +391,17 @@ Después espera una respuesta de la API. Conserva los datos y no cierra aplicaci
 ajenas. Se mantiene el bloqueo de reinicios durante fases críticas de ejecución.
 `-SkipBuild` reutiliza la compilación disponible; si el modo desarrollo sigue activo en el puerto 3002, usa `-ReplaceDevelopment` para sustituirlo.
 
+## Restauración supervisada de respaldos
+
+1. Detén el servicio de forma coordinada con `.\scripts\stop.ps1` (espera que no haya operaciones críticas ni cierres pendientes).
+2. Conserva una copia completa de la carpeta `data/` actual (`spot.sqlite`, `-wal`, `-shm` y `master.dpapi`/`master.key`) en un lugar aparte. Nunca mezcles archivos `-wal`/`-shm` de generaciones distintas ni borres la clave original si existen perfiles cifrados.
+3. Verifica la copia elegida en modo solo lectura con `verifyBackupCopy(ruta)` (`server/backup-verifier.ts`): revisa `quick_check`, versión de esquema, JSON, recuentos y esperas huérfanas sin tocar la base viva ni exponer credenciales.
+4. Restaura en una carpeta de trabajo limpia con su clave correspondiente y revisa en el panel cualquier orden que haya podido cambiar en Binance después de la fecha del respaldo antes de habilitar nuevas entradas. Una reversión de código no revierte órdenes externas.
+
+## Límite de confianza local
+
+La cookie de sesión y el token CSRF se comparten por proceso en loopback (`127.0.0.1`) y no distinguen usuarios de Windows. No expongas la aplicación en LAN. Mantén `data/` y `.logs/` fuera de `public/` y nunca uses enlaces simbólicos hacia datos privados.
+
 El supervisor sirve la interfaz compilada directamente incluso mientras la API se
 recupera. Los fallos de la API siguen mostrándose en las lecturas; no se repiten
 automáticamente las acciones de compra o activación. Diagnóstico en `.logs/stable.log`

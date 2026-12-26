@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BinanceRateLimitCoordinator, collectVerifiedOrderFills, parseRetryAfterMs } from '../server/binance-rate-limit';
+import { BinanceRateLimitCoordinator, collectVerifiedOrderFills, parseRetryAfterMs, publicRateLimitedFetch } from '../server/binance-rate-limit';
 import type { Fill } from '../shared/types';
 
 const fill=(id:number,orderId=10):Fill=>({
@@ -63,4 +63,24 @@ test('collectVerifiedOrderFills rejects foreign order IDs, unsafe IDs, and stall
     ()=>collectVerifiedOrderFills(10,async()=>Array.from({length:1000},(_,i)=>fill(i+1))),
     /no avanzó/,
   );
+});
+
+test('publicRateLimitedFetch shares 429/418 pauses and blocks subsequent calls without hitting fetch',async()=>{
+  let now=10_000,calls=0;
+  const limiter=new BinanceRateLimitCoordinator(()=>now);
+  const fetcher:typeof fetch=async()=>{
+    calls++;
+    return new Response('{}',{status:429,headers:{'retry-after':'15'}});
+  };
+  const first=await publicRateLimitedFetch(fetcher,'https://data-api.binance.vision/api/v3/klines',{},'public:data-api.binance.vision',limiter);
+  assert.equal(first.status,429);
+  assert.equal(calls,1);
+  await assert.rejects(
+    ()=>publicRateLimitedFetch(fetcher,'https://data-api.binance.vision/api/v3/klines',{},'public:data-api.binance.vision',limiter),
+    /pausadas por límite/,
+  );
+  assert.equal(calls,1,'must not issue outbound fetch during pause');
+  now+=16_000;
+  await publicRateLimitedFetch(fetcher,'https://data-api.binance.vision/api/v3/klines',{},'public:data-api.binance.vision',limiter);
+  assert.equal(calls,2);
 });

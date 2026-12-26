@@ -3,7 +3,12 @@ $ErrorActionPreference = 'Stop'
 $project = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 . (Join-Path $PSScriptRoot 'process-identity.ps1')
 Push-Location -LiteralPath $project
+$lockName = New-SpotProjectLockName -Project $project
+$mutex = New-Object System.Threading.Mutex($false, $lockName)
+$hasLock = $false
 try {
+    try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    if (!$hasLock) { throw 'Otro inicio estable de este proyecto ya está en curso. Espera a que termine.' }
     $candidate = Join-Path $project '.logs\stable-candidate'
     if (!$SkipBuild) {
         $before = (& node --no-warnings --import tsx scripts/check-critical-window.mjs | ConvertFrom-Json)
@@ -16,7 +21,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Fallo la compilacion. El servicio sigue intacto.' }
     }
     $buildPath = if ($SkipBuild) { Join-Path $project 'dist' } else { $candidate }
-    if (!(Test-Path -LiteralPath (Join-Path $buildPath 'index.html'))) { throw 'Falta la version compilada.' }
+    $artifacts = Test-SpotBuildArtifacts -BuildPath $buildPath
+    if (!$SkipBuild) { [void](Write-SpotReleaseManifest -BuildPath $buildPath -Artifacts $artifacts) }
     $critical = (& node --no-warnings --import tsx scripts/check-critical-window.mjs | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or $null -eq $critical) { throw 'No se pudo comprobar el estado del motor.' }
     if ($critical.paused) { throw "No se reinicia durante una fase crítica: $($critical.reason)" }
@@ -71,7 +77,12 @@ try {
         $finalCheck = (& node --no-warnings --import tsx scripts/check-critical-window.mjs --live | ConvertFrom-Json)
         if ($LASTEXITCODE -ne 0 -or $null -eq $finalCheck -or $finalCheck.paused) { throw 'Reinicio aplazado. Motor ocupado o sin respuesta.' }
     }
-    if (!$SkipBuild) { Copy-Item -LiteralPath (Join-Path $candidate 'index.html') -Destination $dist -Force }
+    if (!$SkipBuild) {
+        $prevIndex = Join-Path $dist 'index.html'
+        if (Test-Path -LiteralPath $prevIndex) { Copy-Item -LiteralPath $prevIndex -Destination (Join-Path $dist 'index.html.prev') -Force }
+        Copy-Item -LiteralPath (Join-Path $candidate 'index.html') -Destination $prevIndex -Force
+        Copy-Item -LiteralPath (Join-Path $candidate 'release-manifest.json') -Destination (Join-Path $dist 'release-manifest.json') -Force
+    }
     foreach ($supervisor in $supervisors) { Stop-Process -Id $supervisor.ProcessId -ErrorAction SilentlyContinue }
     foreach ($watchParent in ($parents | Sort-Object ProcessId -Unique)) { Stop-Process -Id $watchParent.ProcessId -ErrorAction SilentlyContinue }
     foreach ($owner in (@($owned) + @($projectNodes) | Sort-Object ProcessId -Unique)) { Stop-Process -Id $owner.ProcessId -ErrorAction SilentlyContinue }
@@ -93,11 +104,18 @@ try {
         try {
             $probe = Invoke-RestMethod -Uri 'http://127.0.0.1:3002/api/session' -SessionVariable spotSession -TimeoutSec 2
             $health = Invoke-RestMethod -Uri 'http://127.0.0.1:3002/api/health' -WebSession $spotSession -TimeoutSec 2
-            if ($probe.csrf -and $health.ok -and $health.mode -eq 'stable') { $ready = $true; break }
+            $procInfoPath = Join-Path $logDirectory 'processes.json'
+            $expectedApiPid = if (Test-Path -LiteralPath $procInfoPath) { [int]((Get-Content -LiteralPath $procInfoPath | ConvertFrom-Json).apiPid) } else { 0 }
+            $pidOk = $expectedApiPid -le 0 -or [int]$health.pid -eq $expectedApiPid
+            if ($probe.csrf -and $health.ok -and $health.mode -eq 'stable' -and $pidOk) { $ready = $true; break }
         } catch {}
         if ($service.HasExited) { throw 'El supervisor se detuvo. Revisa .logs/stable.err.log.' }
         Start-Sleep -Milliseconds 300
     } while ((Get-Date) -lt $readyLimit)
     if (!$ready) { throw "La API no respondio en $ReadyTimeoutSeconds segundos. Revisa .logs/api.err.log y .logs/stable.log." }
     Write-Output "Spot estable: http://127.0.0.1:3002 · supervisor $($service.Id). No observa cambios de archivos."
-} finally { Pop-Location }
+} finally {
+    if ($hasLock) { try { $mutex.ReleaseMutex() } catch {} }
+    $mutex.Dispose()
+    Pop-Location
+}

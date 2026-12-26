@@ -2,7 +2,7 @@ import express from 'express';
 import { createServer, request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { mkdir, writeFile, rename, appendFile } from 'node:fs/promises';
+import { mkdir, writeFile, rename, appendFile, stat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
@@ -32,8 +32,14 @@ function isBlockedStaticPath(rawUrl){
  return /(^|\/)(data|\.logs|\.env[^/]*|\.git)(\/|$)/i.test(pathname)||/\.(sqlite[^/]*|dpapi|bak|pem|crt|tmp)$/i.test(pathname);
 }
 
+const MAX_SUPERVISOR_LOG_BYTES=10*1024*1024;
+async function rotateIfLarge(file){
+ try{const info=await stat(file);if(info.size>=MAX_SUPERVISOR_LOG_BYTES)await rename(file,file+'.1');}catch{}
+}
+
 export async function startStable({project=resolve(dirname(fileURLToPath(import.meta.url)),'..'),port=3002,apiPort=4002,entry=resolve(project,'server/index.ts'),retryMs=1000,record=true}={}){
  const logs=resolve(project,'.logs');await mkdir(logs,{recursive:true});
+ for(const name of ['api.log','api.err.log','stable.log'])await rotateIfLarge(resolve(logs,name));
  const stdout=createWriteStream(resolve(logs,'api.log'),{flags:'a'}),stderr=createWriteStream(resolve(logs,'api.err.log'),{flags:'a'});
  const upstreamAgent=loopbackAgent({maxSockets:48,maxFreeSockets:12});
  const controlToken=randomBytes(24).toString('hex');

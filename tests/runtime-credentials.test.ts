@@ -99,3 +99,31 @@ test('replacing credentials creates a fresh Engine so balance cache never leaks 
     assert.equal(engineB.dashboardSnapshot().usdtTotal,'42');
   }finally{runtime.stop();store.close();}
 });
+
+test('an unresolved balance read from account A never overwrites account B after rotation',async()=>{
+  const store=new Store(':memory:');
+  store.set('credentials-testnet',vault.encrypt(original));
+  let releaseA!:()=>void;
+  const gateA=new Promise<void>(resolve=>{releaseA=resolve;});
+  const runtime=new Runtime(store,vault,credentials=>{
+    const demo=new Demo(store);
+    return {environment:credentials.environment,streamStatus:'fixture',start:()=>{},stop:()=>{},
+      account:async()=>{
+        if(credentials.apiKey===original.apiKey){await gateA;return {canTrade:true,accountType:'SPOT',permissions:['SPOT'],balances:[{asset:'USDT',free:'1000',locked:'0'}]};}
+        return {canTrade:true,accountType:'SPOT',permissions:['SPOT'],balances:[{asset:'USDT',free:'42',locked:'0'}]};
+      },
+      symbols:demo.symbols.bind(demo),ticker:demo.ticker.bind(demo),order:demo.order.bind(demo),
+      place:async()=>{assert.fail('no orders');},cancel:demo.cancel.bind(demo),fills:demo.fills.bind(demo)} satisfies Gateway;
+  });
+  try{
+    const engineA=runtime.get('testnet');
+    engineA.dashboardSnapshot();
+    await runtime.save(replacement);
+    const engineB=runtime.get('testnet');
+    assert.equal(engineB.dashboardSnapshot().usdtTotal,undefined);
+    releaseA();
+    await new Promise(resolve=>setImmediate(resolve));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(engineB.dashboardSnapshot().usdtTotal,'42');
+  }finally{releaseA();runtime.stop();store.close();}
+});

@@ -50,6 +50,24 @@ export class BinanceRateLimitCoordinator {
 
 export const defaultRateLimitCoordinator=new BinanceRateLimitCoordinator();
 
+export async function publicRateLimitedFetch(
+  request:typeof fetch,
+  url:string,
+  init:RequestInit,
+  scope='public:data-api.binance.vision',
+  limiter:BinanceRateLimitCoordinator=defaultRateLimitCoordinator,
+):Promise<Response>{
+  const waitMs=limiter.remainingMs(scope);
+  if(waitMs>0){
+    throw new Error(`Consultas públicas pausadas por límite de Binance (${Math.ceil(waitMs/1000)} s).`);
+  }
+  const response=await request(url,init);
+  if(response.status===429||response.status===418){
+    limiter.recordThrottle(scope,response.headers.get('retry-after'));
+  }
+  return response;
+}
+
 export async function collectVerifiedOrderFills(
   orderId:number,
   loadPage:(fromId?:string)=>Promise<Fill[]>,

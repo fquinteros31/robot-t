@@ -42,3 +42,50 @@ function Request-SpotServiceDrain {
   $headers = @{ 'x-spot-control-token' = $ControlToken }
   return Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -TimeoutSec 10
 }
+
+function Test-SpotBuildArtifacts {
+  param([Parameter(Mandatory)][string]$BuildPath)
+  $indexPath = Join-Path $BuildPath 'index.html'
+  if (!(Test-Path -LiteralPath $indexPath)) { throw "Falta index.html en $BuildPath" }
+  $html = Get-Content -LiteralPath $indexPath -Raw
+  $matches = [regex]::Matches($html, '(?:src|href)=["'']/(assets/[^"''?#]+)')
+  $assets = @()
+  foreach ($m in $matches) {
+    $rel = $m.Groups[1].Value
+    $assetPath = Join-Path $BuildPath ($rel.Replace('/', '\'))
+    if (!(Test-Path -LiteralPath $assetPath)) {
+      throw "Falta el recurso referenciado por index.html: $rel"
+    }
+    $assets += $rel
+  }
+  return @{
+    indexHash = (Get-FileHash -LiteralPath $indexPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    assets = ($assets | Sort-Object -Unique)
+  }
+}
+
+function Write-SpotReleaseManifest {
+  param(
+    [Parameter(Mandatory)][string]$BuildPath,
+    [Parameter(Mandatory)][hashtable]$Artifacts
+  )
+  $nodeVersion = (& node --version).Trim()
+  $manifest = @{
+    builtAt = [DateTimeOffset]::UtcNow.ToString('o')
+    nodeVersion = $nodeVersion
+    indexHash = $Artifacts.indexHash
+    assets = $Artifacts.assets
+  }
+  $target = Join-Path $BuildPath 'release-manifest.json'
+  $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $target -Encoding UTF8
+  return $manifest
+}
+
+function New-SpotProjectLockName {
+  param([Parameter(Mandatory)][string]$Project)
+  $norm = Get-SpotNormalizedPath -Path $Project
+  $bytes = [Text.Encoding]::UTF8.GetBytes($norm)
+  $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+  $hex = ($hash | ForEach-Object { $_.ToString('x2') }) -join ''
+  return "Local\spot-robots-start-$($hex.Substring(0, 16))"
+}

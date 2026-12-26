@@ -7,6 +7,7 @@ import type { EntryStrategy, BacktestDay, BacktestEvent, BacktestPoint, Backtest
 import { effectiveEntryConfig } from '../shared/config-migration';
 import { chileToUtc } from '../shared/schedule';
 import { maxBacktestEnd } from '../shared/backtest-range';
+import { publicRateLimitedFetch } from './binance-rate-limit';
 import { BacktestHistoryCache, completeHistory, historyCacheFor, type HistorySession } from './backtest-history-cache';
 import { chileLocal } from '../shared/schedule';
 
@@ -33,7 +34,7 @@ async function downloadCandles(symbol:string,interval:BacktestPrecision,start:nu
     signal?.throwIfAborted();
     await waitForBackground(signal);
     const query=new URLSearchParams({symbol,interval,startTime:String(cursor),endTime:String(end-1),limit:'1000'});
-    let response:Response;try{const timeout=AbortSignal.timeout(15_000);response=await requestHistory(`${DATA_URL}?${query}`,{signal:signal?AbortSignal.any([signal,timeout]):timeout});}catch{signal?.throwIfAborted();throw new Error('No se pudo descargar el historial público de Binance. Revisa tu conexión e inténtalo nuevamente.');}
+    let response:Response;try{const timeout=AbortSignal.timeout(15_000);response=await publicRateLimitedFetch(requestHistory,`${DATA_URL}?${query}`,{signal:signal?AbortSignal.any([signal,timeout]):timeout});}catch(error){signal?.throwIfAborted();if(error instanceof Error&&error.message.includes('pausadas por límite'))throw error;throw new Error('No se pudo descargar el historial público de Binance. Revisa tu conexión e inténtalo nuevamente.');}
     const data=await response.json().catch(()=>undefined) as KlineRow[]|{msg?:string}|undefined;
     if(!response.ok||!Array.isArray(data))throw new Error(typeof data==='object'&&data&&'msg' in data&&data.msg?`Binance: ${data.msg}`:'Binance no entregó datos históricos válidos');
     const batch=data.map(candle).filter(row=>row.time>=start&&row.time<end&&[row.open,row.high,row.low,row.close].every(Number.isFinite));rows.push(...batch);

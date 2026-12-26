@@ -4,6 +4,7 @@ import {loadBStockHistory} from './bstocks-history';
 import { chileLocal, chileToUtc } from '../shared/schedule';
 import { MARKET_SESSION_CLOSE } from '../shared/market-session';
 import { shiftDay, calculateProbability } from './probability';
+import { publicRateLimitedFetch } from './binance-rate-limit';
 import { BackgroundPausedError } from './trading-priority';
 
 type Candle=[number,string,string,string,string,string,number,...unknown[]];
@@ -74,7 +75,7 @@ export class BStocksReader {
   }
   private async json(path:string){
     if(!this.allowed())throw new BackgroundPausedError();
-    const response=await this.request(path,{signal:AbortSignal.timeout(12000)});
+    const response=await publicRateLimitedFetch(this.request,path,{signal:AbortSignal.timeout(12000)});
     if(!response.ok)throw new Error(`Binance HTTP ${response.status}`);
     return response.json();
   }

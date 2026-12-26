@@ -35,7 +35,10 @@ export function useActivations(refresh:()=>Promise<void>){
       const result=await api<ActivationJob[]>('/activations');
       reserved.current=new Set([...result.filter(activationPending).map(j=>j.presetId),...submitting.current]);
       setJobs(previous=>[...result,...previous.filter(j=>j.id.startsWith('pending-')&&submitting.current.has(j.presetId)&&!result.some(r=>r.presetId===j.presetId&&activationPending(r)))]);
-    }catch{/* Keep accepted jobs visible while the connection recovers. */}finally{loading.current=false;}
+      setError(previous=>previous==='No se pudo actualizar la cola de activaciones. Se muestran los últimos datos.'?'':previous);
+    }catch{
+      setError(previous=>previous||'No se pudo actualizar la cola de activaciones. Se muestran los últimos datos.');
+    }finally{loading.current=false;}
   },[]);
   const pollingReceipts=useRef(false);
   const readReceipts=useCallback(async()=>{

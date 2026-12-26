@@ -2,6 +2,7 @@ import Decimal from 'decimal.js';
 import { chileLocal, chileToUtc } from '../shared/schedule';
 import type { ProbabilityClassification, SessionProbability } from '../shared/types';
 import type { Store } from './store';
+import { publicRateLimitedFetch } from './binance-rate-limit';
 import { BackgroundPausedError } from './trading-priority';
 
 export function shiftDay(day:string,offset:number){const date=new Date(`${day}T12:00:00Z`);date.setUTCDate(date.getUTCDate()+offset);return date.toISOString().slice(0,10);}
@@ -41,7 +42,7 @@ export class ProbabilityReader {
       if(cache.has(cursor)){cursor+=1_800_000;continue;}
       if(!this.canRead())throw new BackgroundPausedError();
       const query=new URLSearchParams({symbol,interval:'30m',startTime:String(cursor),endTime:String(end-1),limit:'1000'});
-      const response=await this.request(`https://data-api.binance.vision/api/v3/klines?${query}`,{signal:AbortSignal.timeout(12_000)});
+      const response=await publicRateLimitedFetch(this.request,`https://data-api.binance.vision/api/v3/klines?${query}`,{signal:AbortSignal.timeout(12_000)});
       const data=await response.json() as Kline[]|{msg?:string};
       if(!response.ok||!Array.isArray(data))throw new Error(`Historial Binance no disponible${!Array.isArray(data)&&data.msg?`: ${data.msg}`:''}`);
       if(!data.length)break;
@@ -58,7 +59,7 @@ export class ProbabilityReader {
     if(halfHourCutoff<cutoff){
       if(!this.canRead())throw new BackgroundPausedError();
       const query=new URLSearchParams({symbol,interval:'1m',startTime:String(halfHourCutoff),endTime:String(cutoff-1),limit:'30'});
-      const response=await this.request(`https://data-api.binance.vision/api/v3/klines?${query}`,{signal:AbortSignal.timeout(12_000)});
+      const response=await publicRateLimitedFetch(this.request,`https://data-api.binance.vision/api/v3/klines?${query}`,{signal:AbortSignal.timeout(12_000)});
       const data=await response.json() as Kline[];
       if(!response.ok||!Array.isArray(data)||data.length!==(cutoff-halfHourCutoff)/60_000||data.some((row,i)=>row[0]!==halfHourCutoff+i*60_000||row[6]>=cutoff))throw new Error('Historial Binance incompleto para la estimación por minuto');
       partialClose=data.at(-1)![4];

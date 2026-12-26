@@ -17,6 +17,13 @@ type Status={
 const envName={real:'Real',testnet:'Testnet',demo:'Prueba local'};
 const mib=(n:number)=>(n/1024**2).toLocaleString('es-CL',{maximumFractionDigits:1})+' MiB';
 const date=(n:number)=>new Date(n).toLocaleString('es-CL',{timeZone:'America/Santiago'});
+const ageLabel=(n:number)=>{
+  const mins=Math.max(0,Math.floor((Date.now()-n)/60_000));
+  if(mins<1)return 'hace menos de 1 min';
+  if(mins<60)return `hace ${mins} min`;
+  const hours=Math.floor(mins/60);
+  return hours<48?`hace ${hours} h`:`hace ${Math.floor(hours/24)} d`;
+};
 
 export function SystemStatus(){
   const [data,setData]=useState<Status>();
@@ -66,7 +73,7 @@ export function SystemStatus(){
       {data.denied.length>0&&<p role="alert">Consultas privadas rechazadas en {data.denied.map(e=>envName[e]).join(', ')}.</p>}
       {data.activationQueueFaulted&&<p role="alert">La cola de activaciones está pausada por un error de almacenamiento. Revisa el diagnóstico y el espacio libre antes de reiniciar el servicio.</p>}
       <p>El servidor guarda una copia cada 24 horas en <code>data/backups</code> y conserva las tres últimas. Las copias manuales se conservan por separado. Para recuperar las credenciales necesitas la clave original del equipo.</p>
-      {storage.last&&<p>Última copia verificada · {date(storage.last.time)} (Chile)</p>}
+      {storage.last&&<p>Última copia verificada ({storage.last.auto?'automática':'manual'}) · {date(storage.last.time)} (Chile · {ageLabel(storage.last.time)})</p>}
       {storage.error&&<p role="alert">{storage.error}</p>}
       {storage.deferred&&<p>Respaldo aplazado por actividad prioritaria. Si era manual, vuelve a solicitarlo.</p>}
       <button type="button" className="button secondary" disabled={!!error||sending||storage.running||data.priority.paused} onClick={create}>{storage.running||sending?'Preparando respaldo…':'Crear respaldo ahora'}</button>
