@@ -12,7 +12,7 @@ El objetivo es que las operaciones coincidan con lo que la persona vio y confirm
 |---|---|
 | 01 | La recuperación de una compra pendiente comprueba de nuevo la detención y el plazo antes de guardar el envío. |
 | 02 | Una entrada recuperable sigue activa durante un error de lectura y bloquea un nuevo intento. |
-| 03 | El cierre comprueba los fills de la compra y de cada venta antes de registrar el resultado. La política de valoración de comisiones sigue pendiente de decisión. |
+| 03 | El cierre comprueba los fills de la compra y de cada venta antes de registrar el resultado. Decisión aprobada (opción 1): mantener el comportamiento actual — convertir comisiones de otros activos con `ticker` actual a USDT y marcarlas como completas cuando hay cotización. |
 | 04 | Los cambios y eventos de la cola se guardan en una transacción. Si una transición automática falla, la cola se pausa y el diagnóstico muestra el motivo. |
 | 05 | La API se compone por separado y dispone de pruebas HTTP en memoria. El arranque reserva el puerto antes de abrir SQLite y la bóveda. |
 | 06 | Play, Guardar y ejecutar y las acciones manuales de espera (`after-sale`, `protectAndArm`, `updateWaiting`) en Real usan una propuesta de un solo uso (`/api/activations/prepare` y `/api/after-sale/prepare`) vinculada a configuración, revisión y parámetros exactos. Las rutas directas antiguas rechazan activaciones reales. |
@@ -32,7 +32,7 @@ El objetivo es que las operaciones coincidan con lo que la persona vio y confirm
 | 20 | `shared/schedule.ts` agrega `isValidChileTime` e `isValidChileSchedule` (horas `00–23`, min/seg `00–59` y fecha calendario real), aplicados en `chileStartTime` y `configSchema`. `README.md` corrige el corte de probabilidad a las `17:00` de Chile y la nota de `-ReplaceDevelopment` (ficha 16). |
 | 21 | Creado `scripts/qa-server.mjs` (estáticos en loopback con puerto efímero, sin proxy a 4002), reescritos `reliability-qa.mjs` y `save-execute-qa.mjs` sin `/api/portfolio` y con `csrf`/revisiones/recibos (ambos en verde en Chrome con `qa:smoke`), generado `docs/QA_INVENTARIO.md` y añadidos `typecheck` y `qa:smoke` en `package.json`. |
 
-Las fichas **P0 (01–11)** y **P1 (12–21)** están implementadas y verificadas. Siguen pendientes las fichas **22–26** (P2) y la decisión de política de valoración de comisiones de la ficha **03**. El proyecto ya cuenta con repositorio Git conectado. Los recibos de la ficha 08 cubren la tabla y Guardar y ejecutar. Los clientes antiguos sin identificador de solicitud conservan su respuesta anterior. Las pruebas de integración usan SQLite en memoria y adaptadores ficticios.
+Las fichas **P0 (01–11)** y **P1 (12–21)** están implementadas y verificadas (incluida la decisión de comisiones de la ficha **03**). Siguen pendientes las fichas **22–26** (P2). El proyecto ya cuenta con repositorio Git conectado. Los recibos de la ficha 08 cubren la tabla y Guardar y ejecutar. Los clientes antiguos sin identificador de solicitud conservan su respuesta anterior. Las pruebas de integración usan SQLite en memoria y adaptadores ficticios.
 
 ## Cómo encargar el trabajo a otro modelo
 
