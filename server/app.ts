@@ -1,6 +1,6 @@
 import { publicIpReader } from './public-ip';
 import type { BStocksReader } from './bstocks';
-import { UnprotectedSpotReader } from './unprotected-spot';
+import type { UnprotectedSpotReader } from './unprotected-spot';
 import { AfterSaleStarts } from './after-sale';
 import { diagnosticContext, diagnostics } from './diagnostics';
 import { prepareImmediateRetry } from './immediate-retry';
@@ -50,6 +50,7 @@ import { normalizeSymbol } from '../shared/symbol';
 import { ReadBudgetError, withReadBudget } from './read-budget';
 import { MAX_NEAR_LOW_HISTORY_DAYS } from '../shared/near-low';
 import { DEFAULT_MARKET_OPENING_TIME, isMarketOpeningTime } from '../shared/market-session';
+import { telegramSettingsSchema, telegramTestSchema, type TelegramAlerts } from './telegram-alerts';
 
 
 export interface AppDependencies {
@@ -67,15 +68,16 @@ export interface AppDependencies {
   allowedOrigins: readonly string[];
   staticDirectory?: string;
   lifecycle?: ServiceLifecycle;
+  telegram?: TelegramAlerts;
+  unprotectedSpot: UnprotectedSpotReader;
   onShutdown?: () => Promise<void>;
 }
 
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
   historyCache, optimizationJobs, request, credentialGateway, allowedOrigins, staticDirectory,
-  lifecycle, onShutdown,
+  lifecycle, onShutdown, telegram, unprotectedSpot,
 }: AppDependencies) {
-  const unprotectedSpot=new UnprotectedSpotReader(backgroundGate.allowed,Date.now,()=>store.liveBots());
   const validatePresets=(rows:{environment:Environment;config:BotConfig;afterSalePositionId?:string|null;afterSaleExternal?:unknown;manualSaleDraft?:boolean}[])=>{
     // Saving performs best-effort market checks within one short budget.
     // The execution path independently validates the live market before a BUY.
@@ -265,6 +267,11 @@ export function createApp({
     res.json({...snapshot,metrics,paused:!backgroundGate.allowed(),opening});
   });
   app.get('/api/settings',(_req,res)=>res.json({...runtime.settings(),marketOpeningTime:marketOpeningTime(),stopProtectionProfiles:stopProfiles()}));
+  if(telegram){
+    app.get('/api/settings/telegram',(_req,res)=>res.json(telegram.settings()));
+    app.put('/api/settings/telegram',(req,res)=>res.json(telegram.save(telegramSettingsSchema.parse(req.body))));
+    app.post('/api/settings/telegram/test',async(req,res)=>res.json(await telegram.test(telegramTestSchema.parse(req.body??{}))));
+  }
   app.put('/api/settings/market-session',(req,res)=>{
     const {openingTime}=z.object({openingTime:z.string().refine(isMarketOpeningTime,'La hora de apertura debe ser anterior a las 18:00 de Chile')}).strict().parse(req.body);
     store.set(marketOpeningKey,openingTime);

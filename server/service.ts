@@ -10,10 +10,12 @@ import { diagnostics } from './diagnostics';
 import { ProbabilityReader } from './probability';
 import type { Runtime } from './runtime';
 import { RuntimeHealth } from './runtime-health';
-import type { Credentials } from './security';
+import type { Credentials, Vault } from './security';
 import type { Store } from './store';
 import { BackgroundGate } from './trading-priority';
 import { ServiceLifecycle } from './service-drain';
+import { TelegramAlerts } from './telegram-alerts';
+import { UnprotectedSpotReader } from './unprotected-spot';
 
 export const DEFAULT_API_PORT=4002;
 
@@ -28,6 +30,7 @@ interface ServiceOptions {
   frontendOrigins?:readonly string[];
   request:typeof fetch;
   backgroundTasks?:boolean;
+  openTelegramVault?:()=>Pick<Vault,'encryptText'|'decryptText'>;
   lifecycle?:ServiceLifecycle;
   onCoordinatedShutdown?:()=>void;
 }
@@ -64,7 +67,11 @@ export async function startService(options:ServiceOptions){
     const db=store=options.openStore();
     const engine=runtime=options.createRuntime(db);
     const health=new RuntimeHealth();
+    let stopping=false;
     const backgroundGate=new BackgroundGate(()=>engine.priority(),100,state=>diagnostics.log('info','TRADING_PRIORITY_CHANGED',{...state}));
+    const unprotectedSpot=new UnprotectedSpotReader(()=>!stopping&&backgroundGate.allowed(),Date.now,()=>db.liveBots());
+    const telegram=options.openTelegramVault&&new TelegramAlerts(db,options.openTelegramVault(),
+      ()=>db.get('credentials-real')?engine.get('real').gateway:undefined,()=>!stopping&&backgroundGate.allowed(),options.request,unprotectedSpot);
     const backups=new Backups(options.backupDirectory,backgroundGate.allowed);
     const bstocksReader=new BStocksReader(db,backgroundGate.allowed,options.request);
     const probabilityReader=new ProbabilityReader(db,options.request,backgroundGate.allowed);
@@ -83,7 +90,7 @@ export async function startService(options:ServiceOptions){
     const {app,activationQueue,afterSaleStarts}=createApp({
       store:db,runtime:engine,health,backups,backgroundGate,bstocksReader,probabilityReader,historyCache,
       optimizationJobs,request:options.request,credentialGateway:options.credentialGateway,
-      allowedOrigins,staticDirectory:options.staticDirectory,lifecycle,
+      allowedOrigins,staticDirectory:options.staticDirectory,lifecycle,telegram,unprotectedSpot,
       onShutdown:async()=>{
         if(typeof process.send==='function')process.send({type:'coordinated-shutdown',instanceId:lifecycle.instanceId});
         await shutdown();
@@ -92,7 +99,6 @@ export async function startService(options:ServiceOptions){
 
     const timers:ReturnType<typeof setInterval>[]=[];
     const refreshes=new Set<Promise<void>>();
-    let stopping=false;
     const every=(interval:number,name:string,refresh:()=>Promise<void>)=>{
       let active=false;
       const tick=()=>{
@@ -124,6 +130,7 @@ export async function startService(options:ServiceOptions){
       timers.push(setInterval(()=>afterSaleStarts.tick(),1000));
       every(60_000,'BSTOCKS_REFRESH_FAILED',async()=>{await bstocksReader.refresh();});
       every(15_000,'PROBABILITY_REFRESH_FAILED',()=>probabilityReader.refresh(db.presets().filter(preset=>!preset.config.loop).map(preset=>preset.config.symbol)));
+      if(telegram)every(60_000,'TELEGRAM_ALERT_REFRESH_FAILED',()=>telegram.tick());
     }
     activationQueue.start();
     handler=app;

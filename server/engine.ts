@@ -121,6 +121,7 @@ export class Engine {
           try{this.store.manualPnl.record(scope,this.manualPnlSegment,report);}
           catch(error){diagnostics.log('warn','MANUAL_PNL_RECORD_FAILED',{environment:gateway.environment},error);}
         }
+        if(scope&&gateway.environment==='real'&&report.order.status==='FILLED')this.recordTelegramTrade(report.order);
         this.recordExecutionReport(report);
       }
       void this.reconcile(clientId);
@@ -136,6 +137,12 @@ export class Engine {
     this.timer=setInterval(()=>{void this.reconcile();},15_000);this.scheduleTimer=setInterval(()=>{this.prepareScheduled();void this.runScheduled();},1000);this.pursuitTimer=setInterval(()=>{this.runUrgentProtection();void this.runPursuits();},1000);this.prepareScheduled();void this.runScheduled();void this.reconcile();this.loopTimer=setInterval(()=>{void this.runLoopRestarts();},1000);queueMicrotask(()=>{void this.runLoopRestarts();});
     this.protectionPrices = new ProtectionPrices(this.gateway.environment,(symbol,value,at)=>this.observeMarketTrade(symbol,value,at));
     this.protectionTimer = setInterval(()=>this.pollStopProtection(),1000);
+  }
+  private recordTelegramTrade(order:Order,bot?:Bot){
+    const scope=this.gateway.manualPnlScope;
+    if(!scope||this.gateway.environment!=='real')return;
+    try{this.store.telegramTrades.record(scope,order,bot);}
+    catch(error){diagnostics.log('warn','TELEGRAM_TRADE_RECORD_FAILED',{symbol:order.symbol},error);}
   }
   stop(){if(this.loopTimer)clearInterval(this.loopTimer);if(this.timer)clearInterval(this.timer);if(this.scheduleTimer)clearInterval(this.scheduleTimer);if(this.pursuitTimer)clearInterval(this.pursuitTimer);if(this.protectionTimer)clearInterval(this.protectionTimer);this.protectionPrices?.close();this.protectionPrices=undefined;this.protectionSymbols.clear();this.entryPriceSymbols.clear();this.protectionQuotes.clear();this.protectionVersions.clear();this.urgentExits.clear();this.manualPnlSegment=undefined;this.gateway.stop();}
   manualDailyPnl(day:string){
@@ -1533,6 +1540,7 @@ export class Engine {
     const params:Record<string,string>={symbol:info.symbol,side:'SELL',type:'STOP_LOSS',quantity:exitQty,newClientOrderId:bot.exitClientId};
     if(stop)params.stopPrice=stop;else params.trailingDelta=bips(trail,info,'SELL');
     bot.exitParams=params;bot.status='EXIT_CREATING';bot.error=undefined;this.store.save(bot,'BUY_FILLED');
+    this.recordTelegramTrade(entry,bot);
     bot.exitSubmitted=true;bot.exitSubmittedAt=new Date(this.now()).toISOString();this.store.save(bot,'EXIT_SENT');
     try{const order=await this.gateway.place(params);this.acceptExit(bot,order);}catch(e){
       // A definite rejection means no order was accepted; the same protection may retry.
@@ -1689,7 +1697,9 @@ export class Engine {
       bot.feesUsdt=D(fees.USDT??0).add(D(fees[bot.config.symbol.slice(0,-4)]??0).mul(bot.averageBuyPrice!)).add(otherFees).toFixed();
       bot.remainingQty=Decimal.max(0,D(bot.sellableQty!).sub(soldQty).sub(sellBaseFee)).toFixed();bot.status='COMPLETED';const lastFillTime=fills.reduce((latest,fill)=>Math.max(latest,fill.time),0);const completedAt=Number.isFinite(lastFillTime)&&lastFillTime>0&&lastFillTime<=this.now()?lastFillTime:this.now();bot.finishedAt=new Date(completedAt).toISOString();if(bot.config.loop&&bot.config.loopBuyWaitMinutes&&!bot.loopLimitReached&&!bot.loopRiseStopped)bot.loopRestartAt=new Date(completedAt+bot.config.loopBuyWaitMinutes*60_000).toISOString();bot.error=undefined;bot.secondOpportunityPending=false;
       if(bot.config.loop){if(bot.loopCumulativePnlPercent===undefined)bot.loopCumulativePnlPercent=this.oldLoopPnl(bot,bot.id);const pct=cost.gt(0)?D(bot.realizedPnl).div(cost).mul(100):D(0);bot.loopCumulativePnlPercent=D(bot.loopCumulativePnlPercent??0).sub(bot.loopCountedPnlPercent??0).add(pct).toFixed();bot.loopCountedPnlPercent=pct.toFixed();bot.loopCumulativePnlUsdt=D(bot.loopCumulativePnlUsdt??0).sub(bot.loopCountedPnlUsdt??0).add(bot.realizedPnl).toFixed();bot.loopCountedPnlUsdt=bot.realizedPnl;}
-      this.store.save(bot,'SELL_FILLED_COMPLETED');if(bot.config.loop)this.checkLoopLoss(bot);if(bot.config.loop&&bot.presetId)queueMicrotask(()=>{void this.restartLoop(bot.presetId!);});return;
+      this.store.save(bot,'SELL_FILLED_COMPLETED');
+      this.recordTelegramTrade({...order,cummulativeQuoteQty:soldQuote.toFixed()},bot);
+      if(bot.config.loop)this.checkLoopLoss(bot);if(bot.config.loop&&bot.presetId)queueMicrotask(()=>{void this.restartLoop(bot.presetId!);});return;
     }
     if(terminal.has(order.status)){
       if(this.protectionOrders.startRecovery(bot)){this.store.save(bot);return;}

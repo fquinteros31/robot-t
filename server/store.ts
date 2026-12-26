@@ -8,6 +8,7 @@ import { presetIdentity } from '../shared/robot-kind';
 import type { FixedLowCheckpoint, LowCache } from './low-history';
 import { ManualPnlLedger } from './manual-daily-pnl';
 import { ProtectionActivity } from './protection-activity';
+import { TelegramTrades } from './telegram-trades';
 import { isProtectionSale, type ProtectionMovement } from '../shared/protection-activity';
 
 const positionOrders=(bot:Bot)=>[bot.firstEntryOrder,bot.entryOrder,bot.exitOrder,...(bot.exitOrderHistory??[])];
@@ -29,6 +30,7 @@ export class Store {
   readonly db:DatabaseSync;
   readonly manualPnl:ManualPnlLedger;
   readonly protectionActivity:ProtectionActivity;
+  readonly telegramTrades:TelegramTrades;
   private liveCache?:{stamp:string;rows:Bot[]};
   constructor(path:string) {
     if(path!==':memory:') mkdirSync(dirname(path),{recursive:true});
@@ -65,6 +67,7 @@ export class Store {
     `);
     this.manualPnl=new ManualPnlLedger(this.db);
     this.protectionActivity=new ProtectionActivity(this.db);
+    this.telegramTrades=new TelegramTrades(this.db);
     const configVersion=this.get<number>('robot_config_version')??0;
     const typeVersion=this.get<number>('robot_type_version')??0;
     if(configVersion>CURRENT_ROBOT_CONFIG_VERSION||typeVersion>CURRENT_ROBOT_TYPE_VERSION){

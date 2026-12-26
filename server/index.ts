@@ -12,10 +12,13 @@ const port=DEFAULT_API_PORT;
 process.on('uncaughtExceptionMonitor',(error,origin)=>diagnostics.emergency(`PROCESS_FATAL_${origin}`,error));
 
 async function main(){
+  let vault:Vault|undefined;
+  const openVault=()=>vault??=new Vault(directory);
   const service=await startService({
     port,
     openStore:()=>new Store(resolve(directory,'spot.sqlite')),
-    createRuntime:store=>new Runtime(store,new Vault(directory)),
+    createRuntime:store=>new Runtime(store,openVault()),
+    openTelegramVault:openVault,
     credentialGateway:credentials=>new Binance(credentials),
     backupDirectory:directory,
     historyDirectory:resolve(directory,'backtest-history'),

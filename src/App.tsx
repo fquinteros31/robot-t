@@ -3,6 +3,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { LivePnl } from './LivePnl';
 import { realizedSummary } from '../shared/history-stats';
 import { SystemStatus } from './SystemStatus';
+import { TelegramAlertSettingsCard } from './TelegramAlertSettings';
 import { AccountOverview } from './AccountOverview';
 import { PublicIp } from './PublicIp';
 import { CoinLink } from './CoinLink';
@@ -121,7 +122,7 @@ export function App(){
     {tab==='history'&&<HistoryView history={history} busy={busy} action={action}/>}
     {tab==='guide'&&<GuidePage/>}
     {tab==='protection'&&<StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} soundEnabled={sounds.enabled} toggleSound={sounds.toggle} onConfigureRepeat={setPurchaseRepeat} onSettings={()=>{setTab('settings');requestAnimationFrame(()=>document.getElementById('stop-profiles')?.scrollIntoView());}}/>}
-    {tab==='settings'&&<><SettingsPage settings={settings} busy={busy} action={action}/><StopProfilesSettings profiles={settings?.stopProtectionProfiles??[]} busy={busy} action={action}/></>}
+    {tab==='settings'&&<><SettingsPage settings={settings} busy={busy} action={action}/><TelegramAlertSettingsCard/><StopProfilesSettings profiles={settings?.stopProtectionProfiles??[]} busy={busy} action={action}/></>}
     </SectionLoader>
     <ActivationQueuePanel jobs={activations.jobs} error={activations.error} onCancel={activations.cancel}
       receipts={activations.receipts} unconfirmed={activations.unconfirmed} onResolve={activations.resolveReceipt}/>

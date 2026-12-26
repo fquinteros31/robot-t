@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Gateway } from '../../server/binance';
 import { Demo } from '../../server/demo';
 import { Runtime } from '../../server/runtime';
-import type { Credentials } from '../../server/security';
+import type { Credentials, Vault } from '../../server/security';
 import { startService } from '../../server/service';
 import { Store } from '../../server/store';
 
@@ -15,11 +15,15 @@ export const fakeCredentials:Credentials={
 
 import type { ServiceLifecycle } from '../../server/service-drain';
 
-export async function localApi({real=false,lifecycle,onShutdown}:{real?:boolean;lifecycle?:ServiceLifecycle;onShutdown?:()=>void}={}){
+export async function localApi({real=false,lifecycle,onShutdown,telegramVault,externalResponse}:{
+  real?:boolean;lifecycle?:ServiceLifecycle;onShutdown?:()=>void;
+  telegramVault?:Pick<Vault,'encryptText'|'decryptText'>;externalResponse?:typeof fetch;
+}={}){
   const directory=await mkdtemp(join(tmpdir(),'spot-api-test-'));
   const outbound:string[]=[];
-  const requestExternal:typeof fetch=async input=>{
+  const requestExternal:typeof fetch=async (input,init)=>{
     outbound.push(String(input));
+    if(externalResponse)return externalResponse(input,init);
     throw new Error('El acceso externo está deshabilitado en esta prueba');
   };
   let store!:Store;
@@ -39,6 +43,7 @@ export async function localApi({real=false,lifecycle,onShutdown}:{real?:boolean;
   const vault={encrypt:(value:Credentials)=>JSON.stringify(value),decrypt:(value:string)=>JSON.parse(value) as Credentials};
   const service=await startService({
     port:0,backgroundTasks:false,backupDirectory:directory,request:requestExternal,credentialGateway,lifecycle,onCoordinatedShutdown:onShutdown,
+    openTelegramVault:telegramVault?()=>telegramVault:undefined,
     openStore:()=>store=new Store(':memory:'),
     createRuntime:db=>{
       if(real)db.set('credentials-real',vault.encrypt(fakeCredentials));
