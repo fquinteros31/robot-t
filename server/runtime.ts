@@ -9,6 +9,7 @@ import type { Environment } from '../shared/types';
 import { checkSpotAccess } from './spot-access';
 import { activationPending, type ActivationJob } from '../shared/activations';
 import { tradingPriority } from './trading-priority';
+import type { EnvironmentHealth } from './runtime-health';
 
 export class Runtime {
   private engines=new Map<Environment,Engine>();
@@ -26,9 +27,20 @@ export class Runtime {
   credentials(env:'testnet'|'real'){const value=this.store.get<string>(`credentials-${env}`);return value?this.vault.decrypt(value):undefined;}
   get(env:Environment=this.environment):Engine {const engine=this.engines.get(env);if(!engine)throw new Error(`Configura las credenciales de Binance ${env==='real'?'Real':'Testnet'} antes de elegir ese modo`);return engine;}
   botEngine(id:string){return this.get(this.store.bot(id).environment);}
+  manualCapture(env:Environment){
+    return this.engines.get(env)?.manualCapture();
+  }
   deniedEnvironments(){return [...this.engines].filter(([,engine])=>engine.gateway.accessRejected).map(([env])=>env);}
   start(){for(const engine of this.engines.values())engine.start();}
   priority(){return tradingPriority(this.store.liveBots(),Date.now(),[...this.engines.values()].some(engine=>engine.criticalWorkActive));}
+  environmentsHealth(jobs:ActivationJob[]=[],now=Date.now()):EnvironmentHealth[]{
+    return (['demo','testnet','real'] as const).map(environment=>{
+      const engine=this.engines.get(environment);
+      if(!engine)return {environment,configured:false,engineReady:false,stream:'Sin credenciales',readsPaused:false,pendingJobs:0,unconfirmedSales:0};
+      const snapshot=engine.healthSnapshot(now);
+      return {...snapshot,configured:true,pendingJobs:jobs.filter(job=>job.environment===environment&&activationPending(job)).length};
+    });
+  }
   stop(){for(const engine of this.engines.values())engine.stop();}
   private hasPendingWork(environment:Environment){
     return this.activationPreparing(environment)||this.store.presets().some(p=>p.environment===environment&&(p.loopEnabled||p.afterSale))

@@ -6,9 +6,10 @@ import { isProtectionSale, type ProtectionActivityEntry } from '../shared/protec
 const tones:Record<BotAlert,number[]>={scheduled:[440,660],entry:[523,659],trailing:[660,880],partial:[660],buy:[523,659,784],protected:[784,880],sell:[784,988,1175],cancelled:[440,330],error:[220,220,220]};
 export type MarketMovementNotifier=(symbol:string,steps:number[],sessionPercent:number)=>void;
 
-export function useBotSounds(bots:Bot[]|undefined){
+export function useBotSounds(bots:Bot[]|undefined,terminalBots:Bot[]|undefined){
   const [enabled,setEnabled]=useState(false);const [message,setMessage]=useState('');
   const context=useRef<AudioContext|undefined>(undefined);const previous=useRef<Map<string,Bot>|undefined>(undefined);const enabledRef=useRef(false);
+  const recentTerminal=useRef(new Map<string,Bot>());
   const playFrequencies=useCallback((frequencies:number[],offset=0)=>{
     const audio=context.current;if(!audio||audio.state!=='running')return;
     frequencies.forEach((frequency,index)=>{
@@ -39,12 +40,14 @@ export function useBotSounds(bots:Bot[]|undefined){
     catch{setMessage('No se pudo activar el audio en este navegador');}
   }
   useEffect(()=>{
-    if(!enabled||!bots){previous.current=undefined;return;}
-    if(previous.current){const events=bots.flatMap(bot=>botAlerts(previous.current!.get(bot.id),bot)
+    if(!enabled||!bots){previous.current=undefined;recentTerminal.current.clear();return;}
+    if(previous.current){const events=[...bots,...(terminalBots??[])].flatMap(bot=>botAlerts(previous.current!.get(bot.id)??recentTerminal.current.get(bot.id),bot)
       .filter(kind=>kind!=='sell'||!bot.config.stopProtection||!isProtectionSale(bot.exitOrder,bot.stopProtection?.fallback))
       .map(kind=>({kind,symbol:bot.config.symbol})));if(events.length){const event=events.find(e=>e.kind==='error')??events.at(-1)!;play(event.kind);setMessage(events.map(e=>`${e.symbol}: ${alertLabels[e.kind]}`).join(' · '));}}
     previous.current=new Map(bots.map(bot=>[bot.id,bot]));
-  },[bots,enabled,play]);
+    for(const bot of terminalBots??[]){recentTerminal.current.delete(bot.id);recentTerminal.current.set(bot.id,bot);}
+    while(recentTerminal.current.size>200)recentTerminal.current.delete(recentTerminal.current.keys().next().value!);
+  },[bots,terminalBots,enabled,play]);
   useEffect(()=>()=>{void context.current?.close();},[]);
   return {enabled,message,toggle,marketMovement,protectionMovements};
 }

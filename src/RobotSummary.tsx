@@ -21,8 +21,8 @@ export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;
   const start=afterSale?'Tras confirmar la venta vinculada':c.scheduledLocal?
     (c.scheduledLocal.split('T').pop()+' · Hora de Chile'):'Al activar el robot';
   const capital=c.capitalMode==='amount'?number(c.capital)+' USDT':pct(c.capital)+' del saldo USDT';
-  return <section className="robot-summary" tabIndex={-1} aria-label="Resumen de la estrategia">
-    <h3>Resumen de la estrategia</h3>
+  return <section className="robot-summary" tabIndex={-1} aria-label="Revisión antes de guardar">
+    <h3>Revisión antes de guardar</h3>
     <p>Revisa los valores antes de guardar. Cada entrada tiene su propia salida.</p>
     <div className="summary-grid">
       <div><h4>{normalizeSymbol(c.symbol)||'Elige una moneda'} · {account[environment]}</h4>
@@ -52,9 +52,8 @@ export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;
 
 export function FormNavigation({loop,real}:{loop:boolean;real:boolean}){
   const sections=[
-    ['.compact-basics','Capital'],['.compact-execution','Inicio y límites'],['.compact-strategy','Compra y venta'],
-    ...(loop?[['.compact-repeat','Repetición']]:[['.followup-options','Persecución'],['.pullback-section','Rebote']]),
-    ['.stop-protection-fields','Tramos'],['.robot-summary','Resumen']
+    ['.compact-basics','Cuenta y capital'],['.compact-execution','Inicio'],['.compact-strategy','Condiciones'],
+    ['.compact-exit','Salida'],['.robot-summary','Revisión']
   ];
   return <nav className="form-nav" aria-label="Secciones del robot">
     {real&&<strong>REAL</strong>}

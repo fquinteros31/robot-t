@@ -2,7 +2,7 @@ import { diagnostics } from './diagnostics';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Bot, Fill, Order, RobotPreset, SessionProbability } from '../shared/types';
+import type { Bot, Environment, Fill, Order, RobotPreset, SessionProbability } from '../shared/types';
 import { migrateLegacyConfig } from '../shared/config-migration';
 import { presetIdentity } from '../shared/robot-kind';
 import type { FixedLowCheckpoint, LowCache } from './low-history';
@@ -12,6 +12,32 @@ import { TelegramTrades } from './telegram-trades';
 import { isProtectionSale, type ProtectionMovement } from '../shared/protection-activity';
 
 const positionOrders=(bot:Bot)=>[bot.firstEntryOrder,bot.entryOrder,bot.exitOrder,...(bot.exitOrderHistory??[])];
+
+const botField=(field:string)=>`json_extract(data,'$.${field}')`;
+const botPreset=botField('presetId'),botEnvironment=botField('environment'),botStatus=botField('status');
+const botTime=(value:string)=>`strftime('%Y-%m-%dT%H:%M:%fZ',${value})`;
+const botCreated=botTime(botField('createdAt'));
+const botClosed=botTime(`COALESCE(${botField('finishedAt')},${botField('updatedAt')})`);
+const botStarted=`COALESCE(NULLIF(${botField('startedAt')},''),CASE WHEN ${botField('entrySubmitted')} THEN ${botField('createdAt')} END)`;
+const botIteration=`COALESCE(${botField('loopIteration')},0)`;
+const newestBot=`${botCreated} DESC,${botIteration} DESC,rowid`;
+const terminalBot=`${botStatus} IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED')`;
+const inactiveError=(data:string)=>{
+  const field=(name:string)=>`json_extract(${data},'$.${name}')`;
+  return `(${field('status')}='ERROR' AND NOT (COALESCE(${field('entrySubmitted')},0)
+    OR (NOT COALESCE(${field('tradingDisabled')},0) AND ${field('entryParams')} IS NOT NULL)
+    OR ${field('entryOrder')} IS NOT NULL OR COALESCE(${field('buyCost')},'')<>''
+    OR COALESCE(${field('exitSubmitted')},0) OR ${field('exitOrder')} IS NOT NULL))`;
+};
+const inactiveBot=`(${terminalBot} OR ${inactiveError('data')})`;
+const legacyRestart=`(${botStatus}='CANCELLED' AND ${botField('config.loop')}
+  AND COALESCE(${botField('entryCancelReason')},'') IN ('loop-timeout','drop')
+  AND NOT COALESCE(${botField('userStopRequested')},0) AND NOT COALESCE(${botField('generalCancelRequested')},0)
+  AND COALESCE(${botField('buyCost')},'')='' AND NOT COALESCE(${botField('exitSubmitted')},0)
+  AND ${botField('exitOrder')} IS NULL AND CAST(COALESCE(${botField('entryOrder.executedQty')},${botField('buyQty')},0) AS REAL)=0)`;
+const historyCandidate=`${inactiveBot} AND ${botStatus}<>'ATTEMPT_RESTARTED' AND NOT COALESCE(${legacyRestart},0)`;
+const terminalChanged=(data:string)=>`(json_extract(${data},'$.status') IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED') OR ${inactiveError(data)})`;
+const dashboardPosition=`${botStatus} IN ('CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED') AND ${botField('buyCost')} IS NOT NULL AND ${botField('sellableQty')} IS NOT NULL`;
 
 export class PresetConflictError extends Error {
   readonly code='PRESET_CONFLICT';
@@ -51,7 +77,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS market_low_retention ON market_low_candles(environment,step,open_time);
       CREATE TABLE IF NOT EXISTS market_fixed_lows(environment TEXT NOT NULL,symbol TEXT NOT NULL,start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,low TEXT NOT NULL,PRIMARY KEY(environment,symbol,start_time));
       CREATE TABLE IF NOT EXISTS trades(bot_id TEXT PRIMARY KEY,data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,bot_id TEXT,kind TEXT NOT NULL,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,bot_id TEXT,kind TEXT NOT NULL,created_at TEXT NOT NULL,received_at TEXT);
       CREATE TABLE IF NOT EXISTS demo_orders(client_id TEXT PRIMARY KEY,data TEXT NOT NULL,params TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS demo_fills(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session_probabilities(moneda TEXT NOT NULL,fecha_sesion TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(moneda,fecha_sesion));
@@ -64,7 +90,44 @@ export class Store {
       CREATE INDEX IF NOT EXISTS bots_live ON bots(id) WHERE json_extract(data,'$.status') NOT IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED');
       CREATE INDEX IF NOT EXISTS bots_by_preset ON bots(json_extract(data,'$.presetId'));
       CREATE INDEX IF NOT EXISTS bots_second_opportunity ON bots(id) WHERE json_extract(data,'$.secondOpportunityPending')=1;
+      CREATE INDEX IF NOT EXISTS bot_preset_latest ON bots(${botPreset},${botCreated} DESC,${botIteration} DESC);
+      CREATE INDEX IF NOT EXISTS bot_preset_environment_latest ON bots(${botPreset},${botEnvironment},${botCreated} DESC,${botIteration} DESC);
+      CREATE INDEX IF NOT EXISTS bot_preset_inactive ON bots(${botPreset},${botCreated} DESC,${botIteration} DESC) WHERE ${inactiveBot};
+      CREATE INDEX IF NOT EXISTS bot_preset_started ON bots(${botPreset},${botTime(botStarted)} DESC) WHERE ${botStarted} IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bot_preset_results ON bots(${botPreset},${botEnvironment},${botClosed} DESC,${botCreated} DESC,${botIteration} DESC) WHERE ${botStatus}='COMPLETED' AND ${botField('realizedPercent')} IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bot_history_closed ON bots(${botClosed} DESC) WHERE ${historyCandidate};
+      CREATE INDEX IF NOT EXISTS bot_coin_history ON bots(${botEnvironment},${botField('config.symbol')},${botClosed}) WHERE ${historyCandidate};
+      CREATE INDEX IF NOT EXISTS bot_active_projection ON bots(id) WHERE NOT ${inactiveBot};
+      CREATE INDEX IF NOT EXISTS bot_dashboard_positions ON bots(id) WHERE ${dashboardPosition};
+      CREATE INDEX IF NOT EXISTS bot_daily_closed ON bots(${botEnvironment},${botClosed}) WHERE ${botStatus}='COMPLETED';
+      CREATE TABLE IF NOT EXISTS bot_history_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO bot_history_revision VALUES(1,0);
+      CREATE TABLE IF NOT EXISTS bot_terminal_changes(id TEXT PRIMARY KEY,revision INTEGER NOT NULL UNIQUE);
+      CREATE TRIGGER IF NOT EXISTS bot_terminal_insert AFTER INSERT ON bots WHEN ${terminalChanged('NEW.data')} BEGIN
+        UPDATE bot_history_revision SET revision=revision+1 WHERE id=1;
+        INSERT OR REPLACE INTO bot_terminal_changes VALUES(NEW.id,(SELECT revision FROM bot_history_revision WHERE id=1));
+      END;
+      CREATE TRIGGER IF NOT EXISTS bot_terminal_replace BEFORE INSERT ON bots
+        WHEN NOT ${terminalChanged('NEW.data')} AND EXISTS(SELECT 1 FROM bots WHERE id=NEW.id AND ${inactiveBot}) BEGIN
+        UPDATE bot_history_revision SET revision=revision+1 WHERE id=1;
+        DELETE FROM bot_terminal_changes WHERE id=NEW.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS bot_terminal_update AFTER UPDATE ON bots WHEN ${terminalChanged('OLD.data')} OR ${terminalChanged('NEW.data')} BEGIN
+        UPDATE bot_history_revision SET revision=revision+1 WHERE id=1;
+        INSERT OR REPLACE INTO bot_terminal_changes VALUES(NEW.id,(SELECT revision FROM bot_history_revision WHERE id=1));
+      END;
+      CREATE TRIGGER IF NOT EXISTS bot_terminal_delete AFTER DELETE ON bots WHEN ${terminalChanged('OLD.data')} BEGIN
+        UPDATE bot_history_revision SET revision=revision+1 WHERE id=1;
+        DELETE FROM bot_terminal_changes WHERE id=OLD.id;
+      END;
+      CREATE TABLE IF NOT EXISTS robot_preset_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO robot_preset_revision VALUES(1,0);
+      CREATE TRIGGER IF NOT EXISTS presets_revision_insert AFTER INSERT ON robot_presets BEGIN UPDATE robot_preset_revision SET revision=revision+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS presets_revision_update AFTER UPDATE ON robot_presets BEGIN UPDATE robot_preset_revision SET revision=revision+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS presets_revision_delete AFTER DELETE ON robot_presets BEGIN UPDATE robot_preset_revision SET revision=revision+1 WHERE id=1; END;
     `);
+    const eventColumns=this.db.prepare('PRAGMA table_info(events)').all() as {name:string}[];
+    if(!eventColumns.some(column=>column.name==='received_at'))this.db.exec('ALTER TABLE events ADD COLUMN received_at TEXT');
     this.manualPnl=new ManualPnlLedger(this.db);
     this.protectionActivity=new ProtectionActivity(this.db);
     this.telegramTrades=new TelegramTrades(this.db);
@@ -148,16 +211,72 @@ export class Store {
   set(key:string,value:unknown) { this.db.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').run(key,JSON.stringify(value)); }
   remove(key:string) { this.db.prepare('DELETE FROM settings WHERE key=?').run(key); }
   bots():Bot[] {return this.db.prepare('SELECT data FROM bots').all().map(r=>JSON.parse(String(r.data)) as Bot);}
+  botRevision(){return String(this.db.prepare('SELECT revision FROM bot_revision WHERE id=1').get()!.revision);}
+  historyRevision(){return Number(this.db.prepare('SELECT revision FROM bot_history_revision WHERE id=1').get()!.revision);}
+  presetRevision(){return String(this.db.prepare('SELECT revision FROM robot_preset_revision WHERE id=1').get()!.revision);}
   private viewCache?:{revision:string;bots:Bot[]};
   // Only for read-only projections. The engine always receives independent objects.
   viewSnapshot(){
-    const revision=String(this.db.prepare('SELECT revision FROM bot_revision WHERE id=1').get()!.revision);
+    const revision=this.botRevision();
     if(this.viewCache?.revision!==revision)this.viewCache={revision,bots:this.bots()};
     return this.viewCache;
   }
   presetRuns(presetId:string){
     return this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.presetId')=? ORDER BY rowid")
       .all(presetId).map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  latestPresetRun(presetId:string,environment?:Environment):Bot|undefined{
+    const query=`SELECT data FROM bots WHERE ${botPreset}=?${environment===undefined?'':` AND ${botEnvironment}=?`} ORDER BY ${newestBot} LIMIT 1`;
+    const row=this.db.prepare(query).get(...(environment===undefined?[presetId]:[presetId,environment]));
+    return row?JSON.parse(String(row.data)) as Bot:undefined;
+  }
+  presetRunHistory(presetId:string,environment:Environment){
+    const last=this.db.prepare(`SELECT data FROM bots WHERE ${botPreset}=? AND ${inactiveBot} ORDER BY ${newestBot} LIMIT 1`).get(presetId);
+    const start=this.db.prepare(`SELECT ${botStarted} AS started FROM bots WHERE ${botPreset}=? AND ${botStarted} IS NOT NULL ORDER BY ${botTime(botStarted)} DESC,rowid LIMIT 1`).get(presetId);
+    const recentResults=[];
+    const results=this.db.prepare(`SELECT ${botField('id')} AS id,${botField('realizedPercent')} AS percent,${botField('realizedPnl')} AS pnl,
+      COALESCE(${botField('finishedAt')},${botField('updatedAt')}) AS finished,${botField('feesComplete')} AS fees
+      FROM bots WHERE ${botPreset}=? AND ${botEnvironment}=? AND ${botStatus}='COMPLETED' AND ${botField('realizedPercent')} IS NOT NULL
+      ORDER BY ${botClosed} DESC,${newestBot}`).iterate(presetId,environment);
+    for(const row of results){
+      if(!Number.isFinite(Number(row.percent)))continue;
+      recentResults.push({id:String(row.id),realizedPercent:String(row.percent),realizedPnl:row.pnl===null?undefined:String(row.pnl),finishedAt:String(row.finished),feesComplete:row.fees===null?undefined:Boolean(row.fees)});
+      if(recentResults.length===3)break;
+    }
+    return {lastRun:last?JSON.parse(String(last.data)) as Bot:undefined,lastExecutionAt:start?String(start.started):undefined,recentResults};
+  }
+  historyCandidates(){
+    return this.db.prepare(`SELECT data FROM bots WHERE ${historyCandidate} ORDER BY ${botClosed} DESC,rowid`).all().map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  private historyCountCache?:{revision:number;count:number};
+  historyCount(revision:number){
+    if(this.historyCountCache?.revision!==revision){
+      const {count}=this.db.prepare(`SELECT COUNT(*) AS count FROM bots INDEXED BY bot_history_closed WHERE ${historyCandidate}`).get()!;
+      this.historyCountCache={revision,count:Number(count)};
+    }
+    return this.historyCountCache.count;
+  }
+  historySymbols(environment:Environment){
+    return this.db.prepare(`SELECT DISTINCT ${botField('config.symbol')} AS symbol FROM bots WHERE ${historyCandidate} AND ${botEnvironment}=?`)
+      .all(environment).map(row=>String(row.symbol));
+  }
+  *coinHistory(environment:Environment,symbol:string,from:string,until:string){
+    const statement=this.db.prepare(`SELECT data FROM bots WHERE ${historyCandidate} AND ${botEnvironment}=? AND ${botField('config.symbol')}=? AND ${botClosed}>=? AND ${botClosed}<? ORDER BY ${botClosed},rowid`);
+    for(const row of statement.iterate(environment,symbol,from,until))yield JSON.parse(String(row.data)) as Bot;
+  }
+  dailyCompleted(environment:Environment,from:string,to:string){
+    return this.db.prepare(`SELECT data FROM bots WHERE ${botStatus}='COMPLETED' AND ${botEnvironment}=? AND ${botClosed}>=? AND ${botClosed}<?`)
+      .all(environment,from,to).map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  terminalChanges(since:number){
+    return this.db.prepare(`SELECT bots.data FROM bot_terminal_changes JOIN bots USING(id) WHERE revision>? AND ${inactiveBot} ORDER BY revision`)
+      .all(since).map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  activeBots():Bot[]{
+    return this.db.prepare(`SELECT data FROM bots WHERE NOT ${inactiveBot} ORDER BY +rowid`).all().map(row=>JSON.parse(String(row.data)) as Bot);
+  }
+  dashboardPositions():Bot[]{
+    return this.db.prepare(`SELECT data FROM bots WHERE ${dashboardPosition}`).all().map(row=>JSON.parse(String(row.data)) as Bot);
   }
   findBot(id:string):Bot|undefined{
     const row=this.db.prepare('SELECT data FROM bots WHERE id=?').get(id);
@@ -168,7 +287,7 @@ export class Store {
     // Hot scheduling/priority checks must not parse years of completed history.
     // Triggers track only bot changes, including external writes and rollbacks.
     // A probability/settings update must not force a scan of all bot history.
-    const stamp=String(this.db.prepare('SELECT revision FROM bot_revision WHERE id=1').get()!.revision);
+    const stamp=this.botRevision();
     if(this.liveCache?.stamp!==stamp){
       // Sort the small partial-index result instead of walking the entire table in rowid order.
       const rows=this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.status') NOT IN ('COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED') ORDER BY +rowid").all().map(row=>JSON.parse(String(row.data)) as Bot);
@@ -176,6 +295,7 @@ export class Store {
     }
     return structuredClone(this.liveCache.rows);
   }
+  // LEGACY: used only to retire old pending markers; sent child orders stay in liveBots.
   secondOpportunityBots():Bot[]{return this.db.prepare("SELECT data FROM bots WHERE json_extract(data,'$.secondOpportunityPending')=1 ORDER BY rowid").all().map(row=>JSON.parse(String(row.data)) as Bot);}
   bot(id:string):Bot {const row=this.db.prepare('SELECT data FROM bots WHERE id=?').get(id);if(!row)throw new Error('Robot no encontrado');return JSON.parse(String(row.data)) as Bot;}
   buyTracking(environment:string,symbol:string,orderId:number,archived=false):Bot|undefined {
@@ -260,7 +380,7 @@ export class Store {
       this.protectionActivity.record(bot,movements);
       if(bot.status==='COMPLETED')this.db.prepare('INSERT OR REPLACE INTO trades VALUES(?,?)').run(bot.id,JSON.stringify(bot));
     });
-    if(kind||prior?.status!==bot.status||prior?.error!==bot.error)diagnostics.log(bot.error?'warn':'info','ROBOT_STATE',{kind,botId:bot.id,presetId:bot.presetId,environment:bot.environment,symbol:bot.config.symbol,previousStatus:prior?.status,status:bot.status,entrySubmitted:bot.entrySubmitted,entryOrderId:bot.entryOrder?.orderId,entryStatus:bot.entryOrder?.status,executedQty:bot.entryOrder?.executedQty,exitSubmitted:bot.exitSubmitted,exitOrderId:bot.exitOrder?.orderId,exitStatus:bot.exitOrder?.status,userStopRequested:bot.userStopRequested,generalCancelRequested:bot.generalCancelRequested,tradingDisabled:bot.tradingDisabled,loopBuyCount:bot.loopBuyCount,loopRestartAt:bot.loopRestartAt,error:bot.error});
+    if(kind||prior?.status!==bot.status||prior?.error!==bot.error)diagnostics.log(bot.error?'warn':'info','ROBOT_STATE',{eventAt:bot.updatedAt,kind,botId:bot.id,presetId:bot.presetId,environment:bot.environment,symbol:bot.config.symbol,previousStatus:prior?.status,status:bot.status,entrySubmitted:bot.entrySubmitted,entryOrderId:bot.entryOrder?.orderId,entryStatus:bot.entryOrder?.status,executedQty:bot.entryOrder?.executedQty,exitSubmitted:bot.exitSubmitted,exitOrderId:bot.exitOrder?.orderId,exitStatus:bot.exitOrder?.status,userStopRequested:bot.userStopRequested,generalCancelRequested:bot.generalCancelRequested,tradingDisabled:bot.tradingDisabled,loopBuyCount:bot.loopBuyCount,loopRestartAt:bot.loopRestartAt,error:bot.error});
   }
   markManagedOrders(bot:Bot,prior?:Bot){
     const known=new Set(prior?positionOrders(prior).map(order=>order?.orderId):[]);
@@ -278,7 +398,15 @@ export class Store {
     const row=this.db.prepare('SELECT data FROM confirmed_buy_reports WHERE environment=? AND client_id=?').get(environment,clientId);
     return row?JSON.parse(String(row.data)) as Order:undefined;
   }
-  event(botId:string|null,kind:string) {this.db.prepare('INSERT INTO events(bot_id,kind,created_at) VALUES(?,?,?)').run(botId,kind,new Date().toISOString());diagnostics.log('info','ROBOT_EVENT',{botId,kind});}
+  event(botId:string|null,kind:string,details:Record<string,unknown>={}) {
+    const receivedAt=new Date().toISOString(),eventAt=typeof details.eventAt==='string'&&details.eventAt?details.eventAt:receivedAt;
+    this.db.prepare('INSERT INTO events(bot_id,kind,created_at,received_at) VALUES(?,?,?,?)').run(botId,kind,eventAt,receivedAt);
+    let bot:Bot|undefined,preset:RobotPreset|undefined;
+    if(botId){try{bot=this.findBot(botId);}catch{}if(!bot){try{preset=this.preset(botId);}catch{}}}
+    const context=bot?{presetId:bot.presetId,environment:bot.environment,symbol:bot.config.symbol}:preset?{presetId:preset.id,environment:preset.environment,symbol:preset.config.symbol}:{};
+    const {eventAt:_eventAt,...rest}=details;
+    diagnostics.log('info','ROBOT_EVENT',{...rest,botId,kind,...context,eventAt,receivedAt});
+  }
   events() {return this.db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT 100').all();}
   transaction<T>(fn:()=>T):T {this.db.exec('BEGIN IMMEDIATE');try{const v=fn();this.db.exec('COMMIT');return v;}catch(e){this.db.exec('ROLLBACK');this.viewCache=undefined;this.liveCache=undefined;throw e;}}
   close(){this.db.close();}

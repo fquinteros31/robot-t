@@ -7,7 +7,7 @@ const prices:Record<string,string>={BTCUSDT:'64250',ETHUSDT:'2650',SOLUSDT:'148.
 export const demoSymbols:SymbolInfo[]=Object.keys(prices).map((symbol):SymbolInfo=>({symbol,baseAsset:symbol.slice(0,-4),quoteAsset:'USDT',status:'TRADING',isSpotTradingAllowed:true,allowTrailingStop:true,orderTypes:['STOP_LOSS','MARKET'],filters:[{filterType:'LOT_SIZE',minQty:'0.00001',maxQty:'100000',stepSize:'0.00001'},{filterType:'PRICE_FILTER',minPrice:'0.01',maxPrice:'10000000',tickSize:'0.01'},{filterType:'MIN_NOTIONAL',minNotional:'5'},{filterType:'TRAILING_DELTA',minTrailingAboveDelta:10,maxTrailingAboveDelta:2000,minTrailingBelowDelta:10,maxTrailingBelowDelta:2000}]}));
 // Deterministic test fixture: events are injected manually. No local trailing logic.
 export class Demo implements Gateway {
-  readonly environment='demo' as const;streamStatus='Eventos de prueba locales';private onEvent?:()=>void;
+  readonly environment='demo' as const;streamStatus='Eventos de prueba locales';streamUpdatedAt=Date.now();private onEvent?:()=>void;
   constructor(private store:Store){}
   private orders(){return this.store.db.prepare('SELECT data FROM demo_orders').all().map(r=>JSON.parse(String(r.data)) as Order);}
   private save(o:Order,params?:Record<string,string>){if(params)this.store.db.prepare('INSERT INTO demo_orders VALUES(?,?,?)').run(o.clientOrderId,JSON.stringify(o),JSON.stringify(params));else this.store.db.prepare('UPDATE demo_orders SET data=? WHERE client_id=?').run(JSON.stringify(o),o.clientOrderId);}

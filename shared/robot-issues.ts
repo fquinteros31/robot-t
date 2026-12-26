@@ -1,5 +1,6 @@
 import { activationPending, type ActivationJob } from './activations';
 import { hasUnsentEntryIntent, isActiveRun, requiresPositionReview } from './execution-state';
+import { STATUS_LABELS, canOfferRetry } from './status-summary';
 import type { Bot, RobotPresetView } from './types';
 
 export interface RobotIssue {key:string;preset:RobotPresetView;label:string;reason:string;at:string;retryAt?:string;canRetry:boolean;pending?:ActivationJob;unprotected?:boolean;position?:Bot;}
@@ -7,18 +8,28 @@ export function robotIssues(presets:RobotPresetView[],jobs:ActivationJob[]):Robo
   return presets.flatMap((preset):RobotIssue[]=>{
     const related=jobs.filter(job=>job.presetId===preset.id).sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt));
     const pending=related.find(activationPending),latestJob=related[0],run=preset.latestRun??preset.activeRun??preset.lastRun;
-    const canRetry=!pending&&!preset.loopEnabled&&!preset.activeRun&&preset.canPlay!==false&&!(run&&isActiveRun(run));
+    const canRetry=canOfferRetry(run,{pending:!!pending,loopEnabled:!!preset.loopEnabled,activeRun:!!preset.activeRun,canPlay:preset.canPlay});
     const make=(label:string,reason:string,at:string,retryAt?:string,source=pending?.id??run?.id??preset.id):RobotIssue[]=>[{key:JSON.stringify([preset.id,source,label,reason]),preset,label,reason,at,retryAt,canRetry,pending}];
     const position=preset.activeRun??run;
     if(position&&isActiveRun(position)){
+      if(position.userStopRequested&&!position.tradingDisabled){
+        return make(STATUS_LABELS.stopping,position.error??'Detención solicitada; nuevas compras desactivadas mientras Binance confirma.',position.updatedAt,undefined,position.id);
+      }
       if(position.status==='ERROR'&&hasUnsentEntryIntent(position)){
-        return make('Entrada pendiente de verificación',position.error??'El servicio volverá a comprobar la entrada.',position.updatedAt,undefined,position.id);
+        return make(STATUS_LABELS.validating,position.error??'El servicio volverá a comprobar la entrada.',position.updatedAt,undefined,position.id);
+      }
+      if(position.entrySubmitted&&!position.entryOrder&&!position.buyCost){
+        return make(STATUS_LABELS.unconfirmed,position.error??'Orden enviada a Binance; falta confirmar su estado. Revisa sin reenviar.',position.updatedAt,undefined,position.id).map(issue=>({...issue,canRetry:false}));
+      }
+      if(position.status==='ENTRY_PARTIALLY_FILLED'||(position.entryOrder?.status==='PARTIALLY_FILLED'&&Number(position.entryOrder.executedQty)>0)){
+        return make(STATUS_LABELS.partial,position.error??'Compra parcial confirmada; falta conciliar el resto y confirmar la protección.',position.updatedAt,undefined,position.id).map(issue=>({...issue,canRetry:false}));
       }
       const recovery=!!position.stopProtection?.recovering;
       const review=requiresPositionReview(position);
       const initial=!position.tradingDisabled&&(position.entryOrder?.status==='FILLED'||!!position.buyCost)&&!position.exitOrder;
-      if(review||recovery||initial){
-        const label=review?'Posición sin protección':recovery?'Recuperando protección':'Protección pendiente';
+      const pendingProtection=!!position.stopProtection?.pending||position.status==='EXIT_CREATING'||(position.exitSubmitted&&!position.exitOrder);
+      if(review||recovery||initial||pendingProtection){
+        const label=review?STATUS_LABELS.reviewExit:STATUS_LABELS.pendingProtection;
         const reason=review?(position.error??'La salida terminó. Revisa la cantidad que queda y confirma cómo protegerla.'):
           recovery?(position.priceError??position.error??'El robot está intentando restaurar la venta de esta posición.'):position.error??'La compra está confirmada. Esperando que Binance confirme la venta de protección.';
         return make(label,reason,position.updatedAt,undefined,position.id).map(issue=>({...issue,canRetry:false,unprotected:true,position:review?position:undefined}));

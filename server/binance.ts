@@ -36,7 +36,7 @@ function localSocketPressure(error:unknown):boolean {
 }
 export interface ExitReplacement {cancelResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';newOrderResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';cancelResponse?:Order;newOrderResponse?:Order;}
 export interface Gateway {
-  environment:Environment;streamStatus:string;readonly accessRejected?:boolean;
+  environment:Environment;streamStatus:string;streamUpdatedAt?:number;readonly accessRejected?:boolean;
   apiRestrictions?():Promise<ApiRestrictions>;
   prices?(symbols?:string[]):Promise<{symbol:string;price:string}[]>;
   marketNow?():number|undefined;
@@ -72,6 +72,8 @@ export class Binance implements Gateway {
   private deniedReads=new Set<string>();
   get accessRejected(){return this.deniedReads.size>0;}
   streamStatus='Desconectado';
+  streamUpdatedAt=Date.now();
+  private updateStreamStatus(status:string){this.streamStatus=status;this.streamUpdatedAt=Date.now();}
   private symbolCache?:{at:number;symbols:SymbolInfo[]};
   private symbolsPending?:Promise<SymbolInfo[]>;
   private accountPending?:Promise<Account>;
@@ -328,37 +330,37 @@ export class Binance implements Gateway {
       let lastActivity=Date.now();
       let subscribed=false;
       const isCurrent=()=>!this.stopped&&this.streamGeneration===generation&&this.ws===ws;
-      this.streamStatus='Conectando';
+      this.updateStreamStatus('Conectando');
       const ws=new WebSocket(this.environment==='real'?'wss://ws-api.binance.com:443/ws-api/v3':'wss://ws-api.testnet.binance.vision/ws-api/v3');this.ws=ws;
       ws.on('ping',()=>{if(isCurrent())lastActivity=Date.now();});
       ws.on('pong',()=>{if(isCurrent())lastActivity=Date.now();});
       ws.on('open',()=>{
         if(!isCurrent())return;
         lastActivity=Date.now();
-        this.subscribeTimer=setTimeout(()=>{if(isCurrent()&&!subscribed){this.streamStatus='Suscripción sin respuesta';ws.close();}},15_000);
+        this.subscribeTimer=setTimeout(()=>{if(isCurrent()&&!subscribed){this.updateStreamStatus('Suscripción sin respuesta');ws.close();}},15_000);
         this.heartbeat=setInterval(()=>{
           if(!isCurrent())return;
-          if(Date.now()-lastActivity>=90_000){this.streamStatus='Conexión estancada';ws.close();return;}
+          if(Date.now()-lastActivity>=90_000){this.updateStreamStatus('Conexión estancada');ws.close();return;}
           try{ws.ping();}catch{ws.close();}
         },30_000);
-        void (async()=>{await this.sync();if(!isCurrent())return;const params:Record<string,string>={apiKey:this.credentials.apiKey,timestamp:this.timestamp(),recvWindow:'5000'};const payload=new URLSearchParams(Object.entries(params).sort(([a],[b])=>a.localeCompare(b))).toString();params.signature=createHmac('sha256',this.credentials.apiSecret).update(payload).digest('hex');ws.send(JSON.stringify({id:randomUUID(),method:'userDataStream.subscribe.signature',params}));})().catch(()=>{if(isCurrent()){this.streamStatus='Error de suscripción';ws.close();}});
+        void (async()=>{await this.sync();if(!isCurrent())return;const params:Record<string,string>={apiKey:this.credentials.apiKey,timestamp:this.timestamp(),recvWindow:'5000'};const payload=new URLSearchParams(Object.entries(params).sort(([a],[b])=>a.localeCompare(b))).toString();params.signature=createHmac('sha256',this.credentials.apiSecret).update(payload).digest('hex');ws.send(JSON.stringify({id:randomUUID(),method:'userDataStream.subscribe.signature',params}));})().catch(()=>{if(isCurrent()){this.updateStreamStatus('Error de suscripción');ws.close();}});
       });
       ws.on('message',raw=>{
         if(!isCurrent())return;
         lastActivity=Date.now();
         try{
           const message=JSON.parse(raw.toString()) as {status?:number;error?:{code?:number};event?:{e:string;c?:string;C?:string}};
-          if(message.status===200){subscribed=true;if(this.subscribeTimer){clearTimeout(this.subscribeTimer);this.subscribeTimer=undefined;}failures=0;this.streamStatus='User Data Stream conectado';onStream?.(true);onEvent();}
-          else if(message.status){if(message.error?.code===-1021)this.syncedAt=-Infinity;this.streamStatus=`Error de suscripción (${message.status})`;ws.close();}
+          if(message.status===200){subscribed=true;if(this.subscribeTimer){clearTimeout(this.subscribeTimer);this.subscribeTimer=undefined;}failures=0;this.updateStreamStatus('User Data Stream conectado');onStream?.(true);onEvent();}
+          else if(message.status){if(message.error?.code===-1021)this.syncedAt=-Infinity;this.updateStreamStatus(`Error de suscripción (${message.status})`);ws.close();}
           if(message.event?.e==='executionReport')onEvent(message.event.C||message.event.c,parseExecutionReport(message.event));
           else if(message.event?.e==='outboundAccountPosition'||message.event?.e==='balanceUpdate')onEvent();
           else if(message.event?.e==='eventStreamTerminated')ws.close();
-        }catch{this.streamStatus='Evento inválido';}
+        }catch{this.updateStreamStatus('Evento inválido');}
       });
-      ws.on('error',error=>{if(!isCurrent())return;diagnostics.log('error','BINANCE_STREAM_ERROR',{environment:this.environment},error);this.streamStatus='BINANCE DESCONECTADO';});
-      ws.on('close',(code,reason)=>{diagnostics.log('warn','BINANCE_STREAM_CLOSED',{environment:this.environment,code,reason:reason.toString(),stopped:this.stopped});if(this.streamGeneration!==generation||this.ws!==ws)return;onStream?.(false);clearStreamTimers();if(!this.stopped){const delay=streamRetryMs(failures++);this.streamStatus='Reconectando en '+delay/1000+' s';if(this.timer)clearTimeout(this.timer);this.timer=setTimeout(connect,delay);}});
+      ws.on('error',error=>{if(!isCurrent())return;diagnostics.log('error','BINANCE_STREAM_ERROR',{environment:this.environment},error);this.updateStreamStatus('BINANCE DESCONECTADO');});
+      ws.on('close',(code,reason)=>{diagnostics.log('warn','BINANCE_STREAM_CLOSED',{environment:this.environment,code,reason:reason.toString(),stopped:this.stopped});if(this.streamGeneration!==generation||this.ws!==ws)return;onStream?.(false);clearStreamTimers();if(!this.stopped){const delay=streamRetryMs(failures++);this.updateStreamStatus('Reconectando en '+delay/1000+' s');if(this.timer)clearTimeout(this.timer);this.timer=setTimeout(connect,delay);}});
       this.rotate=setTimeout(()=>{if(isCurrent())ws.close();},23*60*60*1000);
     };connect();
   }
-  stop(){this.stopped=true;this.streamGeneration++;if(this.timer){clearTimeout(this.timer);this.timer=undefined;}if(this.heartbeat){clearInterval(this.heartbeat);this.heartbeat=undefined;}if(this.subscribeTimer){clearTimeout(this.subscribeTimer);this.subscribeTimer=undefined;}if(this.rotate){clearTimeout(this.rotate);this.rotate=undefined;}this.ws?.close();this.streamStatus='Desconectado';}
+  stop(){this.stopped=true;this.streamGeneration++;if(this.timer){clearTimeout(this.timer);this.timer=undefined;}if(this.heartbeat){clearInterval(this.heartbeat);this.heartbeat=undefined;}if(this.subscribeTimer){clearTimeout(this.subscribeTimer);this.subscribeTimer=undefined;}if(this.rotate){clearTimeout(this.rotate);this.rotate=undefined;}this.ws?.close();this.updateStreamStatus('Desconectado');}
 }

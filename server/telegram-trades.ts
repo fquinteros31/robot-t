@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import Decimal from 'decimal.js';
 import type { Bot, Order } from '../shared/types';
 import type { Gateway } from './binance';
-import { inventoryCost } from './portfolio';
+import { inventoryCost } from './inventory-cost';
 import { withReadBudget } from './read-budget';
 
 export const TELEGRAM_SETTINGS_KEY = 'telegram-price-alerts';

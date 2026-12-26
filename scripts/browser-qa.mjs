@@ -7,6 +7,8 @@ try {
   const page=await browser.newPage({viewport:{width:1440,height:1080}});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.goto('http://127.0.0.1:3002');
+  await page.getByRole('heading',{name:'Asegurar tramos',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Mi cuenta',exact:true}).click();
   await page.getByRole('heading',{name:'Mi cuenta',exact:true}).waitFor();
   await page.getByText('Eventos de prueba locales',{exact:true}).waitFor();
   await page.screenshot({path:'.logs/qa/dashboard-desktop.png',fullPage:true});

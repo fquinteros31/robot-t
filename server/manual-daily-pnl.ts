@@ -55,8 +55,33 @@ export class ManualPnlLedger {
       .run(scope,order.symbol,fill.id,order.orderId,fill.time,chileLocal(new Date(fill.time)).slice(0,10),order.side,segment,JSON.stringify(fill));
   }
 
+  since(scope:string){
+    return this.db.prepare('SELECT since FROM manual_pnl_accounts WHERE scope=?').get(scope)?.since as number|undefined;
+  }
+
+  symbols(scope:string){
+    return this.db.prepare('SELECT DISTINCT symbol FROM manual_pnl_fills WHERE scope=?').all(scope).map(row=>String(row.symbol));
+  }
+
+  *coinMovements(scope:string,environment:string,symbol:string,from:string,until:number){
+    // Earlier purchases and sales establish the remaining FIFO lots at the start of the range.
+    const rows=this.db.prepare(`
+      SELECT f.symbol,f.side,f.day,f.segment,f.data
+      FROM manual_pnl_fills f
+      WHERE f.scope=? AND f.symbol=? AND f.time<? AND NOT EXISTS (
+        SELECT 1 FROM manual_pnl_managed_orders m
+        WHERE m.environment=? AND m.symbol=f.symbol AND m.order_id=f.order_id
+          AND (m.released_at IS NULL OR f.time<m.released_at)
+      ) ORDER BY f.time,f.trade_id
+    `).iterate(scope,symbol,until,environment);
+    function* fills(){
+      for(const {data,...row} of rows)yield {...JSON.parse(String(data)),...row} as RecordedFill;
+    }
+    yield* matchManualFills(fills(),from);
+  }
+
   summary(scope:string,environment:string,day:string):ManualDailyPnl{
-    const since=this.db.prepare('SELECT since FROM manual_pnl_accounts WHERE scope=?').get(scope)?.since as number|undefined;
+    const since=this.since(scope);
     const rows=this.db.prepare(`
       WITH symbols AS (
         SELECT DISTINCT symbol FROM manual_pnl_fills WHERE scope=? AND side='SELL' AND day=?
@@ -74,13 +99,26 @@ export class ManualPnlLedger {
 }
 
 function calculateManualPnl(fills:RecordedFill[],day:string){
-  const inventory=new Map<string,{lots:Lot[];head:number}>();
   let net=new Decimal(0),cost=new Decimal(0),sales=0,pending=0,estimated=0,interrupted=0;
+  for(const {fill,result} of matchManualFills(fills,day)){
+    if(fill.side==='BUY')continue;
+    if(!result){pending++;continue;}
+    sales++;
+    if(result.missingFee)estimated++;
+    if(result.crossedGap)interrupted++;
+    cost=cost.add(result.cost);
+    net=net.add(result.net);
+  }
+  return {net:net.toFixed(),cost:cost.toFixed(),sales,pending,estimated,interrupted};
+}
+
+function* matchManualFills(fills:Iterable<RecordedFill>,from:string){
+  const inventory=new Map<string,{lots:Lot[];head:number}>();
   for(const fill of fills){
     if(fill.managed)continue;
-    const inDay=fill.day===day;
+    const inRange=fill.day>=from;
     if(!fill.symbol.endsWith('USDT')){
-      if(inDay&&fill.side==='SELL')pending++;
+      if(inRange&&fill.side==='SELL')yield {fill};
       continue;
     }
     const base=fill.symbol.slice(0,-4);
@@ -95,6 +133,7 @@ function calculateManualPnl(fills:RecordedFill[],day:string){
         queue.lots.push({quantity:received,unitCost:quote.add(quoteFee).div(received),otherFee,segment:fill.segment});
         inventory.set(fill.symbol,queue);
       }
+      if(inRange)yield {fill};
       continue;
     }
     let remaining=qty.add(baseFee),matchedCost=new Decimal(0),missingFee=otherFee,crossedGap=false;
@@ -106,13 +145,8 @@ function calculateManualPnl(fills:RecordedFill[],day:string){
       crossedGap ||= lot.segment!==fill.segment;
       if(lot.quantity.isZero())queue.head++;
     }
-    if(!inDay)continue;
-    if(remaining.gt(0)){pending++;continue;}
-    sales++;
-    if(missingFee)estimated++;
-    if(crossedGap)interrupted++;
-    cost=cost.add(matchedCost);
-    net=net.add(quote.sub(quoteFee).sub(matchedCost));
+    if(inRange)yield {fill,result:remaining.gt(0)?undefined:{
+      cost:matchedCost,net:quote.sub(quoteFee).sub(matchedCost),missingFee,crossedGap,
+    }};
   }
-  return {net:net.toFixed(),cost:cost.toFixed(),sales,pending,estimated,interrupted};
 }

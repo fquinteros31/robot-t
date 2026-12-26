@@ -1,7 +1,8 @@
 import { CheckboxLabel } from './CheckboxLabel';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { canSetManualStop, expandProtectionTiers, lockedProtectionTier, manualStopChangeSchema, nextProtectionTier, STOP_PROTECTION_TIER_COUNT, stopProtectionProfileSchema, trailingFloor, type ManualStopChange, type ProtectionTier, type StopProtectionProfile, type UnprotectedHolding } from '../shared/stop-protection';
+import { canSetManualStop, expandProtectionTiers, lockedProtectionTier, manualStopChangeSchema, nextProtectionTier, stopProtectionProfileSchema, trailingFloor, type ManualStopChange, type StopProtectionProfile, type UnprotectedHolding } from '../shared/stop-protection';
+import { ProtectionTierTable } from './ProtectionTierTable';
 import type { Bot, BotConfig, Environment, Order, RobotPresetView, ManualProtectionResult } from '../shared/types';
 import { RepeatAfterSale } from './RepeatAfterSale';
 import { confirmExecution } from './confirmExecution';
@@ -20,59 +21,6 @@ import { purchasePnlPercent, purchaseStopPrice, validateInitialStop } from '../s
 
 const envNames:Record<Environment,string>={demo:'Prueba local',testnet:'Binance Testnet',real:'Binance Real'};
 const working=(order?:Order)=>!!order&&['NEW','PARTIALLY_FILLED'].includes(order.status);
-const emptyProfile=():StopProtectionProfile=>({id:crypto.randomUUID(),name:'',tiers:Array(STOP_PROTECTION_TIER_COUNT).fill(null)});
-type ProfileEvent = (fn:()=>Promise<unknown>,message?:string)=>Promise<void>;
-
-
-function ProtectionTierTable({tiers,update,locked=-1}:{tiers:StopProtectionProfile['tiers'];update:(index:number,tier:ProtectionTier|null)=>void;locked?:number}){
-  return <div className="presets-scroll" role="region" aria-label="Tramos de protección"><table className="stop-table stop-profile-table"><thead><tr><th>Tramo</th><th>Activar al subir (%)</th><th>Tipo de venta</th><th>Ganancia del stop o trailing (%)</th><th>Si falla el stop</th><th>Trailing de resguardo (%)</th></tr></thead><tbody>{tiers.map((tier,index)=>{
-    const id=index+1,readOnly=index<=locked;
-    const fallback=tier?.mode==='stop'?tier.fallback:undefined;
-    return <tr key={id}>
-      <td><CheckboxLabel><input type="checkbox" checked={!!tier} disabled={readOnly} onChange={e=>{
-        const preceding=tiers.slice(0,index).reverse().find(Boolean);
-        update(index,e.target.checked?{rise:preceding?preceding.rise+1:1,mode:'stop',gain:preceding?.mode==='stop'?preceding.gain:0.4,fallback:{mode:'trailing',percent:0.5}}:null);
-      }}/>Tramo {id}</CheckboxLabel>{readOnly&&tier&&<small>Alcanzado</small>}</td>
-      <td><NumericInput aria-label={'Subida del tramo '+id+' (%)'} min="0.01" max="10000" step="any" required={!!tier} disabled={readOnly||!tier} value={tier?.rise??''} onChange={e=>tier&&update(index,{...tier,rise:e.target.value===''?NaN:Number(e.target.value)})}/></td>
-      <td><select aria-label={'Tipo de venta del tramo '+id} disabled={readOnly||!tier} value={tier?.mode??'stop'} onChange={e=>tier&&update(index,e.target.value==='stop'?{rise:tier.rise,mode:'stop',gain:0}:{rise:tier.rise,mode:'trailing',percent:1})}><option value="stop">Stop fijo</option><option value="trailing">Trailing SELL</option></select></td>
-      <td><NumericInput aria-label={(tier?.mode==='trailing'?'Trailing':'Ganancia del stop')+' del tramo '+id+' (%)'} min={tier?.mode==='trailing'?'0.01':'0'} max={tier?.mode==='trailing'?'99.99':'10000'} step={tier?.mode==='trailing'?'0.01':'any'} required={!!tier} disabled={readOnly||!tier} value={tier?(tier.mode==='stop'?tier.gain:tier.percent):''} onChange={e=>{
-        if(!tier)return;
-        const percent=e.target.value===''?NaN:Number(e.target.value);
-        update(index,tier.mode==='stop'?{...tier,gain:percent}:{...tier,percent});
-      }}/></td>
-      <td><select aria-label={'Resguardo del tramo '+id} disabled={readOnly||tier?.mode!=='stop'} value={fallback?.mode??''} onChange={e=>tier?.mode==='stop'&&update(index,{...tier,fallback:e.target.value==='trailing'?{mode:'trailing',percent:0.5}:e.target.value==='market'?{mode:'market'}:undefined})}><option value="">Conservar o restaurar anterior</option><option value="trailing">Trailing SELL de resguardo</option><option value="market">Vender a mercado si cruzó el stop</option></select></td>
-      <td><NumericInput aria-label={'Trailing de resguardo del tramo '+id+' (%)'} min="0.01" max="99.99" step="0.01" disabled={readOnly||fallback?.mode!=='trailing'} required={fallback?.mode==='trailing'} value={fallback?.mode==='trailing'?fallback.percent:''} onChange={e=>tier?.mode==='stop'&&update(index,{...tier,fallback:{mode:'trailing',percent:e.target.value===''?NaN:Number(e.target.value)}})}/></td>
-    </tr>;
-  })}</tbody></table></div>;
-}
-
-export function StopProfilesSettings({profiles,busy,action}:{profiles:StopProtectionProfile[];busy:boolean;action:ProfileEvent}){
-  const [draft,setDraft]=useState<StopProtectionProfile>(emptyProfile);
-  const [error,setError]=useState('');
-  const update=(index:number,tier:ProtectionTier|null)=>setDraft(current=>({...current,tiers:current.tiers.map((value,i)=>i===index?tier:value)}));
-  function save(e:FormEvent){
-    e.preventDefault();setError('');
-    const validated=stopProtectionProfileSchema.safeParse(draft);
-    if(!validated.success){setError(validated.error.issues[0]?.message??'Revisa los tramos');return;}
-    void action(()=>api('/stop-protection/profiles/'+draft.id,validated.data,'PUT'),'Perfil de tramos guardado.');
-  }
-  return <section className="settings-card stop-profiles" id="stop-profiles"><h2>Asegurar tramos</h2>
-    <p className="hint">Activa hasta {STOP_PROTECTION_TIER_COUNT} tramos por perfil. Las subidas y los stop fijos se miden desde el precio promedio de compra.</p>
-    <form onSubmit={save}><fieldset disabled={busy} className="plain-fields">
-      <div className="compact-fields stop-profile-header">
-        <label className="field">Perfil guardado<select value={profiles.some(profile=>profile.id===draft.id)?draft.id:''} onChange={e=>{setError('');setDraft(profiles.find(profile=>profile.id===e.target.value)??emptyProfile());}}><option value="">Nuevo perfil</option>{profiles.map(profile=><option key={profile.id} value={profile.id}>{profile?.name??'Observación de venta sin tramos'}</option>)}</select></label>
-        <label className="field">Nombre del perfil<input value={draft.name} required maxLength={60} placeholder="Normal, Agresiva…" onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
-        <button type="button" className="button secondary" onClick={()=>{setDraft(emptyProfile());setError('');}}>Nuevo perfil</button>
-        <button type="button" className="button secondary" disabled={!draft.tiers.some(Boolean)} onClick={()=>{setDraft({...structuredClone(draft),id:crypto.randomUUID(),name:(draft.name+' copia').trim().slice(0,60)});setError('');}}>Duplicar perfil</button>
-      </div>
-      <ProtectionTierTable tiers={draft.tiers} update={update}/>
-      <p className="hint">El trailing de resguardo sigue desde su propia activación. Si el precio recupera la subida del tramo, el robot reintenta el stop fijo cuando mejore la protección activa.</p>
-      {error&&<p className="alert" role="alert">{error}</p>}
-      <button className="button primary" type="submit">Guardar perfil</button>
-    </fieldset></form>
-  </section>;
-}
-
 interface Choices {buys:{orderId:number;time:number;quantity:string;netQuantity?:string;cost:string;tracking?:'active'|'finished'|'archived';archivedExitId?:number;archivedQuantityUpperBound?:string;archivedGrossQuantityUpperBound?:string;archivedSellPercent?:number}[];exits:Order[];coinProfile?:StopProtectionProfile;quantityStep?:string;}
 const replaceableExit=(order:Order)=>order.status==='NEW'&&Number(order.executedQty)===0;
 const availableBuy=(buy:Choices['buys'][number])=>buy.tracking!=='active'&&buy.tracking!=='finished';
@@ -112,9 +60,10 @@ const bySymbol=(a:PositionRow,b:PositionRow)=>a.bot.config.symbol.localeCompare(
 const pausedPosition=(bot:Bot)=>bot.stopProtection?.paused||
   (bot.userStopRequested&&!bot.stopProtection?.resumedAfterStop?'Seguimiento detenido':undefined);
 function positionRow(bot:Bot):PositionRow{
-  const state=bot.stopProtection;
-  const status=state?.pending?'Cambio pendiente de confirmar':state?.recovering?'Restaurando protección':
-    pausedPosition(bot)??(working(bot.exitOrder)?bot.manualSaleWatch?'Solo observando venta':'En seguimiento':'Revisar salida');
+  const state=bot.stopProtection,stopped=pausedPosition(bot);
+  const status=state?.pending||state?.recovering?'Protección pendiente':
+    stopped?(bot.userStopRequested&&!state?.resumedAfterStop?'Detención solicitada':'Solo observación'):
+    working(bot.exitOrder)?bot.manualSaleWatch?'Solo observación':'En seguimiento':'Salida por revisar';
   return {bot,valuation:openPositionValuation(bot),stop:positionStop(bot),status,currentTier:(state?.reached??-1)+1};
 }
 
@@ -467,6 +416,13 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
       setPositions(current=>current.map(row=>row.id===id?bot:row));
     }catch(error){setActionError((error as Error).message);}finally{setPendingAction(undefined);}
   }
+  async function stopRobot(id:string){
+    setPendingAction(id);setActionError('');setConfirmation('');
+    try{
+      await api(`/bots/${id}/cancel`,{});
+      setConfirmation('Detención solicitada. Binance confirmará la cancelación de la entrada y conservará la salida si ya compró.');
+    }catch(error){setActionError((error as Error).message);}finally{setPendingAction(undefined);}
+  }
   async function saveManualStop(id:string,change:ManualStopChange){
     setPendingAction(id);setConfirmation('');
     try{
@@ -531,7 +487,8 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
         const qty=order&&working(order)?Number(order.origQty)-Number(order.executedQty):undefined;
         const peak=state?.peakPrice&&Number(bot.averageBuyPrice)>0?(Number(state.peakPrice)/Number(bot.averageBuyPrice)-1)*100:undefined;
         const pnl=valuation?.market,pnlClass=pnl&&Number(pnl.pnl)<0?'negative':'positive';
-        return <tr key={bot.id}><td><strong><CoinLink symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayNumber(bot.averageBuyPrice)} USDT</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
+        const contextId=`position-context-${bot.id}`;
+        return <tr key={bot.id} data-status={status}><td><span id={contextId} className="sr-only">{bot.config.symbol} · {envNames[bot.environment]} · {status}</span><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayNumber(bot.averageBuyPrice)} USDT</small><small className="mobile-row-status table-status" aria-hidden="true">{status}</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
           <td>{pnl?<strong className={pnlClass}>{value(pnl.percent)}%</strong>:'—'}</td>
           <td>{pnl?<strong className={pnlClass}>{value(pnl.pnl)} USDT</strong>:'—'}<small>{stale?'Precio sin actualizar':displayNumber(bot.price)+' USDT · '+readableTime(at)}</small></td>
           <PositionStopCell bot={bot} stop={stop} busy={!!pendingAction} onSave={saveManualStop}/>
@@ -545,19 +502,20 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
               <small>{tier.mode==='stop'?`Stop fijo +${displayNumber(tier.gain)}% desde compra`:`Trailing ${displayNumber(tier.percent)}% desde máximo`}</small>
               {tier.mode==='stop'&&tier.fallback&&<small>{tier.fallback.mode==='trailing'?`Resguardo Trailing ${displayNumber(tier.fallback.percent)}%`:'Resguardo a mercado'}</small>}
             </>:<small>{profile?'Sin tramo pendiente':'Sin perfil de tramos'}</small>}
-            {profile&&<button className="button secondary" type="button" disabled={!!pendingAction} aria-label={`Ver y editar tramos de ${bot.config.symbol}`} onClick={()=>setProfilePosition(bot)}>Ver tramos</button>}
+            {profile&&<button className="button secondary" type="button" disabled={!!pendingAction} aria-describedby={contextId} aria-label={`Ver y editar tramos de ${bot.config.symbol}`} onClick={()=>setProfilePosition(bot)}>Ver tramos</button>}
           </td>
           <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayNumber(trailingDistance(bot))+'%':'Stop '+displayNumber(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayNumber(qty)} · #{order!.orderId}</small></>:'Sin venta activa confirmada'}</td>
           <td>{bot.config.loop?value(bot.loopCumulativePnlPercent??'0')+'%':'—'}</td>
           <td>{bot.config.loop?value(bot.loopCumulativePnlUsdt??'0')+' USDT':'—'}</td>
-          <td>{status}{peak!==undefined&&<small>Máximo desde compra {peak>=0?'+':''}{value(peak)}%</small>}{bot.error&&<small>{bot.error}</small>}{bot.priceError&&<small>{bot.priceError}</small>}{state?.recovering&&!state.pending&&<button type="button" className="button secondary" disabled={!!pendingAction} onClick={()=>void pause(bot.id)}>Pausar recuperación</button>}{bot.manualSaleWatch?<button type="button" className="button primary" disabled={!profiles.length||!!pendingAction} onClick={()=>setForm({resume:bot})}>Activar tramos sin perder la espera</button>:!state?.pending&&!state?.recovering&&(paused||!working(order)?<button type="button" className="button secondary" disabled={!!pendingAction} onClick={()=>setForm({resume:bot})}>Retomar seguimiento</button>:<button type="button" className="button secondary" disabled={!!pendingAction} onClick={()=>void pause(bot.id)}>Pausar seguimiento</button>)}
+          <td>{status}{peak!==undefined&&<small>Máximo desde compra {peak>=0?'+':''}{value(peak)}%</small>}{bot.error&&<small>{bot.error}</small>}{bot.priceError&&<small>{bot.priceError}</small>}{state?.recovering&&!state.pending&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar recuperación</button>}{bot.manualSaleWatch?<button type="button" className="button primary" disabled={!profiles.length||!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Activar tramos sin perder la espera</button>:!state?.pending&&!state?.recovering&&(paused||!working(order)?<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Retomar seguimiento</button>:<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar seguimiento</button>)}
+            {!bot.manualPosition&&bot.presetId&&!bot.tradingDisabled&&!bot.userStopRequested&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void stopRobot(bot.id)}>Detener</button>}
             {canRemovePositionTracking(bot)&&(removeConfirm===bot.id
               ? <div className="inline-confirm" role="group" aria-label={`Eliminar seguimiento de ${bot.config.symbol}`}>
                 <span>La compra saldrá de la tabla y podrás agregarla de nuevo. La orden de venta que esté abierta seguirá en Binance.</span>
-                <button type="button" className="button danger" disabled={!!pendingAction} onClick={()=>void removeTracking(bot)}>Sí, eliminar seguimiento</button>
+                <button type="button" className="button danger" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void removeTracking(bot)}>Sí, eliminar seguimiento</button>
                 <button type="button" className="button secondary" disabled={!!pendingAction} onClick={()=>setRemoveConfirm(undefined)}>Volver</button>
               </div>
-              : <button type="button" className="button delete-preset" disabled={!!pendingAction} onClick={()=>{setActionError('');setRemoveConfirm(bot.id);}}>Eliminar del seguimiento</button>)}
+              : <button type="button" className="button delete-preset" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>{setActionError('');setRemoveConfirm(bot.id);}}>Eliminar del seguimiento</button>)}
           </td></tr>;
       })}</tbody>
     </table></div></>}

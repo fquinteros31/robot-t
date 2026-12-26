@@ -6,7 +6,7 @@ import { configSchema } from '../server/rules';
 import { ActivationProposals } from '../server/activation-service';
 import { ActivationOperations } from '../server/activation-operations';
 import { startService } from '../server/service';
-import type { RobotPreset } from '../shared/types';
+import type { Bot, RobotPreset } from '../shared/types';
 import { fakeCredentials, localApi } from './helpers/local-api';
 
 const config=configSchema.parse({
@@ -17,6 +17,53 @@ function preset(environment:RobotPreset['environment']='demo'):RobotPreset{
   const now=new Date().toISOString();
   return {id:randomUUID(),sortOrder:1,environment,config,createdAt:now,updatedAt:now};
 }
+
+test('compact dashboard keeps terminal notices incremental and history pages keep aggregate totals',async()=>{
+  const api=await localApi();
+  try{
+    const session=await api.call('/session');
+    assert.ok(session.cookie);
+    const auth={cookie:session.cookie,'x-csrf-token':session.body.csrf};
+    const get=(path:string)=>api.call(path,'GET',undefined,auth);
+    const time='2026-10-09T13:00:00Z';
+    const run:Bot={id:randomUUID(),environment:'demo',config,status:'ENTRY_PENDING',capitalReserved:'50',
+      entryClientId:'buy',exitClientId:'sell',entrySubmitted:true,exitSubmitted:false,tradingDisabled:false,createdAt:time,updatedAt:time};
+    for(let i=0;i<30;i++)api.store.save({...run,id:randomUUID(),status:'COMPLETED',finishedAt:time,buyCost:'50',realizedPnl:'1'});
+    api.store.save(run);
+    const snapshot=api.store.viewSnapshot.bind(api.store);
+    let fullSnapshots=0;
+    api.store.viewSnapshot=()=>{fullSnapshots++;return snapshot();};
+    const first=(await get('/dashboard?view=active')).body;
+    assert.deepEqual(first.bots.map((bot:Bot)=>bot.id),[run.id]);
+    assert.equal(first.historyCount,30);
+    assert.equal(first.terminalBots,undefined);
+    const presets=(await get('/presets/state')).body;
+    assert.equal((await get('/presets/state?since='+presets.version)).body.presets,undefined);
+    assert.equal(fullSnapshots,0);
+    assert.equal((await get('/dashboard')).body.bots.length,31);
+    api.store.save({...run,status:'COMPLETED',finishedAt:time,buyCost:'50',realizedPnl:'2'});
+    const second=(await get('/dashboard?view=active&since='+first.botsVersion+'&historySince='+encodeURIComponent(first.historyVersion))).body;
+    assert.deepEqual(second.bots,[]);
+    assert.deepEqual(second.terminalBots.map((bot:Bot)=>bot.id),[run.id]);
+    assert.equal(second.historyCount,31);
+    const unchanged=(await get('/dashboard?view=active&since='+second.botsVersion+'&historySince='+encodeURIComponent(second.historyVersion))).body;
+    assert.equal(unchanged.bots,undefined);
+    assert.equal(unchanged.terminalBots,undefined);
+    assert.equal(fullSnapshots,1);
+    const path='/history?environment=demo&result=completed&size=10';
+    const page=(await get(path)).body;
+    assert.equal(page.groups[0].bots.length,10);
+    assert.equal(page.overview.total.net,32);
+    const next=(await get(path+'&cursor='+page.next+'&overviewRevision='+page.revision)).body;
+    assert.equal(next.groups[0].bots.length,10);
+    assert.equal(next.overview,undefined);
+    assert.equal((await get('/daily-pnl/robots?environment=demo&day=2026-10-09')).body.robot.net,32);
+    const preview={environment:'demo',revision:first.historyRevision};
+    const stale=await api.call('/bots/history/cancelled','DELETE',preview,{...auth,'Content-Length':String(Buffer.byteLength(JSON.stringify(preview)))});
+    assert.equal(stale.status,409,JSON.stringify(stale.body));
+    assert.deepEqual(api.outbound,[]);
+  }finally{await api.close();}
+});
 
 test('local HTTP routes enforce origin, session, CSRF and schemas before creating a Demo activation',async()=>{
   const api=await localApi({real:true});

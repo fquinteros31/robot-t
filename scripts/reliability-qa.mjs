@@ -37,13 +37,16 @@ try{
     else if(path==='/api/presets'||path==='/api/activations'||path==='/api/activation-operations'||path==='/api/symbols'||path==='/api/stop-protection/positions')data=[];
     else if(path==='/api/public-ip')data={ip:'203.0.113.10',checkedAt:Date.now()};
     else if(path==='/api/system')data={storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},mode:'stable',uptimeSeconds:10,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:1,p99Ms:1,utilization:0}};
-    else if(path==='/api/stop-protection/activity')data={stepPercent:1,items:[]};
+    else if(path==='/api/stop-protection/activity')data={stepPercent:1,entries:[]};
+    else if(path==='/api/stop-protection/unprotected')data={environment:'demo',rows:[]};
     else{unexpected.push(`${method} ${path}`);await route.fulfill({status:404,json:{code:'QA_UNMOCKED_API',error:'Unexpected route'}});return;}
     await route.fulfill({json:data});
   });
   const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
   await page.clock.install();
   await page.goto(server.url);
+  await expect(page.getByRole('heading',{name:'Asegurar tramos',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Mi cuenta',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Mi cuenta',exact:true})).toBeVisible();
   balanceFailed=true;
   await page.clock.fastForward(6_000);
@@ -71,7 +74,7 @@ try{
   brokenRender=true;await page.clock.fastForward(6_000);
   await expect(page.getByRole('heading',{name:'No se pudo mostrar la aplicación'})).toBeVisible();
   brokenRender=false;await page.getByRole('button',{name:'Recargar aplicación'}).click();
-  await expect(page.getByRole('heading',{name:'Mi cuenta',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Asegurar tramos',exact:true})).toBeVisible();
 
   assert.equal(portfolioHits,0,'must never query retired /api/portfolio routes');
   assert.deepEqual(mutations,[]);assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);

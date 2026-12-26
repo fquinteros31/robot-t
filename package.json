@@ -1,6 +1,6 @@
 {
   "name": "spot-robots", "version": "1.0.0", "private": true, "type": "module",
-  "scripts": {"dev": "concurrently -k -n api,web \"npm:dev:server\" \"npm:dev:web\"", "dev:web": "vite", "dev:server": "tsx watch server/index.ts", "typecheck": "tsc --noEmit", "build": "tsc --noEmit && vite build", "start": "tsx server/index.ts", "test": "tsx --test tests/*.test.ts", "qa:smoke": "node scripts/reliability-qa.mjs && node --import tsx scripts/save-execute-qa.mjs"},
+  "scripts": {"dev": "concurrently -k -n api,web \"npm:dev:server\" \"npm:dev:web\"", "dev:web": "vite", "dev:server": "tsx watch server/index.ts", "typecheck": "tsc --noEmit", "build": "tsc --noEmit && vite build", "start": "tsx server/index.ts", "test": "tsx --test tests/*.test.ts", "qa:smoke": "node scripts/reliability-qa.mjs && node --import tsx scripts/save-execute-qa.mjs", "qa:full": "node scripts/qa-full.mjs"},
   "dependencies": {"decimal.js": "^10.6.0", "express": "^5.1.0", "helmet": "^8.1.0", "react": "^19.1.1", "react-dom": "^19.1.1", "ws": "^8.18.3", "zod": "^4.1.5"},
   "devDependencies": {"@types/express": "^5.0.3", "@types/node": "^22.18.0", "@types/react": "^19.1.12", "@types/react-dom": "^19.1.9", "@types/ws": "^8.18.1", "@vitejs/plugin-react": "^5.0.2", "concurrently": "^9.2.1", "tsx": "^4.20.5", "typescript": "^5.9.2", "vite": "^7.1.4", "@playwright/test": "^1.55.0"}
 }

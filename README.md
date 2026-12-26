@@ -2,6 +2,16 @@
 
 Aplicación local en español: React + TypeScript + Vite, Express + TypeScript y SQLite. El puerto 3002 es fijo (`strictPort`); el backend escucha solamente en 127.0.0.1:4002. No utiliza ni detiene servicios en 3000 o 3001.
 
+## Documentación
+
+El [plan de mejoras vigente](docs/PLAN_MEJORAS.md) recoge la revisión general y el orden de trabajo propuesto.
+
+- **Este README:** instalación, operación, respaldo, restauración y límites del servicio local.
+- **[OPTIMIZADOR.md](OPTIMIZADOR.md):** búsqueda de combinaciones, informes `.md` y límites de simulación.
+- **[DIAGNOSTICOS.md](DIAGNOSTICOS.md):** registros, redacción y recorridos para recuperar una incidencia.
+- **[docs/GUIA_CSV.md](docs/GUIA_CSV.md):** ayuda en pantalla y CSV; se genera desde `shared/robot-guide.ts` con `node --import tsx scripts/export-robot-guide.mjs`.
+- **[docs/LEGADO_CARTERA.md](docs/LEGADO_CARTERA.md):** qué era la cartera retirada, qué se eliminó y qué se conserva por compatibilidad (`410`, costo de inventario para Telegram y segunda oportunidad histórica).
+
 ## Ejecutar
 
 Para dejar robots programados, usa el modo estable en Windows:
@@ -10,7 +20,7 @@ Para dejar robots programados, usa el modo estable en Windows:
 .\scripts\start-stable.ps1
 ```
 
-Compila antes de iniciar y mantiene la aplicación en **http://127.0.0.1:3002**, sin reinicios por cambios de archivos. Si ya está abierto el modo desarrollo de este proyecto, usa `.\scripts\start-stable.ps1 -ReplaceDevelopment`. El script comprueba que no haya una fase crítica y verifica los procesos antes de sustituirlos. `scripts/stop.ps1` detiene el supervisor y su backend. Si el backend falla, el supervisor lo vuelve a iniciar con espera progresiva; no reenvía solicitudes de compra ni cancelación. Los robots y las intenciones persistidas se recuperan desde SQLite.
+Compila antes de iniciar y mantiene la aplicación en **http://127.0.0.1:3002**, sin reinicios por cambios de archivos. Si ya está abierto el modo desarrollo de este proyecto, usa `.\scripts\start-stable.ps1 -ReplaceDevelopment`. El script comprueba que no haya una fase crítica y verifica los procesos antes de sustituirlos. Antes de activar el candidato guarda la versión anterior completa de `dist` en `.logs/stable-previous`; si la nueva API no supera la comprobación de inicio, restaura esa versión y deja el servicio detenido para revisión. Con `-SkipBuild` exige un `release-manifest.json` compatible con `dist`. `scripts/stop.ps1` detiene el supervisor y su backend. Si el backend falla, el supervisor lo vuelve a iniciar con espera progresiva; no reenvía solicitudes de compra ni cancelación. Los robots y las intenciones persistidas se recuperan desde SQLite.
 
 El modo estable requiere mantener el computador encendido y conectado. No evita una suspensión manual, un corte de energía ni una caída de Internet. `npm run dev` queda disponible para desarrollar, con recarga automática.
 
@@ -41,8 +51,12 @@ Los registros y los PID propios quedan en `.logs/`. `stop.ps1` comprueba que cad
 ```powershell
 npm test
 npm run build
+npm run qa:smoke
+npm run qa:full
 npm start
 ```
+
+`npm run qa:full` ejecuta tipos, pruebas, compilación temporal, verificación de sintaxis PowerShell y todos los guiones de navegador aislados sobre el build de prueba; exige Chrome disponible, no arranca la API operativa y escribe el resumen en `.logs/qa-full-report.json`.
 
 `npm start` sirve la versión compilada desde http://127.0.0.1:4002. El modo desarrollo mantiene el frontend en 3002.
 
@@ -207,6 +221,20 @@ Cerrar el navegador no afecta al backend. Si el backend está apagado durante BU
 - Las credenciales de un perfil no se pueden cambiar ni eliminar con robots pendientes o programados en ese mismo entorno. Cambiar la cuenta mostrada no detiene ni transforma los robots.
 - Carpeta `data/`: base SQLite, WAL y clave protegida. No versionar ni compartir. DPAPI requiere el mismo usuario Windows para abrir la clave después de reiniciar.
 - Tablas: settings, bots, orders, fills, trades y events; tablas auxiliares separadas para el adaptador de pruebas.
+
+## Por moneda
+
+Abre **Por moneda** o pulsa el gráfico junto a un par en Mi cuenta, Robots, Historial, bStocks o Asegurar tramos. El enlace con flecha sigue abriendo Binance. Puedes buscar `BTC`, `BTCUSDT` o `BTC/USDT`. El selector del análisis permite revisar otro entorno sin cambiar la cuenta de operación.
+
+La consulta inicial cubre desde el día 1 del mes hasta hoy en Chile. Ambas fechas son inclusivas. Las flechas cambian de mes y **Mes actual** restablece el intervalo. Los gráficos muestran los días con resultados calculados. Mueve el puntero o usa el control bajo los gráficos para consultar un día.
+
+- **Manual** agrupa compras manuales con tramos, ventas observadas y ventas directas registradas. El costo de las directas se asigna a las compras registradas más antiguas, incluso si son anteriores al período.
+- **Robot** incluye cierres de entradas automáticas normales y de repetición, aunque utilicen tramos.
+- **Ambos** reúne los dos orígenes. El retorno divide el P/L neto por el costo vendido. Cada ejecución de venta directa cuenta como un resultado y cada operación cerrada por el motor cuenta como otro. La caída máxima se calcula sobre el acumulado al cierre de cada día.
+
+Las órdenes gestionadas se excluyen del cálculo directo. El registro manual pertenece al perfil conectado y puede tener interrupciones. Los cierres del motor se conservan por entorno y pueden incluir perfiles anteriores. La pantalla consulta datos locales y muestra advertencias si faltan costos, comisiones o cobertura. Eliminar una ejecución del historial también la retira de estas estadísticas.
+
+**Robots y tramos actuales** muestra las ejecuciones, la cola y las configuraciones de la moneda en el entorno consultado, incluso al revisar meses anteriores. El P/L abierto se presenta aparte. La actividad reciente se filtra por fechas entre los últimos 20 avisos globales que conserva el servicio.
 
 ## P/L
 

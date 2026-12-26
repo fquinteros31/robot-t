@@ -8,7 +8,7 @@ import {
 } from '../shared/telegram-alerts';
 import type { Bot } from '../shared/types';
 import type { Gateway } from './binance';
-import { inventoryCost } from './portfolio';
+import { inventoryCost } from './inventory-cost';
 import { withReadBudget } from './read-budget';
 import type { Vault } from './security';
 import type { Store } from './store';

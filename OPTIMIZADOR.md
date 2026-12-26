@@ -1,5 +1,7 @@
 # Buscar combinaciones en Probar robot
 
+> Documentación relacionada: [README](README.md) para operación y respaldo, [DIAGNOSTICOS.md](DIAGNOSTICOS.md) para incidentes y [docs/GUIA_CSV.md](docs/GUIA_CSV.md) para la guía y CSV del robot.
+
 ## Persecución por caída y Solo persecución
 
 El buscador incluye **Incluir persecución por caída en la búsqueda** y **Solo persecución por caída (omitir compra principal)**. Puedes activarlas directamente en Buscar combinaciones, aunque no las hayas elegido en la configuración de la izquierda.

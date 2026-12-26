@@ -44,7 +44,7 @@ test('history pages split days without reducing their totals and clamp after del
   assert.equal(historyPage(days,3,2).page,2);
   assert.equal(historyPage(new Map(),1,25).groups.length,0);
 });
-import { deleteCancelledHistory, deleteFinishedHistory } from '../server/history';
+import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, readDailyRobotPnl } from '../server/history';
 import { cancelledHistory, isHistoryRun, isRepeatAttemptRestart } from '../shared/history';
 import { isActiveRun } from '../shared/execution-state';
 import { botAlerts } from '../shared/bot-alerts';
@@ -96,5 +96,63 @@ test('deleting history cannot remove the latest state needed by an enabled repet
     assert.equal(store.bot(latest.id).id,latest.id);assert.equal(store.preset(presetId).loopEnabled,true);assert.throws(()=>deleteFinishedHistory(store,latest.id),/repetición activa/);
     const active=bot({status:'ERROR',tradingDisabled:false});store.save(active);assert.throws(()=>deleteFinishedHistory(store,active.id),/finalizadas/);
     store.savePreset({...preset,loopEnabled:false});assert.deepEqual(deleteCancelledHistory(store,{environment:'all'}),{deleted:1,retained:0});assert.equal(store.bot(active.id).id,active.id);
+  }finally{store.close();}
+});
+
+test('history cursor keeps tie order and whole-filter totals without resending the overview',()=>{
+  const store=new Store(':memory:');
+  try{
+    const rows=[bot({status:'COMPLETED',realizedPnl:'4'}),bot({status:'COMPLETED',realizedPnl:'-1'}),bot({status:'COMPLETED',realizedPnl:'2',finishedAt:'2026-10-10T02:59:59Z'})];
+    const unrelated=bot({status:'COMPLETED',realizedPnl:'50',environment:'testnet'});
+    for(const run of [...rows,unrelated,bot({entryCancelReason:'loop-timeout'}),bot({status:'ERROR'})])store.save(run);
+    const read=createHistoryReader(store),filter={environment:'real',result:'completed',symbol:'BTC',day:'2026-10-09'} as const;
+    const first=read(filter,2);
+    assert.equal(first.count,3);
+    assert.deepEqual(first.groups[0].bots.map(run=>run.id),[rows[2].id,rows[0].id]);
+    assert.deepEqual(first.overview?.total,realizedSummary(rows));
+    assert.deepEqual(first.overview?.performance,historyPerformance(rows));
+    assert.equal(first.overview?.accounts.real,3);
+    assert.equal(first.groups[0].count,3);
+    const second=read(filter,2,first.next,first.revision);
+    assert.deepEqual(second.groups[0].bots.map(run=>run.id),[rows[1].id]);
+    assert.equal(second.previous,first.groups[0].bots[0].id);
+    assert.equal(second.overview,undefined);
+    store.deleteHistory(rows[1].id);
+    const afterDelete=read(filter,2,first.next,first.revision);
+    assert.equal(afterDelete.count,2);
+    assert.equal(afterDelete.start,0);
+    assert.equal(afterDelete.overview?.total.net,6);
+  }finally{store.close();}
+});
+
+test('daily realization uses the Chilean day across the missing midnight on DST start',()=>{
+  const store=new Store(':memory:');
+  try{
+    for(const [finishedAt,realizedPnl] of [['2026-09-06T03:59:59Z','100'],['2026-09-06T04:00:00Z','3'],['2026-09-07T02:59:59Z','2'],['2026-09-07T03:00:00Z','100']]){
+      store.save(bot({status:'COMPLETED',finishedAt,realizedPnl}));
+    }
+    assert.equal(readDailyRobotPnl(store,'real','2026-09-06').robot.net,5);
+  }finally{store.close();}
+});
+
+test('active-price updates leave history alone and a terminal change is reported by sequence',()=>{
+  const store=new Store(':memory:');
+  try{
+    const run=bot({status:'ENTRY_PENDING',tradingDisabled:false});
+    store.save(run);
+    const revision=store.historyRevision();
+    store.save({...run,price:'101'});
+    assert.equal(store.historyRevision(),revision);
+    const closed={...run,status:'COMPLETED' as const};
+    store.save(closed);
+    assert.deepEqual(store.activeBots(),[]);
+    const changes=store.terminalChanges(revision);
+    assert.equal(changes[0].id,run.id);
+    assert.ok(botAlerts(run,changes[0]).includes('sell'));
+    assert.deepEqual(store.terminalChanges(store.historyRevision()),[]);
+    assert.equal(store.historyCount(store.historyRevision()),1);
+    store.save(run);
+    assert.equal(store.historyCount(store.historyRevision()),0);
+    assert.deepEqual(store.terminalChanges(revision),[]);
   }finally{store.close();}
 });

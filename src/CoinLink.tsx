@@ -1,6 +1,19 @@
-import type { ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
+import type { Environment } from '../shared/types';
+import { Icon } from './ui-common';
 
-export function CoinLink({symbol, children}: {symbol:string; children?:ReactNode}) {
+export const CoinNavigation=createContext<((symbol:string,environment?:Environment)=>void)|undefined>(undefined);
+
+export function CoinStatsButton({symbol,environment}:{symbol:string;environment?:Environment}){
+  const open=useContext(CoinNavigation);
+  if(!open)return null;
+  const label='Ver estadísticas de '+symbol;
+  return <button type="button" className="coin-stats-link" title={label} aria-label={label}
+    onClick={event=>{event.stopPropagation();open(symbol,environment);}}><Icon name="chart" size={16}/></button>;
+}
+
+export function CoinLink({symbol, children,environment,stats=true}: {symbol:string; children?:ReactNode;environment?:Environment;stats?:boolean}) {
   const pair = encodeURIComponent(symbol.replace(/USDT$/, '_USDT'));
-  return <a className="coin-link" href={'https://www.binance.com/es/trade/'+pair+'?type=spot'} target="_blank" rel="noopener noreferrer">{children??symbol} ↗</a>;
+  return <><a className="coin-link" href={'https://www.binance.com/es/trade/'+pair+'?type=spot'} target="_blank" rel="noopener noreferrer">{children??symbol} ↗</a>
+    {stats&&<CoinStatsButton symbol={symbol} environment={environment}/>}</>;
 }

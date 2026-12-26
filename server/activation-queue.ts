@@ -1,4 +1,4 @@
-import { diagnostics } from './diagnostics';
+import { diagnostics, withDiagnosticContext } from './diagnostics';
 import { randomUUID } from 'node:crypto';
 import type { Bot, RobotPreset } from '../shared/types';
 import { activationPending, type ActivationJob } from '../shared/activations';
@@ -81,7 +81,10 @@ export class ActivationQueue {
     const next=jobs.filter(j=>activationPending(j)||retained.has(j.id));
     this.store.transaction(()=>{
       this.store.set('activation-queue',next);
-      for(const [presetId,kind] of events)this.store.event(presetId,kind);
+      for(const [presetId,kind] of events){
+        const related=next.find(job=>job.presetId===presetId);
+        this.store.event(presetId,kind,related?{activationId:related.id}:{});
+      }
       write?.();
     });
     this.jobs=next;
@@ -130,7 +133,7 @@ export class ActivationQueue {
     if(events.length)this.commit(next,events);
   }
   private async runJob(running:StoredJob){
-    const job={...running};
+    const job={...running},started=Date.now();
     let due:number|undefined;
     let event:string;
     try{
@@ -138,7 +141,7 @@ export class ActivationQueue {
       if(!existing)assertActivationDeadline(job.startDeadlineAt);
       due=this.due(job);
       if(!existing&&due!==undefined&&due<=Date.now())throw new Error('La hora programada de Chile ya pasó antes de activar el robot. No se envió ninguna orden.');
-      const bot=await this.run(job.preset,job.id,job.startDeadlineAt);
+      const bot=await withDiagnosticContext({activationId:job.id,executionId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,phase:'activation'},()=>this.run(job.preset,job.id,job.startDeadlineAt));
       if(bot.status==='CANCELLED'&&bot.startDeadlineAt&&!bot.startedAt&&!bot.entrySubmitted){
         Object.assign(job,this.expired(job));
         event='PRESET_RETRY_DEADLINE_EXPIRED';
@@ -149,7 +152,7 @@ export class ActivationQueue {
         job.status='completed';job.error=undefined;job.retryAt=undefined;
         event='PRESET_QUEUED_ACTIVATION_COMPLETED';
       }
-    }catch(e){diagnostics.log('error','ACTIVATION_ERROR',{jobId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,retryCount:job.retryCount},e);
+    }catch(e){diagnostics.log('error','ACTIVATION_ERROR',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,operationId:undefined,phase:'activation',jobId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,retryCount:job.retryCount,durationMs:Date.now()-started,nextCheckAt:job.retryAt},e);
       if(!this.store.hasBot(job.id)&&(e instanceof ActivationDeadlineError||job.startDeadlineAt&&Date.now()>=Date.parse(job.startDeadlineAt))){
         Object.assign(job,this.expired(job));
         event='PRESET_RETRY_DEADLINE_EXPIRED';
@@ -166,6 +169,7 @@ export class ActivationQueue {
     if(this.jobs.find(current=>current.id===job.id)?.status!=='running')return;
     try{this.update(job,event);}
     catch(error){this.pauseAfterStorageFailure(error);return;}
+    diagnostics.log(job.status==='failed'?'warn':'info','ACTIVATION_OUTCOME',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,phase:'activation',status:job.status,retryCount:job.retryCount,retryAt:job.retryAt,durationMs:Date.now()-started,nextCheckAt:job.retryAt??job.finishedAt});
     this.armWake();
   }
   private async process(){

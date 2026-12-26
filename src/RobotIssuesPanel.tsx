@@ -3,9 +3,20 @@ import { useEffect, useState } from 'react';
 import type { Bot, RobotPresetView } from '../shared/types';
 import type { ActivationJob } from '../shared/activations';
 import { robotIssues } from '../shared/robot-issues';
+import { activationStatusSummary, botStatusSummary, ENVIRONMENT_LABELS, latestTimestamp, STATUS_LABELS } from '../shared/status-summary';
 import { dismissedIssuesStorage, readDismissedIssues, readRetryLimit, retryLimitStorage, saveIssuePreference } from './robot-issue-preferences';
 
 const date=(value:string)=>new Date(value).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'medium',timeZone:'America/Santiago'});
+function issueContext(issue:ReturnType<typeof robotIssues>[number]){
+  const run=issue.position??issue.preset.activeRun??issue.preset.latestRun??issue.preset.lastRun;
+  const summary=run?botStatusSummary(run):issue.pending?activationStatusSummary(issue.pending):undefined;
+  return {
+    environment:ENVIRONMENT_LABELS[issue.preset.environment],
+    symbol:issue.preset.config.symbol,
+    lastCheckedAt:latestTimestamp(issue.at,summary?.lastCheckedAt)||issue.at,
+    action:issue.canRetry?'Revisar el motivo y usar Reintentar ahora':issue.position?.stopProtection?.recovering?'Esperar la recuperación de la protección':summary?.action??'Revisar el estado antes de repetir',
+  };
+}
 export function RobotIssuesPanel({presets,jobs,error,busy,onRetry,onEdit,onCancel,onClearError,onProtect}:{presets:RobotPresetView[];jobs:ActivationJob[];error:string;busy:boolean;onRetry:(preset:RobotPresetView,maxStartTime?:string)=>Promise<void>;onEdit:(preset:RobotPresetView)=>void;onCancel:(job:ActivationJob)=>Promise<void>;onClearError:()=>void;onProtect?:(bot:Bot)=>void}){
   const [expanded,setExpanded]=useState(false),[dismissed,setDismissed]=useState(readDismissedIssues),[limit,setLimit]=useState(readRetryLimit);
   useEffect(()=>saveIssuePreference(dismissedIssuesStorage,dismissed),[dismissed]);
@@ -23,19 +34,19 @@ export function RobotIssuesPanel({presets,jobs,error,busy,onRetry,onEdit,onCance
       <p className="hint">{limit.enabled?'Se cancelará si no inicia antes de esa hora, incluso si está en cola o validando Binance.':'Sin hora máxima: puede iniciar más tarde si Binance demora.'} Se aplica al pulsar Reintentar ahora. Una ejecución ya iniciada conserva su operación.</p>
     </div>
     {error&&<p className="alert" role="alert">{error}<button type="button" className="button secondary" onClick={onClearError}>Quitar error</button></p>}
-    <ul>{(expanded?issues:issues.slice(0,6)).map(issue=><li key={issue.key}>
-      <div className="robot-issue-summary"><strong>{issue.preset.config.symbol}</strong><span>{issue.label}</span><small>{issue.preset.environment==='real'?'Binance Real':issue.preset.environment==='testnet'?'Binance Testnet':'Prueba local'} · {date(issue.at)} Chile</small></div>
+    <ul>{(expanded?issues:issues.slice(0,6)).map(issue=>{const context=issueContext(issue);return <li key={issue.key} data-status={issue.label}>
+      <div className="robot-issue-summary"><strong>{issue.preset.config.symbol}</strong><span>{issue.label}</span><small>Entorno: {context.environment} · Par: {context.symbol} · Última comprobación: {date(context.lastCheckedAt)} Chile · Acción válida: {context.action}</small></div>
       <p>{issue.reason}</p>
       {issue.retryAt&&<p role="status">Próximo reintento automático: {date(issue.retryAt)} Chile.</p>}
       {issue.pending&&<p className="hint">{issue.pending.startDeadlineAt?`Hora máxima de este reintento: ${date(issue.pending.startDeadlineAt)} Chile.`:'Este reintento no tiene hora máxima adicional.'}</p>}
       <div className="robot-issue-actions">
         {issue.position&&onProtect&&<button type="button" className="button primary" disabled={busy} onClick={()=>onProtect(issue.position!)}>Revisar y volver a proteger</button>}
-        {issue.canRetry?<button type="button" className="button primary" disabled={busy||limit.enabled&&!limit.time} onClick={()=>void onRetry(issue.preset,limit.enabled?limit.time:undefined)}>Reintentar ahora</button>:<span className="hint">{issue.pending?'Activación pendiente; espera o cancela la cola.':issue.retryAt?'Hay un reintento automático pendiente.':issue.label==='Reintentando lectura'?'Se mantiene el seguimiento de la misma ejecución.':'Hay una ejecución o una orden por revisar; no se habilita otra compra.'}</span>}
-        {issue.pending?.status==='queued'&&!issue.pending.id.startsWith('pending-')&&<button type="button" className="button secondary" disabled={busy} onClick={()=>void onCancel(issue.pending!)}>Cancelar reintento</button>}
-        <button type="button" className="button secondary" disabled={busy||!!issue.pending} onClick={()=>onEdit(issue.preset)}>Configurar</button>
-        {!issue.unprotected&&<button type="button" className="button secondary" onClick={()=>dismiss([issue.key])}>Quitar</button>}
+        {issue.canRetry?<button type="button" className="button primary" disabled={busy||limit.enabled&&!limit.time} onClick={()=>void onRetry(issue.preset,limit.enabled?limit.time:undefined)}>Reintentar ahora</button>:<span className="hint">{issue.pending?'Activación pendiente; espera o cancela la cola.':issue.retryAt?'Hay un reintento automático pendiente.':issue.label===STATUS_LABELS.stopping?'Detención solicitada; usa Reintentar detención en la tabla o tarjeta del robot.':issue.label===STATUS_LABELS.reviewExit?'Revisa la posición y vuelve a protegerla; no se habilita otra compra.':issue.label===STATUS_LABELS.pendingProtection?'Espera la confirmación de protección de Binance; no se habilita otra compra.':issue.label===STATUS_LABELS.partial||issue.label===STATUS_LABELS.unconfirmed||issue.label===STATUS_LABELS.validating?'Hay una orden o validación en curso; espera la conciliación sin reenviar.':issue.label==='Reintentando lectura'?'Se mantiene el seguimiento de la misma ejecución.':'Hay una ejecución o una orden por revisar; no se habilita otra compra.'}</span>}
+        {issue.pending?.status==='queued'&&!issue.pending.id.startsWith('pending-')&&<button type="button" className="button secondary" disabled={busy} aria-label={`Cancelar reintento de ${context.symbol}`} onClick={()=>void onCancel(issue.pending!)}>Cancelar reintento</button>}
+        <button type="button" className="button secondary" disabled={busy||!!issue.pending} aria-label={`Configurar ${context.symbol}`} onClick={()=>onEdit(issue.preset)}>Configurar</button>
+        {!issue.unprotected&&<button type="button" className="button secondary" aria-label={`Quitar alerta de ${context.symbol}`} onClick={()=>dismiss([issue.key])}>Quitar</button>}
       </div>
-    </li>)}</ul>
+    </li>;})}</ul>
     {issues.length>6&&<button type="button" className="button secondary" onClick={()=>setExpanded(value=>!value)}>{expanded?'Ver menos':`Ver los ${issues.length} robots`}</button>}
   </section>;
 }

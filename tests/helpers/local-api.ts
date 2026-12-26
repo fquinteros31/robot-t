@@ -51,12 +51,13 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
     },
   }).catch(async error=>{await rmdir(directory);throw error;});
 
-  const call=(path:string,method='GET',body?:unknown,headers:Record<string,string>={})=>
-    new Promise<{status:number;body:any;cookie?:string}>((resolve,reject)=>{
+  const call=(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal)=>{
+    const timeout=AbortSignal.timeout(5000);
+    return new Promise<{status:number;body:any;cookie?:string}>((resolve,reject)=>{
       const call=request({
         host:'127.0.0.1',port:service.port,path:'/api'+path,method,
         headers:{...(body!==undefined?{'Content-Type':'application/json'}:{}),...headers},
-        signal:AbortSignal.timeout(5000),agent:false,
+        signal:signal?AbortSignal.any([signal,timeout]):timeout,agent:false,
       },response=>{
         let text='';
         response.setEncoding('utf8');
@@ -70,6 +71,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
       call.on('error',reject);
       call.end(body===undefined?undefined:JSON.stringify(body));
     });
+  };
   return {
     service,store,call,outbound,realOrders:()=>realOrders,
     close:async()=>{await service.close();await rmdir(directory);},

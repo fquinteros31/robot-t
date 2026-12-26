@@ -34,7 +34,8 @@ export class Backups {
     }).sort((a,b)=>b.time-a.time);
   }
   async status(){
-    const [files,db,wal,disk]=await Promise.all([this.files(),stat(this.source),
+    const [files,db,wal,disk]=await Promise.all([this.files(),
+      stat(this.source).then(value=>({size:value.size}),error=>(error as NodeJS.ErrnoException).code==='ENOENT'?{size:0}:Promise.reject(error)),
       stat(this.source+'-wal').catch(()=>undefined),statfs(dirname(this.source))]);
     return {running:!!this.active,deferred:this.deferred,error:this.error,checkpoint:this.checkpoint,
       count:files.length,last:files[0],databaseBytes:db.size,walBytes:wal?.size??0,freeBytes:disk.bavail*disk.bsize};

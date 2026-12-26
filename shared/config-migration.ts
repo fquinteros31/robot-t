@@ -13,6 +13,7 @@ export function effectiveEntryConfig(config:BotConfig,pursuitUsed?:boolean,pullb
   return (pursuitUsed||config.pursuitOnly)&&config.pursuit?{...config,...config.pursuit,activationMode:config.pursuit.activationMode??'none',activationValue:config.pursuit.activationValue??0,weaknessPercent:config.pursuit.weaknessPercent,activationTimeoutSeconds:config.pursuit.activationTimeoutSeconds}:config;
 }
 
+// LEGACY: compatibility conversion only; retired opportunity settings never create entries.
 export function secondOpportunityConfig(config:BotConfig,capital=config.capital):BotConfig {
  const next=config.secondOpportunity!;
  return {...config,...next,activationMode:next.activationMode??'none',activationValue:next.activationValue??0,capitalMode:'amount',capital,reservePercent:0,scheduledLocal:undefined,startDelaySeconds:undefined,cancelRisePercent:undefined,loop:undefined,pursuitOnly:undefined,pursuit:undefined,secondOpportunity:undefined,cancelDropPercent:undefined};

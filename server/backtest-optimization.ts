@@ -2,17 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { z } from 'zod';
 import type { BacktestDay, BotConfig } from '../shared/types';
-import { MAX_OPTIMIZATION_COMBINATIONS, MAX_OPTIMIZATION_SAMPLES, MAX_OPTIMIZATION_SYMBOLS, availableOptimizationFields, optimizationCombinationCount, optimizationFields, parseOptimizationValues, type OptimizationCandidate, type OptimizationJob, type OptimizationMetrics, type OptimizationRequest, type OptimizationResult } from '../shared/backtest-optimization';
+import { MAX_OPTIMIZATION_COMBINATIONS, MAX_OPTIMIZATION_SYMBOLS, availableOptimizationFields, optimizationCombinationCount, optimizationFields, parseOptimizationValues, withOptimizationValue, type OptimizationCandidate, type OptimizationJob, type OptimizationMetrics, type OptimizationRequest, type OptimizationResult } from '../shared/backtest-optimization';
+import { estimateOptimizationWork } from '../shared/backtest-work';
 import { normalizeSymbol } from '../shared/symbol';
 import { chileToUtc } from '../shared/schedule';
 import { backtestSchema } from './backtest-validation';
 import { nearLowStart } from '../shared/near-low';
-import { completeLowWarmup, fetchLowWarmup, backtestSampleCount, fetchCandles, selectedBacktestDays, simulateBacktestDay } from './backtest';
+import { completeLowWarmup, fetchLowWarmup, fetchCandles, selectedBacktestDays, simulateBacktestDay } from './backtest';
 import { configSchema } from './rules';
 import { BacktestHistoryCache, completeHistory, historyCacheFor } from './backtest-history-cache';
 import { OptimizationFiles } from './optimization-files';
 import { optimizationPeriodTotal } from '../shared/optimization-results';
-import { withOptimizationValue } from '../shared/backtest-optimization';
 
 export const optimizationSchema=backtestSchema.safeExtend({
   variations:z.record(z.string(),z.array(z.number().finite()).min(1).max(20)),
@@ -41,8 +41,11 @@ export function optimizationPlan(input:unknown){
   if(count>MAX_OPTIMIZATION_COMBINATIONS)throw new Error(`La búsqueda admite hasta ${MAX_OPTIMIZATION_COMBINATIONS} combinaciones; reduce los valores seleccionados`);
   const dates=selectedBacktestDays(request.dateFrom,request.dateTo,request.includeWeekends);
   if(!dates.length)throw new Error('El período solo contiene fines de semana; incluye fines de semana o elige días hábiles');
-  const lowBudget=request.config.loop&&request.config.nearLow?Math.max(request.config.nearLow.lookbackMinutes,...(request.variations.nearLowLookbackHours??[]).map(h=>h*60))*60*dates.length:0;
-  if(!request.exportOnly&&(lowBudget+backtestSampleCount(dates.length,request.startTime,request.endTime))*count>MAX_OPTIMIZATION_SAMPLES)throw new Error('La búsqueda supera el límite de la tabla. Elige «Solo informe .md» para procesar el período por bloques, o reduce las combinaciones, los días o el horario.');
+  const estimate=estimateOptimizationWork({
+    config:request.config,dateFrom:request.dateFrom,dateTo:request.dateTo,startTime:request.startTime,endTime:request.endTime,
+    includeWeekends:request.includeWeekends,variations:request.variations,exitModes:request.exitModes,symbols:request.symbols,exportOnly:request.exportOnly,
+  });
+  if(!request.exportOnly&&!estimate.withinLimit)throw new Error(`La búsqueda supera el límite de la tabla (${estimate.work.toLocaleString('es-CL')} muestras frente a ${estimate.limit.toLocaleString('es-CL')}). Elige «Solo informe .md» para procesar el período por bloques, o reduce las combinaciones, los días o el horario.`);
   // Daily timezone validation happens inside the asynchronous job so a long
   // date range cannot block order monitoring while this request is accepted.
   const configs:BotConfig[]=[];
@@ -126,14 +129,14 @@ export async function runOptimization(plan:ReturnType<typeof optimizationPlan>,s
       signal.throwIfAborted();
       await waitForBackground(signal);
       const candidate=candidates[index];if(!training)candidate.validation??=emptyMetrics();
-      const result=simulateBacktestDay(candidate.config,rows,day,start,end,candidate.config.nearLow?warmup.filter(row=>row.time>=nearLowStart(candidate.config.nearLow!,start)):[],request.costPerSidePercent);
+      const result=simulateBacktestDay(candidate.config,rows,day,start,end,candidate.config.nearLow?warmup.filter(row=>row.time>=nearLowStart(candidate.config.nearLow!,start)):[],request.costPerSidePercent,signal);
       collect(training?candidate.training:candidate.validation!,result,complete,request.costPerSidePercent,training?counts[index].training:counts[index].validation);
       completed++;onProgress(completed,total,day);
       // Let order monitoring, HTTP requests and cancellation run between simulations.
       await yieldTurn();
     }
   }
-  await yieldTurn();
+  await yieldTurn();signal.throwIfAborted();
   }
   for(const candidate of candidates)candidate.eligible=candidate.training.completedTrades>=request.minCompletedTrades&&candidate.training.daysWithData===candidate.training.days;
   if(!marketDays.length)throw new Error(`No se encontró ningún día con historial completo de 1 segundo para ${request.config.symbol} entre ${request.dateFrom} y ${request.dateTo}. Se revisaron ${dates.length} días; no se generaron archivos para esta moneda.`);
@@ -158,7 +161,7 @@ export class OptimizationJobs {
     if(!this.processing)this.processing=this.process().finally(()=>{this.processing=undefined;});
     return structuredClone(job);
   }
-  get(id:string):OptimizationJob{const entry=this.jobs.get(id);if(!entry)throw new Error('Búsqueda no encontrada: el servicio pudo reiniciarse o la búsqueda ya fue retirada. Inicia una nueva búsqueda.');return structuredClone(entry.job);}
+  get(id:string):OptimizationJob{const entry=this.jobs.get(id);if(!entry)throw new Error('Búsqueda no encontrada: el servicio pudo reiniciarse o la búsqueda ya fue retirada. Los trabajos en memoria se pierden al reiniciar; si solo se conserva la caché local de velas, los cálculos no se reanudan automáticamente. Inicia una nueva búsqueda.');return structuredClone(entry.job);}
   file(id:string,kind:'results'|'market'|'guide',symbol?:string){
     const entry=this.jobs.get(id);
     const selected=symbol??(entry?.job.coins?.length?entry.job.coins.length===1?entry.job.coins[0].symbol:undefined:entry?.plan.request.config.symbol);

@@ -1,3 +1,4 @@
+import { botStatusSummary, ENVIRONMENT_LABELS, latestTimestamp } from '../shared/status-summary';
 import type { Bot, RobotPresetView } from '../shared/types';
 
 const localDate=(value:string)=>new Date(value).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'medium',timeZone:'America/Santiago'});
@@ -15,10 +16,15 @@ function outcome(run:Bot){
 }
 export function presetStatusDetail(preset:RobotPresetView,status:string,reason?:string){
   if(preset.afterSale)return `Esperando la venta completa de la posición ${preset.afterSale.positionId}. Se conserva su stop y no se envían compras hasta confirmar la venta. La repetición usará la configuración guardada al programar esta espera.${preset.afterSale.error?' '+preset.afterSale.error:''}`;
-  const latest=preset.latestRun??preset.activeRun??preset.lastRun,execution=lastExecution(preset);
+  const latest=preset.latestRun??preset.activeRun??preset.lastRun,execution=lastExecution(preset),summary=latest?botStatusSummary(latest):undefined;
+  const checked=latest?latestTimestamp(latest.priceUpdatedAt,latest.entryPriceUpdatedAt,latest.updatedAt,latest.createdAt):'';
   return [
+    `Entorno: ${ENVIRONMENT_LABELS[preset.environment]}`,
+    `Par: ${preset.config.symbol}`,
     `Estado: ${status}`,
     `Motivo: ${reason||latest?.error||'Sin incidencias registradas.'}`,
+    `Última comprobación: ${checked?`${localDate(checked)} (Chile)`:'Sin registro.'}`,
+    `Acción válida: ${summary?.action??'Revisar el estado antes de repetir.'}`,
     `Última ejecución: ${execution?`${localDate(execution)} (Chile)`:'Nunca inició.'}`,
     latest?`Última solicitud: ${localDate(latest.createdAt)} (Chile)`:undefined,
     latest?.scheduledAt?`Hora programada: ${localDate(latest.scheduledAt)} (Chile)`:undefined,

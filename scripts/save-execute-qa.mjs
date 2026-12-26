@@ -82,6 +82,8 @@ try{
   await dialog.getByLabel('Par Spot USDT').fill('BNBUSDT');
   failPlay=true;await execute.click();
   await dialog.getByRole('alert').filter({hasText:'La configuración quedó guardada'}).waitFor();
+  await page.waitForFunction(presetId=>!Object.keys(localStorage).some(key=>key.startsWith('spot.activation.')
+    &&JSON.parse(localStorage.getItem(key)??'null')?.rows.some(row=>row.presetId===presetId)),presets.at(-1).id);
   failPlay=false;await execute.click();await dialog.waitFor({state:'hidden'});
   assert.equal(portfolioHits,0,'must never query retired /api/portfolio routes');
   assert.deepEqual(errors,[]);

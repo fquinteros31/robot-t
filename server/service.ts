@@ -4,6 +4,8 @@ import { createApp } from './app';
 import { Backups } from './backups';
 import { BacktestHistoryCache } from './backtest-history-cache';
 import { OptimizationJobs } from './backtest-optimization';
+import { BacktestWorkQueue } from './backtest-work';
+import { OptimizationFiles } from './optimization-files';
 import { BStocksReader } from './bstocks';
 import type { Gateway } from './binance';
 import { diagnostics } from './diagnostics';
@@ -77,6 +79,8 @@ export async function startService(options:ServiceOptions){
     const probabilityReader=new ProbabilityReader(db,options.request,backgroundGate.allowed);
     const historyCache=new BacktestHistoryCache(options.historyDirectory);
     const optimizationJobs=new OptimizationJobs(options.request,historyCache,backgroundGate.wait);
+    const backtestQueue=new BacktestWorkQueue();
+    await OptimizationFiles.cleanupOrphans().catch(()=>{});
     const allowedOrigins=[
       `http://127.0.0.1:${port}`,`http://localhost:${port}`,...(options.frontendOrigins??[]),
     ];
@@ -89,7 +93,7 @@ export async function startService(options:ServiceOptions){
     })();
     const {app,activationQueue,afterSaleStarts}=createApp({
       store:db,runtime:engine,health,backups,backgroundGate,bstocksReader,probabilityReader,historyCache,
-      optimizationJobs,request:options.request,credentialGateway:options.credentialGateway,
+      optimizationJobs,backtestQueue,request:options.request,credentialGateway:options.credentialGateway,
       allowedOrigins,staticDirectory:options.staticDirectory,lifecycle,telegram,unprotectedSpot,
       onShutdown:async()=>{
         if(typeof process.send==='function')process.send({type:'coordinated-shutdown',instanceId:lifecycle.instanceId});
@@ -113,13 +117,15 @@ export async function startService(options:ServiceOptions){
     };
     cleanup=async()=>{
       stopping=true;
+      const stoppingOptimizations=optimizationJobs.stop();
       for(const timer of timers)clearInterval(timer);
       health.stop();
       backgroundGate.stop();
+      backtestQueue.stop();
       activationQueue.stop();
       engine.stop();
       await lifecycle.waitIdle(5000);
-      await Promise.allSettled([...refreshes,optimizationJobs.stop(),backups.stop()]);
+      await Promise.allSettled([...refreshes,stoppingOptimizations,backups.stop()]);
     };
 
     if(options.backgroundTasks!==false){

@@ -92,6 +92,24 @@ export interface OptimizationCoinJob {
   currentDay?:string;currentBlock?:number;error?:string;finishedAt?:string;
   exportFiles?:OptimizationJob['exportFiles'];exportSummary?:OptimizationJob['exportSummary'];
 }
+export function optimizationJobProgress(job:Pick<OptimizationJob,'status'|'completedUnits'|'totalUnits'|'exportOnly'>){
+  const max=Math.max(1,Number.isFinite(job.totalUnits)?job.totalUnits:1);
+  const raw=Math.max(0,Math.min(Number.isFinite(job.completedUnits)?job.completedUnits:0,max));
+  const completed=job.status==='completed';
+  const active=job.status==='queued'||job.status==='running';
+  const finishedUnits=raw>=max;
+  // An active job may already have counted every step while it finishes exporting,
+  // and a failed/cancelled job may have reached the last step before the error.
+  // Neither case may display a completed progress bar.
+  const value=!completed&&finishedUnits?Math.max(0,max-1):raw;
+  return {
+    max,
+    value,
+    percent:Math.floor(value/max*100),
+    preparing:active&&finishedUnits&&job.exportOnly===true,
+    activeAtEnd:active&&finishedUnits,
+  };
+}
 export const MAX_OPTIMIZATION_SYMBOLS=10;
 export function parseOptimizationSymbols(text:string){
   if(!text.trim())return [];
@@ -100,8 +118,8 @@ export function parseOptimizationSymbols(text:string){
   if(symbols.length>MAX_OPTIMIZATION_SYMBOLS)throw new Error(`Puedes incluir hasta ${MAX_OPTIMIZATION_SYMBOLS} monedas distintas por reporte.`);
   return symbols;
 }
+export { MAX_OPTIMIZATION_SAMPLES } from './backtest-work';
 export const MAX_OPTIMIZATION_COMBINATIONS=5000;
-export const MAX_OPTIMIZATION_SAMPLES=25_000_000;
 export const DEFAULT_OPTIMIZATION_PERCENTAGES=Array.from({length:10},(_,index)=>(index+1)/10);
 export const DEFAULT_OPTIMIZATION_PERCENTAGE_TEXT=DEFAULT_OPTIMIZATION_PERCENTAGES.join('; ');
 export const DEFAULT_ACTIVATION_PERCENTAGES=[0,...DEFAULT_OPTIMIZATION_PERCENTAGES];

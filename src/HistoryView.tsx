@@ -1,65 +1,104 @@
-import { historyPage, realizedSummary } from '../shared/history-stats';
+import { groupHistory, historyPage, realizedSummary, type HistoryOverview, type HistoryRead } from '../shared/history-stats';
+import type { HistoryFilter, HistoryResult } from '../shared/history';
 import { HistoryMetrics } from './HistoryMetrics';
 import { HistoryPerformance } from './HistoryPerformance';
 import { CoinLink } from './CoinLink';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Bot, Environment } from '../shared/types';
 import { effectiveEntryConfig } from '../shared/config-migration';
 import { api } from './api';
-import { fmt, money, date, state, environmentName, Icon, Alert, chileDay } from './ui-common';
+import { fmt, money, date, state, environmentName, Icon, Alert } from './ui-common';
 
-type HistoryResult='completed'|'cancelled'|'missed'|'error'|'all';
-export function HistoryView({history,busy,action}:{history:Bot[];busy:boolean;action:(fn:()=>Promise<unknown>,message?:string)=>Promise<void>}){
-  const [selected,setSelected]=useState('');const [environment,setEnvironment]=useState<Environment|'all'>(()=>history.some(bot=>bot.environment==='real')?'real':'all');const [result,setResult]=useState<HistoryResult>('completed');
-  const [confirmBulk,setConfirmBulk]=useState(false);
-  const [search,setSearch]=useState('');
-  const [requested,setPage]=useState(1);
-  const [size,setSize]=useState(25);
-  const query=search.trim().toUpperCase().replaceAll('_','').replaceAll('/','');
-  useEffect(()=>{setPage(1);setConfirmBulk(false);},[environment,result,selected,query,size]);
-  const ordered=useMemo(()=>history.slice().sort((a,b)=>Date.parse(b.finishedAt??b.updatedAt)-Date.parse(a.finishedAt??a.updatedAt)),[history]);
-  const byEnvironment=useMemo(()=>ordered.filter(b=>(environment==='all'||b.environment===environment)&&b.config.symbol.includes(query)),[ordered,environment,query]);
-  const {days,byDay,visible,total,mixed}=useMemo(()=>{
-    const byDay=new Map<string,Bot[]>(),dates=new Set<string>(),visible:Bot[]=[];
-    const statuses={completed:'COMPLETED',cancelled:'CANCELLED',missed:'SCHEDULE_MISSED',error:'ERROR'};
-    for(const bot of byEnvironment){
-      if(result!=='all'&&bot.status!==statuses[result])continue;
-      const day=chileDay(bot.finishedAt??bot.updatedAt);
-      dates.add(day);
-      if(selected&&day!==selected)continue;
-      visible.push(bot);
-      const group=byDay.get(day);
-      if(group)group.push(bot);else byDay.set(day,[bot]);
-    }
-    const mixed=new Set(visible.map(b=>b.environment)).size>1;
-    return {days:[...dates],byDay,visible,mixed,total:realizedSummary(mixed?[]:visible)};
-  },[byEnvironment,result,selected]);
+function localHistory(history:Bot[],filter:HistoryFilter,requested:number,size:number):HistoryRead{
+  const ordered=history.slice().sort((a,b)=>Date.parse(b.finishedAt??b.updatedAt)-Date.parse(a.finishedAt??a.updatedAt));
+  const {byDay,overview}=groupHistory(ordered,filter);
   const {page,pages,groups,start,end,count}=historyPage(byDay,requested,size);
+  return {revision:0,start,end,count,previous:page>1?String(page-1):undefined,next:page<pages?String(page+1):undefined,
+    groups:groups.map(({day,all,bots})=>({day,bots,count:all.length,total:realizedSummary(overview.mixed?[]:all)})),overview};
+}
+
+export function HistoryView({history,historyVersion,busy,action}:{history:Bot[];historyVersion?:string;busy:boolean;action:(fn:()=>Promise<unknown>,message?:string)=>Promise<void>}){
+  const [selected,setSelected]=useState('');
+  const [environment,setEnvironment]=useState<Environment|'all'|undefined>(()=>historyVersion?undefined:history.some(bot=>bot.environment==='real')?'real':'all');
+  const [result,setResult]=useState<HistoryResult>('completed');
+  const [confirmedRevision,setConfirmedRevision]=useState<number>();
+  const [search,setSearch]=useState('');
+  const [cursor,setCursor]=useState<string>();
+  const [size,setSize]=useState(25);
+  const [refresh,setRefresh]=useState(0);
+  const symbol=search.trim().toUpperCase().replaceAll('_','').replaceAll('/','');
+  const filter=useMemo<HistoryFilter>(()=>({environment:environment??'all',result,symbol,day:selected||undefined}),[environment,result,symbol,selected]);
+  const filterKey=JSON.stringify(filter);
+  const [remote,setRemote]=useState<{key:string;page?:HistoryRead;error?:string}>();
+  const lastOverview=useRef<{key:string;revision:number;overview:HistoryOverview}|undefined>(undefined);
+  const remoteKey=JSON.stringify([historyVersion,filterKey,cursor,size,refresh]);
+  const lastOverviewKey=JSON.stringify([historyVersion,filterKey]);
+  const resetPage=()=>{setCursor(undefined);setConfirmedRevision(undefined);};
+
+  useEffect(()=>{
+    if(!historyVersion)return;
+    let current=true;
+    const timer=window.setTimeout(async()=>{
+      const params=new URLSearchParams({environment:filter.environment,result:filter.result,symbol:filter.symbol,size:String(size)});
+      if(filter.day)params.set('day',filter.day);
+      if(cursor)params.set('cursor',cursor);
+      const cached=lastOverview.current?.key===lastOverviewKey?lastOverview.current:undefined;
+      if(cached)params.set('overviewRevision',String(cached.revision));
+      try{
+        const page=await api<HistoryRead>('/history?'+params);
+        if(!current)return;
+        const overview=page.overview??(cached?.revision===page.revision?cached.overview:undefined);
+        if(!overview)throw new Error('Respuesta incompleta del historial');
+        if(environment===undefined&&overview.accounts.real){setEnvironment('real');return;}
+        lastOverview.current={key:lastOverviewKey,revision:page.revision,overview};
+        setRemote({key:remoteKey,page:{...page,overview}});
+      }catch(error){
+        if(current)setRemote(previous=>({key:remoteKey,page:previous?.page,error:(error as Error).message}));
+      }
+    },150);
+    return()=>{current=false;window.clearTimeout(timer);};
+  },[historyVersion,filter,cursor,size,environment,remoteKey,lastOverviewKey]);
+
+  const legacy=useMemo(()=>historyVersion?undefined:localHistory(history,filter,Number(cursor??1),size),[historyVersion,history,filter,cursor,size]);
+  const page=legacy??remote?.page;
+  const pending=!!historyVersion&&remote?.key!==remoteKey;
+  const readError=remote?.key===remoteKey?remote?.error:undefined;
+  const locked=busy||pending||!!readError;
+  const overview=page?.overview;
+  if(!page||!overview)return <section className="page-heading"><h1>Historial</h1>{remote?.key===remoteKey&&remote.error?<Alert>{remote.error}</Alert>:<p role="status">Consultando historial…</p>}</section>;
+  const {count,start,end,groups,previous,next,revision}=page;
+  const {accounts,results,days,mixed,total,performance,protectedCount}=overview;
+  const historyCount=accounts.real+accounts.testnet+accounts.demo;
+  const navigate=(target:string|undefined)=>{setCursor(target);setConfirmedRevision(undefined);};
   const navigation=<div className="history-pages">
     <span aria-live="polite">{start+1}–{end} de {count}</span>
-    <label>Por página <select value={size} onChange={e=>setSize(Number(e.target.value))}>
+    <label>Por página <select value={size} onChange={e=>{setSize(Number(e.target.value));resetPage();}}>
       {[10,25,50,100].map(n=><option value={n} key={n}>{n}</option>)}
     </select></label>
-    <button className="button secondary" disabled={page===1} onClick={()=>setPage(page-1)}>Anterior</button>
-    <span>Página {page} de {pages}</span>
-    <button className="button secondary" disabled={page===pages} onClick={()=>setPage(page+1)}>Siguiente</button>
+    <button className="button secondary" disabled={locked||!previous} onClick={()=>navigate(previous)}>Anterior</button>
+    <button className="button secondary" disabled={locked||!next} onClick={()=>navigate(next)}>Siguiente</button>
   </div>;
-  const counts=(env:Environment)=>history.filter(bot=>bot.environment===env).length;
-  return <><div className="page-heading"><div><div className="eyebrow">CADA OPERACIÓN CUENTA</div><h1>Historial</h1><p>Separa operaciones reales y pruebas para que tus resultados sean claros.</p></div><span className="pill">{visible.length} operaciones</span></div>
-    <div className="history-filter"><div className="history-selectors"><label className="field">Moneda<input type="search" placeholder="BTC o BTCUSDT" value={search} onChange={e=>{setSearch(e.target.value);setSelected('');}}/></label><label className="field">Cuenta<select value={environment} onChange={e=>{setEnvironment(e.target.value as Environment|'all');setSelected('');}}><option value="real">Binance Real ({counts('real')})</option><option value="testnet">Binance Testnet ({counts('testnet')})</option><option value="demo">Prueba local ({counts('demo')})</option><option value="all">Todas ({history.length})</option></select></label><label className="field">Resultado<select value={result} onChange={e=>{setResult(e.target.value as HistoryResult);setSelected('');}}><option value="completed">Finalizados ({byEnvironment.filter(bot=>bot.status==='COMPLETED').length})</option><option value="cancelled">Cancelados ({byEnvironment.filter(bot=>bot.status==='CANCELLED').length})</option><option value="missed">Inicio omitido ({byEnvironment.filter(bot=>bot.status==='SCHEDULE_MISSED').length})</option><option value="error">Con error ({byEnvironment.filter(bot=>bot.status==='ERROR').length})</option><option value="all">Todos ({byEnvironment.length})</option></select></label><label className="field">Día<select value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Todos los días</option>{days.map(day=><option key={day} value={day}>{new Date(`${day}T12:00:00Z`).toLocaleDateString('es-CL',{dateStyle:'full',timeZone:'America/Santiago'})}</option>)}</select></label></div>{mixed?<p className="hint">Hay operaciones de varias cuentas. Elige una cuenta para ver sus resultados por separado.</p>:!total.completed?<p className="hint">Sin resultados realizados para estos filtros.</p>:<div className="history-summary"><div><span>Ganancias</span><strong className="positive">+{money(total.gains)}</strong></div><div><span>Pérdidas</span><strong className="negative">{money(total.losses)}</strong></div><div><span>Resultado neto</span><strong className={total.net<0?'negative':'positive'}>{total.net>0?'+':''}{money(total.net)} <small>{total.percent>0?'+':''}{fmt(total.percent)}%</small></strong></div></div>}</div>
+  return <><div className="page-heading"><div><div className="eyebrow">CADA OPERACIÓN CUENTA</div><h1>Historial</h1><p>Separa operaciones reales y pruebas para que tus resultados sean claros.</p></div><span className="pill">{count} operaciones</span></div>
+    {pending&&<p role="status">Actualizando historial…</p>}{readError&&<Alert>{readError}</Alert>}
+    <div className="history-filter"><div className="history-selectors">
+      <label className="field">Moneda<input type="search" placeholder="BTC o BTCUSDT" maxLength={40} value={search} onChange={e=>{setSearch(e.target.value);setSelected('');resetPage();}}/></label>
+      <label className="field">Cuenta<select value={filter.environment} onChange={e=>{setEnvironment(e.target.value as Environment|'all');setSelected('');resetPage();}}><option value="real">Binance Real ({accounts.real})</option><option value="testnet">Binance Testnet ({accounts.testnet})</option><option value="demo">Prueba local ({accounts.demo})</option><option value="all">Todas ({historyCount})</option></select></label>
+      <label className="field">Resultado<select value={result} onChange={e=>{setResult(e.target.value as HistoryResult);setSelected('');resetPage();}}><option value="completed">Finalizados ({results.completed})</option><option value="cancelled">Cancelados ({results.cancelled})</option><option value="missed">Inicio omitido ({results.missed})</option><option value="error">Con error ({results.error})</option><option value="all">Todos ({results.all})</option></select></label>
+      <label className="field">Día<select value={selected} onChange={e=>{setSelected(e.target.value);resetPage();}}><option value="">Todos los días</option>{days.map(day=><option key={day} value={day}>{new Date(`${day}T12:00:00Z`).toLocaleDateString('es-CL',{dateStyle:'full',timeZone:'America/Santiago'})}</option>)}</select></label>
+    </div>{mixed?<p className="hint">Hay operaciones de varias cuentas. Elige una cuenta para ver sus resultados por separado.</p>:!total.completed?<p className="hint">Sin resultados realizados para estos filtros.</p>:<div className="history-summary"><div><span>Ganancias</span><strong className="positive">+{money(total.gains)}</strong></div><div><span>Pérdidas</span><strong className="negative">{money(total.losses)}</strong></div><div><span>Resultado neto</span><strong className={total.net<0?'negative':'positive'}>{total.net>0?'+':''}{money(total.net)} <small>{total.percent>0?'+':''}{fmt(total.percent)}%</small></strong></div></div>}</div>
     {!mixed&&<HistoryMetrics stats={total}/>}
-    {!mixed&&total.completed>0&&<HistoryPerformance rows={visible}/>}
+    {performance&&<HistoryPerformance environment={groups[0]?.bots[0]?.environment} stats={performance}/>}
     {count>0&&navigation}
     {result==='cancelled'&&search.trim()&&<p className="hint">Limpia la búsqueda de moneda para habilitar la eliminación de cancelados por cuenta y día.</p>}
-    {result==='cancelled'&&!search.trim()&&<div className="history-bulk-actions"><button type="button" className="button danger" disabled={busy||!visible.length} onClick={()=>setConfirmBulk(true)}>Eliminar todos</button><small>Incluye todas las páginas de la cuenta y el día seleccionados.</small></div>}
-    {result==='cancelled'&&!search.trim()&&confirmBulk&&<div className="inline-confirm history-confirm"><span>¿Eliminar los {visible.length} registros cancelados de todas las páginas? No modifica órdenes en Binance.</span><button type="button" className="button danger" disabled={busy||!visible.length} onClick={()=>void action(async()=>{const deleted=await api<{deleted:number;retained:number}>('/bots/history/cancelled',{environment,...(selected?{day:selected}:{})},'DELETE');setConfirmBulk(false);if(deleted.retained)throw new Error(`Se eliminaron ${deleted.deleted} registros y se conservaron ${deleted.retained} porque sostienen una repetición activa.`);},'Registros cancelados eliminados de esta vista.')}>Sí, eliminar todos</button><button type="button" className="button secondary" disabled={busy} onClick={()=>setConfirmBulk(false)}>Volver</button></div>}
-    {history.length===0?<div className="empty-state"><div className="empty-icon"><Icon name="clock" size={32}/></div><h3>Todo queda registrado</h3><p>Aquí aparecerán tus robots finalizados y cancelados.</p></div>:visible.length===0?<div className="empty-state compact"><div className="empty-icon"><Icon name="clock" size={28}/></div><h3>No hay operaciones en esta vista</h3><p>Revisa la moneda, la cuenta, el resultado o el día seleccionado.</p></div>:groups.map(group=>{const daySummary=realizedSummary(mixed?[]:group.all);return <section className="history-day" key={group.day}><div className="history-day-heading"><div><h2>{new Date(`${group.day}T12:00:00Z`).toLocaleDateString('es-CL',{dateStyle:'full',timeZone:'America/Santiago'})}</h2><small>{group.bots.length<group.all.length?group.bots.length+' de ':''}{group.all.length} operaciones del día{!mixed&&' · '+daySummary.completed+' con resultado'}</small></div>{!mixed&&daySummary.completed>0&&<div><span>Ganancias <b className="positive">+{money(daySummary.gains)}</b></span><span>Pérdidas <b className="negative">{money(daySummary.losses)}</b></span><span>Neto <b className={daySummary.net<0?'negative':'positive'}>{daySummary.net>0?'+':''}{money(daySummary.net)}</b></span></div>}</div><div className="history-list">{group.bots.map(bot=><HistoryCard key={bot.id} bot={bot} busy={busy} action={action}/>)}</div></section>;})}<EventLog/></>;
+    {result==='cancelled'&&!search.trim()&&<div className="history-bulk-actions"><button type="button" className="button danger" disabled={locked||count<=protectedCount} onClick={()=>setConfirmedRevision(revision)}>Eliminar todos</button><small>Incluye todas las páginas de la cuenta y el día seleccionados.</small></div>}
+    {result==='cancelled'&&!search.trim()&&!locked&&confirmedRevision===revision&&<div className="inline-confirm history-confirm"><span>¿Eliminar {count-protectedCount} registros cancelados de todas las páginas? {protectedCount>0&&`Se conservarán ${protectedCount} registros vinculados a robots.`}</span><button type="button" className="button danger" disabled={locked||count<=protectedCount} onClick={()=>void action(async()=>{resetPage();const deleted=await api<{deleted:number;retained:number}>('/bots/history/cancelled',{environment:filter.environment,...(selected?{day:selected}:{}),...(historyVersion?{revision,presetRevision:page.presetRevision}:{})},'DELETE').finally(()=>setRefresh(value=>value+1));if(deleted.retained>protectedCount)throw new Error(`Se eliminaron ${deleted.deleted} registros y se conservaron ${deleted.retained} vinculados a robots.`);},'Registros cancelados eliminados de esta vista.')}>Sí, eliminar todos</button><button type="button" className="button secondary" onClick={()=>setConfirmedRevision(undefined)}>Volver</button></div>}
+    {historyCount===0?<div className="empty-state"><div className="empty-icon"><Icon name="clock" size={32}/></div><h3>Todo queda registrado</h3><p>Aquí aparecerán tus robots finalizados y cancelados.</p></div>:count===0?<div className="empty-state compact"><div className="empty-icon"><Icon name="clock" size={28}/></div><h3>No hay operaciones en esta vista</h3><p>Revisa la moneda, la cuenta, el resultado o el día seleccionado.</p></div>:groups.map(group=>{const daySummary=group.total;return <section className="history-day" key={group.day}><div className="history-day-heading"><div><h2>{new Date(`${group.day}T12:00:00Z`).toLocaleDateString('es-CL',{dateStyle:'full',timeZone:'America/Santiago'})}</h2><small>{group.bots.length<group.count?group.bots.length+' de ':''}{group.count} operaciones del día{!mixed&&' · '+daySummary.completed+' con resultado'}</small></div>{!mixed&&daySummary.completed>0&&<div><span>Ganancias <b className="positive">+{money(daySummary.gains)}</b></span><span>Pérdidas <b className="negative">{money(daySummary.losses)}</b></span><span>Neto <b className={daySummary.net<0?'negative':'positive'}>{daySummary.net>0?'+':''}{money(daySummary.net)}</b></span></div>}</div><div className="history-list">{group.bots.map(bot=><HistoryCard key={bot.id} bot={bot} busy={locked} action={action}/>)}</div></section>;})}<EventLog/></>;
 }
 
 function HistoryCard({bot,busy,action}:{bot:Bot;busy:boolean;action:(fn:()=>Promise<unknown>,message?:string)=>Promise<void>}){
   const [confirmDelete,setConfirmDelete]=useState(false);
   return <article className="history-card">
-    <div className="history-top"><div><strong><CoinLink symbol={bot.config.symbol}/></strong><small>{environmentName[bot.environment]} · {date(bot.finishedAt??bot.updatedAt)}</small></div><span className="pill">{state[bot.status]}</span><strong className={Number(bot.realizedPnl??0)<0?'negative':'positive'}>{bot.realizedPnl===undefined?'—':`${Number(bot.realizedPnl)>0?'+':''}${money(bot.realizedPnl)}`}<small>{fmt(bot.realizedPercent)}%</small></strong><button type="button" className="history-delete" aria-label={`Eliminar ejecución de ${bot.config.symbol}`} disabled={busy} onClick={()=>setConfirmDelete(true)}>Eliminar</button></div>
+    <div className="history-top"><div><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{environmentName[bot.environment]} · {date(bot.finishedAt??bot.updatedAt)}</small></div><span className="pill">{state[bot.status]}</span><strong className={Number(bot.realizedPnl??0)<0?'negative':'positive'}>{bot.realizedPnl===undefined?'—':`${Number(bot.realizedPnl)>0?'+':''}${money(bot.realizedPnl)}`}<small>{fmt(bot.realizedPercent)}%</small></strong><button type="button" className="history-delete" aria-label={`Eliminar ejecución de ${bot.config.symbol}`} disabled={busy} onClick={()=>setConfirmDelete(true)}>Eliminar</button></div>
     {confirmDelete&&<div className="inline-confirm history-confirm"><span>¿Eliminar este registro local? No modifica órdenes ni movimientos en Binance.</span><button className="button danger" disabled={busy} onClick={()=>void action(()=>api(`/bots/${bot.id}/history`,undefined,'DELETE'),'Registro eliminado del historial.')}>Sí, eliminar</button><button className="button secondary" disabled={busy} onClick={()=>setConfirmDelete(false)}>Volver</button></div>}
     {bot.error&&<Alert>{bot.error}</Alert>}
     <details><summary>Ver detalle de la operación</summary><dl className="bot-data">

@@ -11,6 +11,8 @@ export function isRepeatAttemptRestart(bot:Bot):boolean {
 }
 export const isHistoryRun=(bot:Bot)=>!isRepeatAttemptRestart(bot)&&!isActiveRun(bot);
 export interface CancelledHistoryFilter {environment:Environment|'all';day?:string;}
+export type HistoryResult='completed'|'cancelled'|'missed'|'error'|'all';
+export interface HistoryFilter extends CancelledHistoryFilter { result:HistoryResult; symbol:string; }
 export function cancelledHistory(bots:Bot[],filter:CancelledHistoryFilter){
   return bots.filter(bot=>bot.status==='CANCELLED'&&isHistoryRun(bot)
     &&(filter.environment==='all'||bot.environment===filter.environment)

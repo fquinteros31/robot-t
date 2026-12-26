@@ -48,13 +48,13 @@ export function useProtectionActivity(active:boolean,onMovements:(entries:Protec
   return {snapshot,error,save};
 }
 
-function activityLabel(entry:ProtectionActivityEntry){
+export function activityLabel(entry:ProtectionActivityEntry){
   if(entry.kind==='tier')return `Tramo ${entry.tier} confirmado${entry.fallback?' · Resguardo':''}`;
   if(entry.kind==='price')return `${entry.direction==='up'?'Subida':'Bajada'} a ${signed(entry.level)}%`;
   return entry.market?'Venta de resguardo ejecutada':entry.trailing?'Trailing stop ejecutado':'Stop loss ejecutado';
 }
 
-function activityPrice(entry:ProtectionActivityEntry){
+export function activityPrice(entry:ProtectionActivityEntry){
   if(entry.kind==='tier'&&entry.trailingDelta)return `Trailing ${displayNumber(entry.trailingDelta/100)}%`;
   const price=entry.kind==='tier'?entry.stopPrice:entry.price;
   return price?`${priceFormat.format(Number(price))} USDT`:'—';
@@ -89,7 +89,7 @@ export function ProtectionActivityPanel({activity,soundEnabled,toggleSound}:{act
         <thead><tr><th scope="col">Hora (Chile)</th><th scope="col">Posición</th><th scope="col">Movimiento</th><th scope="col">Precio o protección</th><th scope="col">Orden</th><th scope="col">P/L realizado</th></tr></thead>
         <tbody>{entries.map(entry=><tr key={entry.id}>
           <td><time dateTime={new Date(entry.at).toISOString()}>{timeFormat.format(entry.at)}</time></td>
-          <td><CoinLink symbol={entry.symbol}/><small>{accountNames[entry.environment]}</small></td>
+          <td><CoinLink environment={entry.environment} symbol={entry.symbol}/><small>{accountNames[entry.environment]}</small></td>
           <td>{activityLabel(entry)}</td><td>{activityPrice(entry)}</td><td>{entry.kind==='price'?'—':`#${entry.orderId}`}</td>
           <td>{entry.kind==='sale'&&entry.pnl!==undefined?<><strong className={Number(entry.pnl)<0?'negative':'positive'}>{signed(entry.pnl,2)} USDT</strong>
             {entry.percent!==undefined&&<small>{signed(entry.percent,2)}%</small>}{entry.feesComplete===false&&<small>Comisiones incompletas</small>}</>:'—'}</td>

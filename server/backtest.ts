@@ -5,11 +5,14 @@ import { simulatedOpenGuard } from '../shared/open-guards';
 import { updateDropWindow, type DropSample } from '../shared/drop-window';
 import type { EntryStrategy, BacktestDay, BacktestEvent, BacktestPoint, BacktestPrecision, BacktestRequest, BacktestResult, BacktestSummary, BacktestTrade, BotConfig } from '../shared/types';
 import { effectiveEntryConfig } from '../shared/config-migration';
-import { chileToUtc } from '../shared/schedule';
+import { chileLocal, chileToUtc } from '../shared/schedule';
 import { maxBacktestEnd } from '../shared/backtest-range';
 import { publicRateLimitedFetch } from './binance-rate-limit';
 import { BacktestHistoryCache, completeHistory, historyCacheFor, type HistorySession } from './backtest-history-cache';
-import { chileLocal } from '../shared/schedule';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { BacktestBudgetError, estimateBacktestWork, selectedBacktestDays, backtestSampleCount } from '../shared/backtest-work';
+
+export { selectedBacktestDays, backtestSampleCount };
 
 type KlineRow=[number,string,string,string,string,string,number,...unknown[]];
 export interface Candle extends BacktestPoint {closeTime:number;}
@@ -17,8 +20,6 @@ export interface Candle extends BacktestPoint {closeTime:number;}
 const DATA_URL='https://data-api.binance.vision/api/v3/klines';
 
 function localMs(day:string,time:string){return Date.parse(chileToUtc(`${day}T${time}`));}
-export function selectedBacktestDays(from:string,to:string,includeWeekends:boolean){const result:string[]=[];const cursor=new Date(`${from}T12:00:00Z`);const last=Date.parse(`${to}T12:00:00Z`);while(cursor.getTime()<=last){const weekday=cursor.getUTCDay();if(includeWeekends||(weekday!==0&&weekday!==6))result.push(cursor.toISOString().slice(0,10));cursor.setUTCDate(cursor.getUTCDate()+1);}return result;}
-export function backtestSampleCount(days:number,startTime:string,endTime:string){const start=Date.parse(`2000-01-01T${startTime}Z`),end=Date.parse(`2000-01-01T${endTime}Z`);return Math.max(0,Math.ceil((end-start)/1000))*days;}
 function candle(row:KlineRow):Candle{return {time:Number(row[0]),open:Number(row[1]),high:Number(row[2]),low:Number(row[3]),close:Number(row[4]),closeTime:Number(row[6])};}
 
 export async function fetchCandles(symbol:string,interval:BacktestPrecision,start:number,end:number,requestHistory:typeof fetch,signal?:AbortSignal,history?:HistorySession,waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{}):Promise<Candle[]> {
@@ -36,6 +37,7 @@ async function downloadCandles(symbol:string,interval:BacktestPrecision,start:nu
     const query=new URLSearchParams({symbol,interval,startTime:String(cursor),endTime:String(end-1),limit:'1000'});
     let response:Response;try{const timeout=AbortSignal.timeout(15_000);response=await publicRateLimitedFetch(requestHistory,`${DATA_URL}?${query}`,{signal:signal?AbortSignal.any([signal,timeout]):timeout});}catch(error){signal?.throwIfAborted();if(error instanceof Error&&error.message.includes('pausadas por límite'))throw error;throw new Error('No se pudo descargar el historial público de Binance. Revisa tu conexión e inténtalo nuevamente.');}
     const data=await response.json().catch(()=>undefined) as KlineRow[]|{msg?:string}|undefined;
+    signal?.throwIfAborted();
     if(!response.ok||!Array.isArray(data))throw new Error(typeof data==='object'&&data&&'msg' in data&&data.msg?`Binance: ${data.msg}`:'Binance no entregó datos históricos válidos');
     const batch=data.map(candle).filter(row=>row.time>=start&&row.time<end&&[row.open,row.high,row.low,row.close].every(Number.isFinite));rows.push(...batch);
     if(data.length<1000)break;const next=Number(data.at(-1)?.[0])+step;if(!Number.isFinite(next)||next<=cursor)break;cursor=next;
@@ -60,7 +62,8 @@ export async function fetchLowWarmup(config:BotConfig,start:number,requestHistor
  }return rows;
 }
 
-export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,start:number,end:number,warmup:Candle[]=[],costPerSidePercent=0):BacktestDay {
+export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,start:number,end:number,warmup:Candle[]=[],costPerSidePercent=0,signal?:AbortSignal):BacktestDay {
+  signal?.throwIfAborted();
   config={...config,nearLow:config.loop?config.nearLow:undefined,secondOpportunity:undefined,cancelDropPercent:config.pursuit?config.cancelDropPercent:undefined};
   const events:BacktestEvent[]=[];const trades:BacktestTrade[]=[];const first=rows[0];
   if(!first)return {date:day,status:'no-entry',pnlPercent:0,trades,events};
@@ -85,6 +88,7 @@ export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,st
   const deadline=config.cancelAfterMinutes?start+config.cancelAfterMinutes*60_000:undefined;let deadlineReached=false,sessionRiseStopped=false,sessionLossStopped=false,cumulativeNet=0;
   const restart=(time:number,price:number)=>{strategy='main';weaknessReference=undefined;activationStartedAt=undefined;pendingSent=!lowConfig&&config.loopActivationDropPercent===undefined;attempt=1;cycleStart=time;reference=price;dropWindow=[{time,price}];waitingForDrop=config.loopActivationDropPercent!==undefined;tracking=!waitingForDrop&&config.activationMode==='none';activationStartedAt=pendingSent&&tracking?time:undefined;low=price;activationTarget=config.activationMode==='price'?config.activationValue:config.activationMode==='percent'?price*(1+config.activationValue/100):price;events.push({time,kind:'tracking',label:waitingForDrop?`Loop: espera caída de ${config.loopActivationDropPercent}% antes del trailing BUY`:'Loop: comenzó una nueva entrada',price});};
   for(const row of rows){
+    signal?.throwIfAborted();
     for(const point of samples(row)){
       if(point.time<start||point.time>=end)continue;last=point.price;
       if(lowConfig)rollingLow.add(point.time,point.price);
@@ -176,24 +180,39 @@ async function mapLimited<T,R>(items:T[],limit:number,fn:(item:T)=>Promise<R>){c
 
 export function summarizeBacktestDays(days:BacktestDay[]):BacktestSummary {const trades=days.flatMap(day=>day.trades);const completed=trades.filter(trade=>trade.status==='completed');const pnl=days.map(day=>day.pnlPercent);const average=(values:number[])=>values.length?values.reduce((a,b)=>a+b,0)/values.length:0;const compounded=pnl.reduce((value,item)=>value*(1+item/100),1);const wins=completed.filter(trade=>trade.pnlPercent>0).length;return {days:days.length,daysWithEntry:days.filter(day=>day.trades.length).length,completedTrades:completed.length,openTrades:trades.length-completed.length,wins,losses:completed.filter(trade=>trade.pnlPercent<0).length,winRate:completed.length?wins/completed.length*100:0,averageDailyPnlPercent:average(pnl),averageTradePnlPercent:average(trades.map(trade=>trade.pnlPercent)),totalPnlPercent:pnl.reduce((a,b)=>a+b,0),compoundedPnlPercent:(compounded-1)*100,averageMaxGainPercent:average(trades.map(trade=>trade.maxGainPercent)),averageMaxDrawdownPercent:average(trades.map(trade=>trade.maxDrawdownPercent))};}
 
-export async function runBacktest(request:BacktestRequest,requestHistory:typeof fetch=fetch,historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{}):Promise<BacktestResult> {
-  await waitForBackground();
+export async function runBacktest(request:BacktestRequest,requestHistory:typeof fetch=fetch,historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},signal?:AbortSignal):Promise<BacktestResult> {
+  signal?.throwIfAborted();
+  await waitForBackground(signal);
+  signal?.throwIfAborted();
   if(request.dateTo<request.dateFrom)throw new Error('La fecha final debe ser igual o posterior a la inicial');
   if(request.dateTo>maxBacktestEnd(request.dateFrom))throw new Error('El rango puede incluir como máximo 95 meses');
   const days=selectedBacktestDays(request.dateFrom,request.dateTo,request.includeWeekends);if(!days.length)throw new Error('El período seleccionado solo contiene fines de semana. Activa “Incluir fines de semana” o elige días hábiles.');const precision:BacktestPrecision='1s';
+  const estimate=estimateBacktestWork(request);
+  if(!estimate.withinLimit)throw new BacktestBudgetError(estimate.work,estimate.limit);
   const single=request.dateFrom===request.dateTo;
   const history=await historyCache.session(request.startTime,request.endTime);
+  signal?.throwIfAborted();
   const results=await mapLimited(days,4,async day=>{
-    await waitForBackground();
+    signal?.throwIfAborted();
+    await waitForBackground(signal);
+    signal?.throwIfAborted();
     const start=localMs(day,request.startTime),end=localMs(day,request.endTime);
-    const rows=await fetchCandles(request.config.symbol,precision,start,end,requestHistory,undefined,history,waitForBackground);
-    await waitForBackground();
+    const rows=await fetchCandles(request.config.symbol,precision,start,end,requestHistory,signal,history,waitForBackground);
+    signal?.throwIfAborted();
+    await waitForBackground(signal);
+    signal?.throwIfAborted();
     if(!completeHistory({symbol:request.config.symbol,interval:precision,start,end},rows)){
+      await yieldTurn();
       return {day:undefined,missingDate:day,rows:[] as Candle[]};
     }
-    const warmup=request.config.loop&&request.config.nearLow?await fetchLowWarmup(request.config,start,requestHistory,undefined,history,waitForBackground):[];
-    return {rows:single?rows:[],missingDate:undefined,day:simulateBacktestDay(request.config,rows,day,start,end,warmup)};
+    const warmup=request.config.loop&&request.config.nearLow?await fetchLowWarmup(request.config,start,requestHistory,signal,history,waitForBackground):[];
+    signal?.throwIfAborted();
+    const dayResult=simulateBacktestDay(request.config,rows,day,start,end,warmup,0,signal);
+    // Let order monitoring, priority changes and cancellation run between simulated days.
+    await yieldTurn();
+    return {rows:single?rows:[],missingDate:undefined,day:dayResult};
   });
+  signal?.throwIfAborted();
   const missingDates=results.flatMap(result=>result.missingDate?[result.missingDate]:[]);
   const validResults=results.filter((result):result is {rows:Candle[];missingDate:undefined;day:BacktestDay}=>!!result.day);
   if(!validResults.length)throw new Error('Binance no entregó sesiones completas de 1 segundo para la moneda y el período seleccionados');

@@ -7,20 +7,14 @@ import type { RobotPresetView } from '../shared/types';
 import { Store } from './store';
 
 export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=store.presets()):RobotPresetView[]{
-  const groups=new Map<string,ReturnType<Store['bots']>>();
-  for(const bot of store.viewSnapshot().bots){
-    if(!bot.presetId)continue;
-    const group=groups.get(bot.presetId);
-    if(group)group.push(bot);else groups.set(bot.presetId,[bot]);
+  const active=new Map<string,ReturnType<Store['activeBots']>[number]>();
+  for(const bot of store.activeBots().filter(isActiveRun).sort(newestRunFirst)){
+    if(bot.presetId&&!active.has(bot.presetId))active.set(bot.presetId,bot);
   }
+  const pending=new Set(jobs.filter(activationPending).map(job=>job.presetId));
   return presets.map(preset=>{
-    const runs=(groups.get(preset.id)??[]).sort(newestRunFirst),activeRun=runs.find(isActiveRun),lastRun=runs.find(b=>!isActiveRun(b));
-    const pending=jobs.find(j=>j.presetId===preset.id&&activationPending(j));
-    const recentResults=runs.filter(run=>run.environment===preset.environment&&run.status==='COMPLETED'&&run.realizedPercent!==undefined&&Number.isFinite(Number(run.realizedPercent)))
-      .sort((a,b)=>Date.parse(b.finishedAt??b.updatedAt)-Date.parse(a.finishedAt??a.updatedAt)||newestRunFirst(a,b)).slice(0,3)
-      .map(run=>({id:run.id,realizedPercent:run.realizedPercent!,realizedPnl:run.realizedPnl,finishedAt:run.finishedAt??run.updatedAt,feesComplete:run.feesComplete}));
-    const lastExecutionAt=runs.flatMap(run=>run.startedAt?[run.startedAt]:run.entrySubmitted?[run.createdAt]:[]).sort((a,b)=>Date.parse(b)-Date.parse(a))[0];
-    const view:RobotPresetView={...preset,latestRun:runs[0],lastExecutionAt,activeRun,lastRun,recentResults,activationPending:!!pending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!pending,changes:{}};
+    const activeRun=active.get(preset.id),activationPending=pending.has(preset.id);
+    const view:RobotPresetView={...preset,latestRun:store.latestPresetRun(preset.id),...store.presetRunHistory(preset.id,preset.environment),activeRun,activationPending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!activationPending,changes:{}};
     view.executing=presetExecuting(view);return view;
   });
 }

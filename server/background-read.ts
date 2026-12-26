@@ -23,6 +23,9 @@ export class BackgroundRead<T>{
     this.runNext();
     return {value:entry.value,error:entry.error,pending:entry.pending};
   }
+  peek(key:string):{value?:T;error?:string;pending:boolean;readAt:number}|undefined{
+    const entry=this.values.get(key);return entry?{...entry}:undefined;
+  }
   retain(keys:ReadonlySet<string>){
     for(const [key,entry] of this.values)if(!entry.pending&&!keys.has(key))this.values.delete(key);
   }

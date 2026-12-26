@@ -2,7 +2,7 @@ import { publicIpReader } from './public-ip';
 import type { BStocksReader } from './bstocks';
 import type { UnprotectedSpotReader } from './unprotected-spot';
 import { AfterSaleStarts } from './after-sale';
-import { diagnosticContext, diagnostics } from './diagnostics';
+import { diagnosticContext, diagnosticFields, diagnostics, wasDiagnosticErrorLogged, withDiagnosticContext } from './diagnostics';
 import { prepareImmediateRetry } from './immediate-retry';
 import { retryDeadline } from './activation-deadline';
 import { isActiveRun } from '../shared/execution-state';
@@ -11,7 +11,8 @@ import { ActivationQueue } from './activation-queue';
 import { ActivationOperationConflict, ActivationOperations } from './activation-operations';
 import { ActivationProposals, ExecutionConfirmationError, requireLegacyActivationAllowed, requirePresetConfirmation } from './activation-service';
 import { activationPending, type ActivationProposal, type ActivationReceipt } from '../shared/activations';
-import { deleteCancelledHistory, deleteFinishedHistory, removeStoppedTracking } from './history';
+import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, readDailyRobotPnl, removeStoppedTracking } from './history';
+import { readCoinStats } from './coin-stats';
 import express from 'express';
 import helmet from 'helmet';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -30,9 +31,11 @@ import { chileStartTime, chileToUtc, todayChileSchedule } from '../shared/schedu
 import { applyFixedCapital, blocksPresetDeletion, presetsInGroup } from '../shared/presets';
 import { deletePresetGroup } from './preset-groups';
 import { buildImportPreview, importPresetsAtomic, patchPresetQuickAtomic, updateBulkCapitalAtomic } from './preset-service';
-import type { BotConfig, Environment, RobotPreset, RobotPresetView } from '../shared/types';
+import type { Bot, BotConfig, Environment, RobotPreset, RobotPresetView } from '../shared/types';
 import { runBacktest } from './backtest';
 import { backtestSchema } from './backtest-validation';
+import { BacktestQueueFullError, type BacktestWorkQueue } from './backtest-work';
+import { BacktestBudgetError } from '../shared/backtest-work';
 import type { OptimizationJobs } from './backtest-optimization';
 import type { BacktestHistoryCache } from './backtest-history-cache';
 import { probabilitySession, type ProbabilityReader } from './probability';
@@ -63,6 +66,7 @@ export interface AppDependencies {
   probabilityReader: ProbabilityReader;
   historyCache: BacktestHistoryCache;
   optimizationJobs: OptimizationJobs;
+  backtestQueue: BacktestWorkQueue;
   request: typeof fetch;
   credentialGateway: (credentials: Credentials) => Gateway;
   allowedOrigins: readonly string[];
@@ -75,7 +79,7 @@ export interface AppDependencies {
 
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
-  historyCache, optimizationJobs, request, credentialGateway, allowedOrigins, staticDirectory,
+  historyCache, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
   lifecycle, onShutdown, telegram, unprotectedSpot,
 }: AppDependencies) {
   const validatePresets=(rows:{environment:Environment;config:BotConfig;afterSalePositionId?:string|null;afterSaleExternal?:unknown;manualSaleDraft?:boolean}[])=>{
@@ -158,7 +162,17 @@ export function createApp({
         store.event(preset.id,'PRESET_PLAY_FAILED');throw e;
       }
     };
-    return preset.config.scheduledLocal&&preset.config.capitalMode==='amount'?activate():runtime.exclusive(activate);
+    return withDiagnosticContext({presetId:preset.id,environment:preset.environment,symbol:preset.config.symbol,executionId:requestId,phase:'activation'},()=>
+      preset.config.scheduledLocal&&preset.config.capitalMode==='amount'?activate():runtime.exclusive(activate));
+  }
+  function trackCancel(pending:Promise<Bot>,details:{botId:string;presetId?:string;environment:Environment;symbol:string}){
+    void pending.then(updated=>diagnostics.log('info','ROBOT_CANCEL_COMPLETED',{
+      ...details,executionId:details.botId,phase:'cancel',status:updated.status,userStopRequested:updated.userStopRequested,
+      tradingDisabled:updated.tradingDisabled,nextCheckAt:new Date(Date.now()+15_000).toISOString(),
+    })).catch(error=>{
+      if(wasDiagnosticErrorLogged(error))return;
+      diagnostics.log('warn','ROBOT_CANCEL_FAILED',{...details,executionId:details.botId,phase:'cancel',nextCheckAt:new Date(Date.now()+15_000).toISOString()},error);
+    });
   }
   const activationQueue=new ActivationQueue(store,async(preset,requestId,startDeadlineAt)=>{
     const recovered=store.findBot(requestId);if(recovered)return recovered;
@@ -208,7 +222,8 @@ export function createApp({
   app.get('/api/system',async(_req,res)=>{
     const storage=await backups.status();
     res.json({storage,...health.snapshot(),activationQueueFaulted:activationQueue.faulted,priority:runtime.priority(),environment:runtime.environment,
-      stream:runtime.get().gateway.streamStatus,denied:runtime.deniedEnvironments()});
+      stream:runtime.get().gateway.streamStatus,denied:runtime.deniedEnvironments(),
+      server:{responding:true,time:new Date().toISOString()},environments:health.environmentSnapshots(runtime,activationQueue.list())});
   });
   app.post('/api/system/backup',(_req,res)=>{
     if(backups.running)return res.status(409).json({error:'Hay una comprobación de respaldo en curso. Revisa el último resultado.'});
@@ -249,7 +264,7 @@ export function createApp({
   app.post('/api/diagnostics/client',(req,res)=>{const entries=z.object({entries:z.array(z.record(z.string(),z.unknown())).max(20)}).strict().parse(req.body).entries;for(const entry of entries)diagnostics.log('warn','CLIENT_DIAGNOSTIC',{source:'browser',client:entry});res.status(204).end();});
   // Short responses let form polls retry later without holding a connection or contacting Binance.
   app.use('/api',(req,res,next)=>{
-    const optionalRead=req.method==='GET'&&(req.path==='/symbols'||req.path.startsWith('/price/')||req.path.startsWith('/market-minimum/'))||req.method==='POST'&&['/settings/test','/bots/preview'].includes(req.path);
+    const optionalRead=req.method==='GET'&&(['/symbols','/coin-stats','/coin-symbols'].includes(req.path)||req.path.startsWith('/price/')||req.path.startsWith('/market-minimum/'))||req.method==='POST'&&['/settings/test','/bots/preview'].includes(req.path);
     if(optionalRead&&!backgroundGate.allowed())return res.status(503).json({code:'TRADING_PRIORITY',error:new BackgroundPausedError().message});
     next();
   });
@@ -362,20 +377,54 @@ export function createApp({
   app.delete('/api/settings',async(req,res)=>{const environment=externalEnvironmentSchema.parse(req.body.environment);if(operations.environmentBusy(environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(environment).gateway;}catch{}await runtime.remove(environment);if(previousGateway)unprotectedSpot.invalidate(previousGateway);res.json({ok:true});});
   app.post('/api/environment',async(req,res)=>{runtime.select(environmentSchema.parse(req.body.environment));res.json({ok:true});});
   const dashboardEpoch=randomUUID();
+  const readHistory=createHistoryReader(store);
   app.get('/api/dashboard',(req,res)=>{
-    const {revision,bots}=store.viewSnapshot();
-    const botsVersion=dashboardEpoch+'-'+revision;
-    const dashboard=runtime.get(selected(req.query.environment)).dashboardSnapshot(bots);
+    const compact=req.query.view==='active';
+    const botsVersion=dashboardEpoch+'-'+(compact?'active-':'')+store.botRevision();
+    const active=store.activeBots();
+    const dashboard=runtime.get(selected(req.query.environment)).dashboardSnapshot([...active,...store.dashboardPositions()]);
     const priority=runtime.priority();
     const unchanged=req.query.since===botsVersion||req.query.summary==='1';
+    const historyRevision=compact?store.historyRevision():undefined;
+    const historyVersion=historyRevision===undefined?undefined:`${dashboardEpoch}:${historyRevision}`;
+    const [priorEpoch,priorRevision]=typeof req.query.historySince==='string'?req.query.historySince.split(':'):[];
+    const terminalBots=historyRevision!==undefined&&priorEpoch===dashboardEpoch&&/^\d+$/.test(priorRevision??'')&&Number(priorRevision)<historyRevision
+      ?store.terminalChanges(Number(priorRevision)):undefined;
     res.json({...dashboard,backgroundPaused:priority.paused,backgroundPauseReason:priority.reason,
-      deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:bots});
+      deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:compact?active:store.viewSnapshot().bots,
+      historyVersion,historyRevision,historyCount:historyRevision===undefined?undefined:store.historyCount(historyRevision),terminalBots});
+  });
+  app.get('/api/history', (req,res)=>{
+    const query=z.object({environment:z.enum(['all','demo','testnet','real']),result:z.enum(['all','completed','cancelled','missed','error']),
+      symbol:z.string().max(40).default(''),day:z.iso.date().optional(),size:z.coerce.number().int().min(1).max(100).default(25),
+      cursor:z.string().min(1).max(100).optional(),overviewRevision:z.coerce.number().int().nonnegative().optional()}).parse(req.query);
+    const {size,cursor,overviewRevision,...filter}=query;
+    res.json(readHistory(filter,size,cursor,overviewRevision));
+  });
+  app.get('/api/coin-symbols',(req,res)=>{
+    const environment=environmentSchema.parse(req.query.environment);
+    const capture=runtime.manualCapture(environment);
+    const symbols=new Set([...store.historySymbols(environment),...(capture?store.manualPnl.symbols(capture.scope):[])]);
+    res.json([...symbols].filter(symbol=>/^[A-Z0-9]+USDT$/.test(symbol)).sort());
+  });
+  app.get('/api/coin-stats',(req,res)=>{
+    const query=z.object({
+      environment:environmentSchema,symbol:z.string().max(40).pipe(protectionSymbol),
+      from:z.iso.date(),to:z.iso.date(),
+      origin:z.enum(['both','robot','manual']).default('both'),page:z.coerce.number().int().positive().default(1),
+    }).refine(q=>q.from<=q.to&&q.from>='0100-01-01'&&q.to<'9999-12-31','Selecciona un intervalo de fechas válido').parse(req.query);
+    res.json(readCoinStats(store,query,runtime.manualCapture(query.environment)));
+  });
+  app.get('/api/daily-pnl/robots',(req,res)=>{
+    const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
+    res.json(readDailyRobotPnl(store,environment,day));
   });
   app.get('/api/daily-pnl/manual',(req,res)=>{
     const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
     res.json(runtime.get(environment).manualDailyPnl(day)??null);
   });
   // Older open tabs must not keep launching wallet/history scans after this update.
+  // LEGACY wallet tabs keep 410; see docs/LEGADO_CARTERA.md before removing consumers.
   app.get(['/api/portfolio','/api/portfolio/prices'],(_req,res)=>res.status(410).json({error:'La consulta de activos fue retirada. Recarga la página para ver únicamente el saldo USDT y tus robots.'}));
   const symbolReaders=new Map<Environment,SymbolReader>();
   app.get('/api/symbols',async(req,res)=>{
@@ -392,7 +441,23 @@ export function createApp({
     const price=await runtime.get(selected(req.query.environment)).historicalMinimum(symbol,days);
     res.json({price});
   });
-  app.post('/api/backtest',async(req,res)=>{const body=backtestSchema.parse(req.body);res.json(await runBacktest(body,request,historyCache,backgroundGate.wait));});
+  app.post('/api/backtest',async(req,res)=>{
+    const body=backtestSchema.parse(req.body);
+    const controller=new AbortController();
+    const abort=()=>{if(!res.writableEnded)controller.abort(new DOMException('Cliente desconectado','AbortError'));};
+    res.on('close',abort);
+    try{
+      const result=await backtestQueue.run(controller.signal,signal=>runBacktest(body,request,historyCache,backgroundGate.wait,signal));
+      if(!res.destroyed&&!res.writableEnded)res.json(result);
+    }catch(error){
+      if(controller.signal.aborted||error instanceof Error&&error.name==='AbortError'){
+        if(res.destroyed||res.writableEnded||res.headersSent)return;
+        res.status(503).json({code:'BACKTEST_CANCELLED',error:controller.signal.aborted?'La prueba fue cancelada porque el cliente se desconectó.':'La prueba fue cancelada porque el servicio se está cerrando.'});
+        return;
+      }
+      throw error;
+    }finally{res.off('close',abort);}
+  });
   app.post('/api/backtest/optimizations',(req,res)=>res.status(202).json(optimizationJobs.create(req.body)));
   app.get('/api/backtest/optimizations/:id',(req,res)=>res.json(optimizationJobs.get(z.uuid().parse(req.params.id))));
   app.get('/api/backtest/optimizations/:id/files/:kind',(req,res)=>{
@@ -506,6 +571,7 @@ export function createApp({
     const {proposalId,operationId,...body}=activationSchema.extend({
       proposalId:z.uuid().optional(),operationId:z.uuid().optional(),
     }).parse(req.body);
+    diagnosticFields({phase:'activation',...(operationId?{operationId}:{}),...(body.ids.length===1?{presetId:body.ids[0]}:{})});
     if(operationId){
       const existing=operations.replay(operationId,body,proposalId);
       if(existing){res.status(202).json(existing);return;}
@@ -581,7 +647,13 @@ export function createApp({
     if(plan.real.length)plan.validateRemaining(plan.presets.filter(preset=>prepared.some(candidate=>candidate.id===preset.id)));
     res.status(202).json(activationQueue.enqueue(prepared,startDeadlineAt));
   });
-  app.post('/api/activations/:id/cancel',(req,res)=>res.json(activationQueue.cancel(z.uuid().parse(req.params.id))));
+  app.post('/api/activations/:id/cancel',(req,res)=>{
+    const id=z.uuid().parse(req.params.id);
+    diagnosticFields({activationId:id,phase:'activation_cancel'});
+    const job=activationQueue.list().find(item=>item.id===id);
+    if(job)diagnosticFields({presetId:job.presetId,environment:job.environment,symbol:job.symbol});
+    res.json(activationQueue.cancel(id));
+  });
   app.post('/api/presets/:id/play',async(req,res)=>{
     const current=store.preset(z.uuid().parse(req.params.id));
     assertPresetAvailable(current.id);
@@ -595,18 +667,20 @@ export function createApp({
     if(preset.afterSale){afterSaleStarts.cancel(id);res.json({ok:true});return;}
     const active=store.liveBots().filter(b=>b.presetId===id&&isActiveRun(b)).sort(newestRunFirst)[0];
     if(!preset.loopEnabled&&!active)throw new Error('Este robot no tiene una ejecución activa');
+    if(active)diagnosticFields({presetId:id,botId:active.id,executionId:active.id,environment:active.environment,symbol:active.config.symbol,phase:'cancel'});
     if(preset.loopEnabled||preset.loopStartingActivationId)store.updatePresetState(id,current=>({...current,loopEnabled:false,loopStartingActivationId:undefined,loopRetryAt:undefined,loopRetryCount:undefined,loopError:undefined}),'ROBOT_LOOP_STOPPED_BY_USER');
     if(!active){res.json({ok:true});return;}
-    const engine=runtime.botEngine(active.id);const requested=engine.requestStop(active.id);void engine.cancel(active.id).catch(()=>{});res.status(202).json({ok:true,pending:!requested.tradingDisabled,bot:requested});
+    const engine=runtime.botEngine(active.id);const requested=engine.requestStop(active.id);
+    trackCancel(engine.cancel(active.id),{botId:active.id,presetId:id,environment:active.environment,symbol:active.config.symbol});
+    res.status(202).json({ok:true,pending:!requested.tradingDisabled,bot:requested});
   });
   app.get('/api/presets/state',(req,res)=>{
     const jobs=activationQueue.list();
-    const presets=store.presets();
     const version=createHash('sha256').update(JSON.stringify([
-      dashboardEpoch,store.viewSnapshot().revision,presets,jobs.filter(activationPending).map(job=>job.presetId)
+      dashboardEpoch,store.botRevision(),store.presetRevision(),jobs.filter(activationPending).map(job=>job.presetId)
     ])).digest('hex');
     if(req.query.since===version)return res.json({version});
-    res.json({version,presets:presetStateViews(store,jobs,presets)});
+    res.json({version,presets:presetStateViews(store,jobs)});
   });
   app.get('/api/presets',async(_req,res)=>res.json(await presetViews()));
   app.post('/api/presets/play-many',async(req,res)=>{const ids=z.object({ids:z.array(z.uuid()).min(1).max(500)}).strict().parse(req.body).ids;for(const id of ids){assertPresetAvailable(id);requireLegacyActivationAllowed(store.preset(id));}const results=[];for(const id of ids){try{const preset=afterSaleStarts.prepareStart(store.preset(id));if(waitsForSale(preset))await afterSaleStarts.armConfigured(id);else await playPreset(preset);results.push({id,ok:true});}catch(e){results.push({id,ok:false,error:e instanceof Error?e.message:'No se pudo activar'});}}res.json({activated:results.filter(r=>r.ok).length,failed:results.filter(r=>!r.ok).length,results});});
@@ -655,7 +729,13 @@ export function createApp({
   app.delete('/api/presets/:id',async(req,res)=>{const id=z.uuid().parse(req.params.id);assertPresetAvailable(id);if(activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de eliminar este robot');if(store.preset(id).afterSale||store.preset(id).loopEnabled||store.liveBots().some(b=>b.presetId===id&&blocksPresetDeletion(b)))throw new Error('Detén la ejecución antes de eliminar esta configuración');store.deletePreset(id);res.json({ok:true});});
   app.post('/api/bots/preview',async(req,res)=>{const body=z.object({config:configSchema,environment:environmentSchema}).strict().parse(req.body);res.json(await runtime.get(body.environment).preview(executionConfig(body.config)));});
   app.post('/api/bots',async(req,res)=>{const body=z.object({requestId:z.uuid(),config:configSchema,environment:environmentSchema}).strict().parse(req.body);if(body.environment==='real')throw new ExecutionConfirmationError('Para crear y activar un robot real, guarda primero su configuración y confirma desde la tabla de robots.');res.status(201).json(await runtime.exclusive(()=>runtime.get(body.environment).create(executionConfig(body.config),body.requestId)));});
-  app.post('/api/bots/:id/cancel',(req,res)=>{const id=z.uuid().parse(req.params.id),engine=runtime.botEngine(id),requested=engine.requestStop(id);void engine.cancel(id).catch(()=>{});res.status(202).json(requested);});
+  app.post('/api/bots/:id/cancel',(req,res)=>{
+    const id=z.uuid().parse(req.params.id),bot=store.bot(id),engine=runtime.botEngine(id);
+    diagnosticFields({presetId:bot.presetId,botId:id,executionId:id,environment:bot.environment,symbol:bot.config.symbol,phase:'cancel'});
+    const requested=engine.requestStop(id);
+    trackCancel(engine.cancel(id),{botId:id,presetId:bot.presetId,environment:bot.environment,symbol:bot.config.symbol});
+    res.status(202).json(requested);
+  });
   app.post('/api/bots/:id/reprotect',async(req,res)=>{const id=z.uuid().parse(req.params.id);res.json(await runtime.botEngine(id).reprotect(id));});
   app.post('/api/bots/:id/remove-tracking',async(req,res)=>{
     z.object({acknowledgeLocalRemoval:z.literal(true)}).strict().parse(req.body);
@@ -667,7 +747,12 @@ export function createApp({
     }
     res.json({ok:true});
   });
-  app.delete('/api/bots/history/cancelled',(req,res)=>{const filter=z.object({environment:z.enum(['all','demo','testnet','real']),day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()}).strict().parse(req.body);res.json(deleteCancelledHistory(store,filter));});
+  app.delete('/api/bots/history/cancelled',(req,res)=>{
+    const {revision,presetRevision,...filter}=z.object({environment:z.enum(['all','demo','testnet','real']),day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),revision:z.number().int().nonnegative().optional(),presetRevision:z.string().optional()}).strict().parse(req.body);
+    if((revision!==undefined&&revision!==store.historyRevision())||(presetRevision!==undefined&&presetRevision!==store.presetRevision()))
+      return res.status(409).json({code:'HISTORY_CHANGED',error:'Cambió el historial o sus vínculos. Vuelve a revisar la cantidad antes de eliminar.'});
+    res.json(deleteCancelledHistory(store,filter));
+  });
   app.delete('/api/bots/:id/history',(req,res)=>{deleteFinishedHistory(store,z.uuid().parse(req.params.id));res.json({ok:true});});
   app.get('/api/events',(_req,res)=>res.json(store.events()));
   app.post('/api/demo/:id/event',async(req,res)=>{const body=z.object({event:z.enum(['partial','filled','sell','price']),price:z.string().optional()}).strict().parse(req.body);const engine=runtime.get('demo');await engine.exclusive(async()=>{if(!(engine.gateway instanceof Demo))throw new Error('Los eventos de prueba solo existen en modo local');const bot=store.bot(z.uuid().parse(req.params.id));if(bot.environment!=='demo')throw new Error('Robot externo');const id=body.event==='sell'?bot.exitClientId:bot.entryClientId;await engine.gateway.inject(id,body.event,body.price);});await engine.reconcile();res.json({ok:true});});
@@ -678,8 +763,8 @@ export function createApp({
   }
   app.use((error:unknown,req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     diagnostics.log('error','API_ERROR',{method:req.method,path:req.path,environment:req.query.environment??req.body?.environment,botId:req.params.id,config:req.body?.config??req.body?.preset?.config},error);
-    const status=error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof z.ZodError?400:marketErrorStatus(error);
-    const code=error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
+    const status=error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
+    const code=error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
     res.status(status).json({
       code,
       requestId:res.getHeader('X-Request-Id'),

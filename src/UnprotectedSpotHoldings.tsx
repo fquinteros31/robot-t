@@ -37,7 +37,7 @@ export function UnprotectedSpotHoldings({environment,canProtect,onProtect}:{envi
     {data?.rows.length?<div className="presets-scroll" role="region" aria-label="Saldos Spot sin tramos configurados">
       <table className="stop-table unprotected-spot-table"><thead><tr><th scope="col">Moneda</th><th scope="col">Cantidad sin tramos</th><th scope="col">Valor sin tramos</th><th scope="col">Stop en Binance</th><th scope="col">Acción</th></tr></thead>
         <tbody>{data.rows.map(row=><tr key={row.symbol}>
-          <th scope="row"><CoinLink symbol={row.symbol}/></th>
+          <th scope="row"><CoinLink environment={environment} symbol={row.symbol}/></th>
           <td>{displayNumber(row.withoutTiersQuantity)}</td><td>{displayNumber(row.withoutTiersValue)} USDT</td><td>{row.hasStop?'Stop activo':'Sin stop'}</td>
           <td><button type="button" className="button secondary" disabled={!canProtect||!row.canLinkStop&&Number(row.free)<=0} onClick={()=>onProtect(row)}>Agregar tramos</button>{!row.canLinkStop&&Number(row.free)<=0&&<small>{row.hasStop?'Stop no vinculable desde la app':'Saldo bloqueado'}</small>}</td>
         </tr>)}</tbody>

@@ -1,6 +1,7 @@
+import { CoinStatsButton } from './CoinLink';
+import type { Environment } from '../shared/types';
 import {memo,useMemo,useState} from 'react';
 import {historyPerformance} from '../shared/history-stats';
-import type {Bot} from '../shared/types';
 import {displayNumber} from './format-number';
 import './history-performance.css';
 
@@ -8,8 +9,7 @@ const stamp=new Intl.DateTimeFormat('es-CL',{timeZone:'America/Santiago',dateSty
 const signed=(value:number)=>(value>0?'+':'')+displayNumber(value,2,4);
 const tone=(value:number)=>value>0?'positive':value<0?'negative':'';
 
-function chartData(rows:Bot[]){
-  const stats=historyPerformance(rows);
+function chartData(stats:ReturnType<typeof historyPerformance>){
   const last=stats.points.length-1;
   let high=0,low=0;
   for(const point of stats.points){high=Math.max(high,point.net);low=Math.min(low,point.net);}
@@ -21,8 +21,8 @@ function chartData(rows:Bot[]){
   return {...stats,high,low,x,y,last,line,scale};
 }
 
-export const HistoryPerformance=memo(function HistoryPerformance({rows}:{rows:Bot[]}){
-  const data=useMemo(()=>chartData(rows),[rows]);
+export const HistoryPerformance=memo(function HistoryPerformance({stats,environment}:{environment?:Environment;stats:ReturnType<typeof historyPerformance>}){
+  const data=useMemo(()=>chartData(stats),[stats]);
   const {points,ranking,maxDrop,from,to,line,x,y,high,low,last,scale}=data;
   const [cursor,setCursor]=useState<{data:typeof data;index:number}>();
   const index=cursor?.data===data?cursor.index:last;
@@ -59,7 +59,7 @@ export const HistoryPerformance=memo(function HistoryPerformance({rows}:{rows:Bo
       <div className="symbol-results" tabIndex={0} role="region" aria-label="Resultados por moneda">
         <table><thead><tr><th>Par</th><th>Cierres</th><th>Aciertos</th><th>Neto</th></tr></thead>
           <tbody>{ranking.map(row=><tr key={row.symbol}>
-            <th scope="row">{row.symbol}</th><td>{row.count}</td>
+            <th scope="row">{row.symbol}<CoinStatsButton symbol={row.symbol} environment={environment}/></th><td>{row.count}</td>
             <td>{displayNumber(100*row.wins/row.count,1,1)} %</td>
             <td className={tone(row.net)}>{signed(row.net)}
               <i aria-hidden="true" style={{width:(scale?100*Math.abs(row.net)/scale:0)+'%'}}/>
