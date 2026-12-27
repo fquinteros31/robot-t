@@ -1,6 +1,7 @@
 import type { ActivationReceipt, ActivationSelection } from '../shared/activations';
 import type { RobotPreset } from '../shared/types';
 import { api } from './api';
+import { currentProfileScope, scopedPrefix } from './profile-scope';
 
 type Selected=Pick<RobotPreset,'id'|'environment'|'config'>;
 export interface PendingActivation {
@@ -8,32 +9,38 @@ export interface PendingActivation {
   createdAt:string;
   rows:Array<{presetId:string;symbol:string;environment:RobotPreset['environment']}>;
 }
-const prefix='spot.activation.';
+const basePrefix='spot.activation.';
 const pending=new Map<string,PendingActivation>();
 const inMemory=new Set<string>();
+function prefix(){return scopedPrefix(basePrefix);}
+function pendingKey(id:string){return `${currentProfileScope()}:${id}`;}
 
 export function pendingActivations(){
+  const profilePrefix=prefix();
+  const scope=currentProfileScope();
   try{
     const keys=new Set<string>();
     for(let i=0;i<localStorage.length;i++){
       const key=localStorage.key(i);
-      if(!key?.startsWith(prefix))continue;
+      if(!key?.startsWith(profilePrefix))continue;
       const value=JSON.parse(localStorage.getItem(key)??'null') as PendingActivation|null;
-      if(value?.id&&Array.isArray(value.rows)){keys.add(value.id);pending.set(value.id,value);}
+      if(value?.id&&Array.isArray(value.rows)){keys.add(value.id);pending.set(pendingKey(value.id),value);}
     }
-    for(const id of pending.keys())if(!keys.has(id)&&!inMemory.has(id))pending.delete(id);
+    for(const key of [...pending.keys()])if(key.startsWith(`${scope}:`)&&!keys.has(key.slice(scope.length+1))&&!inMemory.has(key))pending.delete(key);
   }catch{/* Keep the in-memory record when browser storage is unavailable. */}
-  return [...pending.values()];
+  return [...pending.entries()].filter(([key])=>key.startsWith(`${scope}:`)).map(([,value])=>value);
 }
 function remember(operation:PendingActivation){
-  pending.set(operation.id,operation);
-  try{localStorage.setItem(prefix+operation.id,JSON.stringify(operation));}
-  catch{inMemory.add(operation.id);}
+  const key=pendingKey(operation.id);
+  pending.set(key,operation);
+  try{localStorage.setItem(prefix()+operation.id,JSON.stringify(operation));}
+  catch{inMemory.add(key);}
 }
 export function forgetActivation(id:string){
-  pending.delete(id);
-  inMemory.delete(id);
-  try{localStorage.removeItem(prefix+id);}catch{/* The current tab has already cleared it. */}
+  const key=pendingKey(id);
+  pending.delete(key);
+  inMemory.delete(key);
+  try{localStorage.removeItem(prefix()+id);}catch{/* The current tab has already cleared it. */}
 }
 export function readActivation(id:string,closeMissing=false){
   const path='/activation-operations/'+encodeURIComponent(id);

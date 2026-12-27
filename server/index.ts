@@ -1,10 +1,13 @@
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Binance } from './binance';
 import { diagnostics } from './diagnostics';
 import { Runtime } from './runtime';
 import { Vault } from './security';
 import { DEFAULT_API_PORT, startService } from './service';
 import { Store } from './store';
+import { hasEncryptedSecrets } from './backup-restore';
+import { resolveAccessConfig } from './access-mode';
+import { AuthService, GoogleOidcProvider } from './auth';
 
 const directory=resolve('data');
 const port=DEFAULT_API_PORT;
@@ -12,25 +15,47 @@ const port=DEFAULT_API_PORT;
 process.on('uncaughtExceptionMonitor',(error,origin)=>diagnostics.emergency(`PROCESS_FATAL_${origin}`,error));
 
 async function main(){
+  const access=resolveAccessConfig(process.env);
   let vault:Vault|undefined;
   const openVault=(allowCreate=true)=>vault??=new Vault(directory,{allowCreate});
+  const auth=access.mode==='local'?undefined:new AuthService({
+    mode:access.mode,
+    path:join(directory,'access.sqlite'),
+    origin:access.remote!.publicOrigin,
+    redirectUri:access.remote!.redirectUri,
+    issuer:access.remote!.issuer,
+    provider:new GoogleOidcProvider({
+      issuer:access.remote!.issuer,
+      clientId:access.remote!.clientId,
+      clientSecret:access.remote!.clientSecret,
+    }),
+    primaryProfile:{profileId:'personal',name:'Personal'},
+  });
+  const enrollment=access.mode!=='local'&&process.env.SPOT_PRIVATE_ENROLLMENT==='1'?auth?.createEnrollment():undefined;
   const service=await startService({
     port,
     openStore:()=>new Store(resolve(directory,'spot.sqlite')),
     createRuntime:store=>{
-      const hasEncryptedProfiles=Boolean(store.get('credentials')||store.get('credentials-real')||store.get('credentials-testnet'));
-      return new Runtime(store,openVault(!hasEncryptedProfiles));
+      return new Runtime(store,openVault(!hasEncryptedSecrets(store)));
     },
     openTelegramVault:()=>openVault(true),
-    credentialGateway:credentials=>new Binance(credentials),
+    credentialGateway:credentials=>new Binance(credentials,undefined,undefined,{keyPolicy:access.mode==='vps'?'vps-real-strict':'standard'}),
     backupDirectory:directory,
     historyDirectory:resolve(directory,'backtest-history'),
     staticDirectory:resolve('dist'),
-    frontendOrigins:['http://127.0.0.1:3002','http://localhost:3002'],
+    frontendOrigins:access.mode==='vps'?[]:['http://127.0.0.1:3002','http://localhost:3002'],
     request:fetch,
+    accessMode:access.mode,
+    auth,
+    publicOrigin:access.remote?.publicOrigin,
   });
-  diagnostics.log('info','SERVICE_STARTED',{environment:service.environment(),port:service.port,...service.health()});
-  console.log(`Spot API · http://127.0.0.1:${service.port} · ${service.environment()}`);
+  diagnostics.log('info','SERVICE_STARTED',{environment:service.environment(),port:service.port,...service.health(),accessMode:access.mode});
+  console.log(`Spot API · http://127.0.0.1:${service.port} · ${service.environment()} · acceso ${access.mode}`);
+  if(enrollment&&auth){
+    const url=new URL('/auth/google/start',access.remote!.publicOrigin);
+    url.searchParams.set('enrollment',enrollment.code);
+    console.log(`Alta privada del propietario (un uso, vence ${new Date(enrollment.expiresAt).toISOString()}): ${url.toString()}`);
+  }
 
   let stopping=false;
   async function shutdown(){
@@ -38,6 +63,7 @@ async function main(){
     stopping=true;
     try{
       await service.close();
+      auth?.close();
       diagnostics.log('info','SERVICE_STOPPED');
       await diagnostics.flush();
       process.exit(0);
@@ -51,6 +77,6 @@ async function main(){
 }
 void main().catch(error=>{
   diagnostics.emergency('SERVICE_START_ERROR',error);
-  console.error(`No se pudo iniciar el backend en el puerto ${port}. Revisa el registro de diagnóstico.`);
+  console.error(`No se pudo iniciar el backend en el puerto ${port}. ${error instanceof Error?error.message:'Revisa el registro de diagnóstico.'}`);
   process.exit(1);
 });

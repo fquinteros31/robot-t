@@ -1,9 +1,10 @@
-const secretKey=/secret|signature|cookie|authorization|csrf|token|api.?key|password|credentials|balance|balances|free|locked|body|payload|query|signed/i;
+const secretKey=/secret|signature|cookie|authorization|csrf|token|api.?key|password|credential|session|passkey|recovery|balance|balances|free|locked|body|payload|query|signed|header|chat.?id|(?:^|[_-])uid(?:$|[_-])|user.?id/i;
 export function redactLogText(value:string){
   return value
     .replace(/\b(https?:\/\/[^\s?#"'<>]+)\?[^\s"'<>]*/gi,'$1?[REDACTED]')
     .replace(/\b(\/[A-Za-z0-9._~%/-]+)\?[^\s"'<>)]*/g,'$1?[REDACTED]')
-    .replace(/((?:api[_-]?key|api[_-]?secret|signature|authorization|cookie|csrf|token|password)\s*["']?\s*[:=]\s*["']?)[^\s&,;"'}]+/gi,'$1[REDACTED]')
+    .replace(/\/bot[^/\s"'<>]+\//gi,'/bot[REDACTED]/')
+    .replace(/((?:api[_-]?key|api[_-]?secret|signature|authorization|cookie|set-cookie|csrf|token|password|chat[_-]?id|uid)\s*["']?\s*[:=]\s*["']?)[^\s&,;"'}]+/gi,'$1[REDACTED]')
     .replace(/Bearer\s+\S+/gi,'Bearer [REDACTED]').replace(/\b[A-Za-z0-9+/=_-]{64,}\b/g,'[REDACTED]').slice(0,8000);
 }
 export function safeLogValue(value:unknown,depth=0,seen=new WeakSet<object>()):unknown {

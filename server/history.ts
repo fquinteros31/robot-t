@@ -6,24 +6,34 @@ import { dailyRobotPnl, groupHistory, realizedSummary, type HistoryOverview, typ
 import type { Bot, Environment } from '../shared/types';
 import type { Store } from './store';
 
-function protectedHistory(store:Store){
+type ProfileResolver=(environment:Environment)=>string|undefined;
+function protectedHistory(store:Store,resolveProfile?:ProfileResolver){
   const protectedIds=new Set<string>();
   for(const preset of store.presets()){
     if(preset.afterSale)protectedIds.add(preset.afterSale.positionId);
     if(preset.afterSalePositionId)protectedIds.add(preset.afterSalePositionId);
-    const latest=preset.loopEnabled?store.latestPresetRun(preset.id):undefined;
+    const latest=preset.loopEnabled?store.latestPresetRun(preset.id,undefined,resolveProfile?.(preset.environment)):undefined;
     if(latest)protectedIds.add(latest.id);
   }
   return protectedIds;
 }
-export function deleteCancelledHistory(store:Store,filter:CancelledHistoryFilter){
-  const protectedIds=protectedHistory(store),matches=cancelledHistory(store.historyCandidates(),filter);
+export function deleteCancelledHistory(store:Store,filter:CancelledHistoryFilter,resolveProfile?:ProfileResolver){
+  const protectedIds=protectedHistory(store,resolveProfile);
+  const candidates=store.historyCandidates().filter(bot=>{
+    if(store.usesProfileIdentity()){
+      const scope=resolveProfile?.(bot.environment);
+      return store.profileVisible(bot.id,scope);
+    }
+    return resolveProfile?store.profileVisible(bot.id,resolveProfile(bot.environment)):true;
+  });
+  const matches=cancelledHistory(candidates,filter);
   const ids=matches.filter(b=>!protectedIds.has(b.id)).map(b=>b.id);
   if(ids.length)store.deleteHistories(ids);
   return {deleted:ids.length,retained:matches.length-ids.length};
 }
-export function deleteFinishedHistory(store:Store,id:string){
-  const protectedIds=protectedHistory(store),bot=store.bot(id);
+export function deleteFinishedHistory(store:Store,id:string,resolveProfile?:ProfileResolver){
+  const protectedIds=protectedHistory(store,resolveProfile),bot=store.bot(id);
+  if(store.usesProfileIdentity()&&!store.profileVisible(id,resolveProfile?.(bot.environment)))throw new Error('Robot no encontrado');
   const reference=store.presets().find(preset=>preset.afterSalePositionId===id||preset.afterSale?.positionId===id);
   if(reference)throw new Error(`La compra está vinculada al robot #${reference.sortOrder}. Desvincúlala antes de eliminar su historial.`);
   if(isActiveRun(bot)||protectedIds.has(id))throw new Error('Solo puedes eliminar ejecuciones finalizadas que no estén sosteniendo una repetición activa');
@@ -34,11 +44,13 @@ type HistoryCacheEntry={overview:HistoryOverview;rows:{id:string;day:string}[];o
 const HISTORY_CACHE_MAX_ENTRIES=4;
 export function createHistoryReader(store:Store,resolveProfile?:(environment:Environment)=>string|undefined){
   const cache=new Map<string,HistoryCacheEntry>();
-  return (filter:HistoryFilter,size:number,cursor?:string,overviewRevision?:number):HistoryRead=>{
+  const read=(filter:HistoryFilter,size:number,cursor:string|undefined,overviewRevision:number|undefined,attempt=0):HistoryRead=>{
     const revision=store.historyRevision();
     const profiles={demo:resolveProfile?.('demo'),testnet:resolveProfile?.('testnet'),real:resolveProfile?.('real')};
-    const key=JSON.stringify([revision,filter,profiles,store.attributionRevision()]);
+    const identityStamp=store.identityStamp();
+    const key=JSON.stringify([revision,filter,profiles,store.attributionRevision(),identityStamp]);
     let entry=cache.get(key);
+    let computed=false;
     if(entry){cache.delete(key);cache.set(key,entry);}
     else{
       const dayRange=filter.day?chileDayRange(filter.day,filter.day):undefined;
@@ -50,7 +62,13 @@ export function createHistoryReader(store:Store,resolveProfile?:(environment:Env
       const rows=[...byDay].flatMap(([day,bots])=>bots.map(bot=>({id:bot.id,day})));
       const groups=new Map([...byDay].map(([day,bots])=>[day,{count:bots.length,total:realizedSummary(overview.mixed?[]:bots)}]));
       entry={overview,rows,groups,offsets:new Map(rows.map((row,index)=>[row.id,index]))};
+      // The identity/account version must not change while this read is being assembled.
+      if(store.identityStamp()!==identityStamp){
+        if(attempt<1)return read(filter,size,cursor,overviewRevision,attempt+1);
+        throw new Error('La identidad de la cuenta cambió durante la lectura');
+      }
       cache.set(key,entry);
+      computed=true;
       while(cache.size>HISTORY_CACHE_MAX_ENTRIES){const oldest=cache.keys().next().value;if(oldest===undefined)break;cache.delete(oldest);}
     }
     const {rows,groups,overview}=entry;
@@ -61,12 +79,17 @@ export function createHistoryReader(store:Store,resolveProfile?:(environment:Env
       const bots=page.get(row.day),bot=store.bot(row.id);
       if(bots)bots.push(bot);else page.set(row.day,[bot]);
     }
+    if(computed&&store.identityStamp()!==identityStamp){
+      cache.delete(key);
+      if(attempt<1)return read(filter,size,cursor,overviewRevision,attempt+1);
+    }
     const presetRevision=filter.result==='cancelled'?store.presetRevision():undefined;
-    const protectedIds=presetRevision===undefined?undefined:protectedHistory(store);
+    const protectedIds=presetRevision===undefined?undefined:protectedHistory(store,resolveProfile);
     return {revision,presetRevision,count:rows.length,start,end,cursorReset:cursorReset||undefined,previous:start>0?rows[Math.max(0,start-size)].id:undefined,next:rows[end]?.id,
       overview:overviewRevision===revision&&!protectedIds?undefined:{...overview,protectedCount:protectedIds?rows.reduce((count,row)=>count+Number(protectedIds.has(row.id)),0):0},
       groups:[...page].map(([day,bots])=>({day,bots,...groups.get(day)!}))};
   };
+  return (filter:HistoryFilter,size:number,cursor?:string,overviewRevision?:number):HistoryRead=>read(filter,size,cursor,overviewRevision);
 }
 
 function startOfChileDay(day:string){

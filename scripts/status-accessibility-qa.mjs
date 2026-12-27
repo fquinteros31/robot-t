@@ -82,6 +82,8 @@ try{
     else if(path==='/api/diagnostics/client'){await route.fulfill({status:204});return;}
     else if(path==='/api/settings')data={environment:'demo',configured:false,profiles:[],availableModes:{demo:true,testnet:true,real:true},marketOpeningTime:'10:30',stopProtectionProfiles:[profile]};
     else if(path==='/api/settings/telegram')data={stepPercent:3,configured:false,chatId:''};
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/security/passkeys')data={passkeys:[],recoveryCodesRemaining:0};
     else if(path==='/api/system')data={mode:'development',uptimeSeconds:120,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:2,p99Ms:1,utilization:2},storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},activationQueueFaulted:false,server:{responding:true,time:now},environments:[{environment:'demo',configured:true,engineReady:true,stream:'Eventos de prueba locales',streamUpdatedAt:now,streamAgeMs:1200,lastReconcileAt:now,lastReconcileOk:true,lastReconcileDurationMs:8,lastBalanceAt:now,readsPaused:false,pendingJobs:1,unconfirmedSales:0},{environment:'testnet',configured:false,engineReady:false,stream:'Sin credenciales',readsPaused:false,pendingJobs:0,unconfirmedSales:0},{environment:'real',configured:true,engineReady:false,stream:'Reconectando en 5 s',streamUpdatedAt:now,streamAgeMs:45000,lastReconcileAt:now,lastReconcileOk:true,lastReconcileDurationMs:12,lastBalanceError:'Lectura rechazada',readsPaused:true,pauseReason:'Protección pendiente',pendingJobs:0,unconfirmedSales:1}]};
     else if(path==='/api/dashboard'){
       const environment=url.searchParams.get('environment')??'demo';

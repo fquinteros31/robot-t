@@ -1,6 +1,6 @@
 import { diagnostics } from './diagnostics';
 import { readAttemptMs, remainingReadMs, ReadBudgetError, withReadBudget } from './read-budget';
-import { BinanceRateLimitCoordinator, collectVerifiedOrderFills, defaultRateLimitCoordinator } from './binance-rate-limit';
+import { BinanceRateLimitCoordinator, SharedEgressBudget, collectVerifiedOrderFills, defaultEgressBudget, defaultRateLimitCoordinator } from './binance-rate-limit';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import Decimal from 'decimal.js';
@@ -8,6 +8,7 @@ import { chileLocal, chileToUtc } from '../shared/schedule';
 import type { Account, AccountTrade, Environment, Fill, MarketChanges, Order, SymbolInfo, HighPricePoint } from '../shared/types';
 import type { Credentials } from './security';
 import { parseExecutionReport, type ExecutionReport } from './execution-report';
+import { canonicalUid } from './profile-identity';
 
 import { DEFAULT_MARKET_OPENING_TIME, MARKET_SESSION_CLOSE } from '../shared/market-session';
 
@@ -26,7 +27,101 @@ export function sessionWindow(now=new Date(),openingTime=DEFAULT_MARKET_OPENING_
 }
 type SessionWindow=ReturnType<typeof sessionWindow>;
 
-export interface ApiRestrictions {enableReading:boolean;enableSpotAndMarginTrading:boolean;}
+export interface ApiRestrictions {
+  enableReading:boolean;
+  enableSpotAndMarginTrading:boolean;
+  enableWithdrawals?:boolean;
+  ipRestrict?:boolean;
+  enableInternalTransfer?:boolean;
+  permitsUniversalTransfer?:boolean;
+  enableMargin?:boolean;
+  enableFutures?:boolean;
+  enableVanillaOptions?:boolean;
+  enablePortfolioMarginTrading?:boolean;
+  enableFixApiTrade?:boolean;
+}
+export type GatewayKeyPolicy='standard'|'vps-real-strict';
+
+export class AccountUidError extends Error {}
+
+/**
+ * Parses a Binance account response without losing a 64-bit UID integer. JSON.parse
+ * alone rounds integers above Number.MAX_SAFE_INTEGER, so the top-level "uid" token is
+ * normalized to canonical decimal text before constructing the internal Account type.
+ */
+export function parseAccountResponse(text: string): Account {
+  let out = '';
+  let i = 0;
+  let depth = 0;
+  let rootObject = false;
+  const whitespace = (char: string | undefined) => char === ' ' || char === '\t' || char === '\r' || char === '\n';
+  while (i < text.length) {
+    const char = text[i];
+    if (char === '"') {
+      const start = i++;
+      while (i < text.length) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '"') { i++; break; }
+        i++;
+      }
+      const rawString = text.slice(start, i);
+      if (depth === 1 && rootObject) {
+        let colon = i;
+        while (whitespace(text[colon])) colon++;
+        if (text[colon] === ':') {
+          let key: string;
+          try { key = JSON.parse(rawString) as string; }
+          catch { throw new AccountUidError('Respuesta de cuenta inválida'); }
+          if (key === 'uid') {
+            out += rawString + text.slice(i, colon + 1);
+            let valueStart = colon + 1;
+            while (whitespace(text[valueStart])) valueStart++;
+            out += text.slice(colon + 1, valueStart);
+            let valueEnd = valueStart;
+            let parsedValue: unknown;
+            if (text[valueStart] === '"') {
+              valueEnd = valueStart + 1;
+              while (valueEnd < text.length) {
+                if (text[valueEnd] === '\\') { valueEnd += 2; continue; }
+                if (text[valueEnd] === '"') { valueEnd++; break; }
+                valueEnd++;
+              }
+              try { parsedValue = JSON.parse(text.slice(valueStart, valueEnd)); }
+              catch { throw new AccountUidError('UID de Binance inválido'); }
+            } else {
+              while (valueEnd < text.length && !whitespace(text[valueEnd]) && text[valueEnd] !== ',' && text[valueEnd] !== '}') valueEnd++;
+              const token = text.slice(valueStart, valueEnd);
+              if (/^-?\d+$/.test(token)) parsedValue = BigInt(token);
+              else if (token === 'null') parsedValue = undefined;
+              else throw new AccountUidError('UID de Binance inválido');
+            }
+            let canonical: string;
+            try { canonical = canonicalUid(parsedValue); }
+            catch (error) { throw new AccountUidError(error instanceof Error ? error.message : 'UID de Binance inválido'); }
+            out += JSON.stringify(canonical);
+            i = valueEnd;
+            continue;
+          }
+        }
+      }
+      out += rawString;
+      continue;
+    }
+    if (char === '{' || char === '[') {
+      depth++;
+      if (depth === 1 && char === '{') rootObject = true;
+      out += char;
+      i++;
+      continue;
+    }
+    if (char === '}' || char === ']') { depth--; out += char; i++; continue; }
+    out += char;
+    i++;
+  }
+  const parsed = JSON.parse(out) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new AccountUidError('Respuesta de cuenta inválida');
+  return parsed as Account;
+}
 function localSocketPressure(error:unknown):boolean {
   if(!(error instanceof Error))return false;
   const code=(error as NodeJS.ErrnoException).code;
@@ -36,7 +131,7 @@ function localSocketPressure(error:unknown):boolean {
 }
 export interface ExitReplacement {cancelResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';newOrderResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';cancelResponse?:Order;newOrderResponse?:Order;}
 export interface Gateway {
-  environment:Environment;streamStatus:string;streamUpdatedAt?:number;readonly accessRejected?:boolean;
+  environment:Environment;streamStatus:string;streamUpdatedAt?:number;readonly accessRejected?:boolean;readonly keyPolicy?:GatewayKeyPolicy;
   apiRestrictions?():Promise<ApiRestrictions>;
   prices?(symbols?:string[]):Promise<{symbol:string;price:string}[]>;
   marketNow?():number|undefined;
@@ -68,7 +163,8 @@ export class BinanceError extends Error {
 export const streamRetryMs=(failures:number)=>Math.min(60_000,5000*2**Math.min(4,failures));
 export class Binance implements Gateway {
   readonly environment:Exclude<Environment,'demo'>;
-  readonly manualPnlScope:string;
+  readonly keyPolicy:GatewayKeyPolicy;
+  manualPnlScope?:string;
   private deniedReads=new Set<string>();
   get accessRejected(){return this.deniedReads.size>0;}
   streamStatus='Desconectado';
@@ -84,9 +180,16 @@ export class Binance implements Gateway {
   private ws?:WebSocket;private timer?:ReturnType<typeof setTimeout>;private rotate?:ReturnType<typeof setTimeout>;private heartbeat?:ReturnType<typeof setInterval>;private subscribeTimer?:ReturnType<typeof setTimeout>;private streamGeneration=0;private stopped=false;private syncedAt=-Infinity;private serverClock=0;private syncVersion=0;private syncPending?:Promise<void>;private throttleUntil=0;
   private weightSampleAt=-Infinity;
   private localSocketRetryAt=0;
-  constructor(private credentials:Credentials,private rateLimiter:BinanceRateLimitCoordinator=defaultRateLimitCoordinator) {
+  private readonly egressBudget:SharedEgressBudget;
+  private readonly egressKey:string;
+  constructor(private credentials:Credentials,private rateLimiter:BinanceRateLimitCoordinator=defaultRateLimitCoordinator,manualPnlScope?:string,options:{keyPolicy?:GatewayKeyPolicy;egressBudget?:SharedEgressBudget;egressKey?:string}={}) {
     this.environment=credentials.environment;
-    this.manualPnlScope=createHash('sha256').update(credentials.environment+':'+credentials.apiKey).digest('hex');
+    this.keyPolicy=options.keyPolicy??'standard';
+    this.egressBudget=options.egressBudget??defaultEgressBudget;
+    this.egressKey=options.egressKey??'default-egress';
+    // Legacy B04 fallback used only to locate pre-migration rows. New accounts inject
+    // their persisted ledger scope at adapter creation time.
+    this.manualPnlScope=manualPnlScope ?? createHash('sha256').update(credentials.environment+':'+credentials.apiKey).digest('hex');
   }
   private get base(){return this.environment==='real'?'https://api.binance.com':'https://testnet.binance.vision';}
   private async sync(force=false,rejectedVersion?:number){
@@ -109,6 +212,7 @@ export class Binance implements Gateway {
     catch(error){if(error instanceof ReadBudgetError)diagnostics.log('warn','BINANCE_READ_BUDGET_EXHAUSTED',{environment:this.environment,method,path,symbol:params.symbol,durationMs:Math.round(performance.now()-started)},error);throw error;}
   }
   private async requestAttempt<T>(method:string,path:string,params:Record<string,string>={},signed=false,retried=false,readRetried=false):Promise<T> {
+    if(path.startsWith('/sapi/')&&this.environment!=='real')throw new Error('La consulta SAPI solo está disponible en Binance Real; nunca se envían credenciales Testnet a producción');
     if(Date.now()<this.localSocketRetryAt)throw new BinanceError(-1001);
     const query=new URLSearchParams(params);
     if(signed){await this.sync();query.set('timestamp',this.timestamp());query.set('recvWindow',retried?'20000':'15000');query.set('signature',createHmac('sha256',this.credentials.apiSecret).update(query.toString()).digest('hex'));}
@@ -119,6 +223,11 @@ export class Binance implements Gateway {
     const limitScope=`${this.environment}:${new URL(base).hostname}`;
     const pausedUntil=Math.max(this.throttleUntil,this.rateLimiter.pausedUntil(limitScope));
     if(Date.now()<pausedUntil){diagnostics.log('warn','BINANCE_THROTTLED',{environment:this.environment,scope:limitScope,method,path,retryAt:new Date(pausedUntil).toISOString()});throw new BinanceError(-1003);}
+    const egressReservation=this.egressBudget.consume(this.egressKey,1);
+    if(!egressReservation.allowed){
+      diagnostics.log('warn','BINANCE_EGRESS_BUDGET_EXHAUSTED',{environment:this.environment,method,path,egressKey:this.egressKey,retryAfterMs:egressReservation.retryAfterMs});
+      throw new BinanceError(-1003);
+    }
     const timeout=()=>{
       if(method!=='GET')return 12_000;
       const attempt=readAttemptMs();
@@ -152,7 +261,18 @@ export class Binance implements Gateway {
       this.weightSampleAt=Date.now();
       diagnostics.log('info','BINANCE_REQUEST_WEIGHT',{environment:this.environment,host:new URL(base).hostname,usedWeight:Number(usedWeight)});
     }
-    let data:unknown;try{data=await response.json();}catch(error){const timedOut=error instanceof Error&&error.name==='TimeoutError';diagnostics.log('error',timedOut?'BINANCE_NETWORK_ERROR':'BINANCE_INVALID_RESPONSE',{...context,status:response.status,phase:'body',durationMs:Math.round(performance.now()-started),retry:method==='GET'&&!readRetried,ambiguous:method!=='GET'},error);
+    let data:unknown;try{
+      if(path==='/api/v3/account'&&response.ok){
+        // Lossless UID parsing requires the raw body. Minimal test doubles that
+        // only implement json() keep using the standard response contract.
+        data=typeof response.text==='function'?parseAccountResponse(await response.text()):await response.json();
+      }else data=await response.json();
+    }catch(error){
+      if(error instanceof AccountUidError){
+        diagnostics.log('warn','BINANCE_ACCOUNT_UID_REJECTED',{...context,status:response.status,reason:error.message});
+        throw error;
+      }
+      const timedOut=error instanceof Error&&error.name==='TimeoutError';diagnostics.log('error',timedOut?'BINANCE_NETWORK_ERROR':'BINANCE_INVALID_RESPONSE',{...context,status:response.status,phase:'body',durationMs:Math.round(performance.now()-started),retry:method==='GET'&&!readRetried,ambiguous:method!=='GET'},error);
       if(method==='GET'&&remainingReadMs()<=250)throw new ReadBudgetError();
       if(method==='GET'&&!readRetried){await new Promise(resolve=>setTimeout(resolve,250));return this.request<T>(method,path,params,signed,retried,true);}
       throw new BinanceError(-1001,method!=='GET');

@@ -14,12 +14,12 @@ import { RobotIssuesPanel } from './RobotIssuesPanel';
 import { isDashboardActiveRun, requiresPositionReview } from '../shared/execution-state';
 import { useActivations } from './useActivations';
 import { ActivationQueuePanel } from './ActivationQueuePanel';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { Bot, Dashboard, Environment, RobotPresetView } from '../shared/types';
 import type { ManualDailyPnl } from '../shared/manual-daily-pnl';
 import { DEFAULT_MARKET_OPENING_TIME, isMarketOpeningTime, MARKET_SESSION_CLOSE } from '../shared/market-session';
 import { effectiveEntryConfig } from '../shared/config-migration';
-import { api } from './api';
+import { api, getClientSession, markClientLoggedOut, subscribeClientSession } from './api';
 import { type RobotKind } from '../shared/robot-kind';
 import { DEFAULT_CHILE_START_TIME } from '../shared/schedule';
 import { useBotSounds } from './sounds';
@@ -38,6 +38,9 @@ const PresetTable=lazy(()=>import('./PresetTable').then(m=>({default:m.PresetTab
 const BacktestPage=lazy(()=>import('./BacktestPage').then(m=>({default:m.BacktestPage})));
 const BStocksPage=lazy(()=>import('./BStocksPage').then(m=>({default:m.BStocksPage})));
 const StopProfilesSettings=lazy(()=>import('./StopProfilesSettings').then(m=>({default:m.StopProfilesSettings})));
+const PasskeysSettings=lazy(()=>import('./PasskeysSettings').then(m=>({default:m.PasskeysSettings})));
+const InvitationsSettings=lazy(()=>import('./PasskeysSettings').then(m=>({default:m.InvitationsSettings})));
+const EmergencyPauseCard=lazy(()=>import('./PasskeysSettings').then(m=>({default:m.EmergencyPauseCard})));
 const StopPositionsPage=lazy(()=>import('./StopProtection').then(m=>({default:m.StopPositionsPage})));
 
 function SectionLoader({children}:{children:ReactNode}){
@@ -45,6 +48,8 @@ function SectionLoader({children}:{children:ReactNode}){
 }
 
 export function App(){
+  const clientSession=useSyncExternalStore(subscribeClientSession,getClientSession,getClientSession);
+  async function logout(all=false){try{await api(all?'/logout-all':'/logout',{},'POST');}finally{markClientLoggedOut();}}
   const [protectionTarget,setProtectionTarget]=useState<Bot>();
   const [purchaseRepeat,setPurchaseRepeat]=useState<PurchaseRepeatEditor>();
   function openProtection(bot:Bot){
@@ -105,7 +110,7 @@ export function App(){
   return <CoinNavigation.Provider value={(symbol,environment)=>{setCoinTarget({symbol,environment});setTab('coin');window.scrollTo(0,0);}}>
     <div className="app-shell horizontal-shell">
     <aside className="sidebar"><a className="brand" href="/" aria-label="Spot inicio"><span className="brand-icon"><Icon name="bot" size={24}/></span>spot<span className="brand-dot">.</span></a><div className="workspace-label">TU ESPACIO SPOT</div><nav>{([['dashboard','grid','Mi cuenta'],['robots','bot','Robots'],['bstocks','chart','bStocks'],['protection','shield','Asegurar tramos'],['backtest','chart','Probar robot'],['history','clock','Historial'],['coin','chart','Por moneda'],['guide','book','Guía y CSV'],['settings','settings','Configuración']] as const).map(([id,icon,label])=><button key={id} className={`nav-item ${tab===id?'active':''}`} onClick={()=>{if(id==='coin')setCoinTarget(undefined);if(id==='backtest')setTesting(undefined);if(id==='protection')setProtectionTarget(undefined);setTab(id);}}><Icon name={icon}/>{label}{id==='history'&&historyCount>0&&<span className="count">{historyCount}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="one-shot"><Icon name="shield"/><strong>Una operación. Tú decides.</strong><p>Binance ejecuta el trailing.<br/>Tu robot prepara la salida y se desactiva.</p></div><div className="local-label"><span className="dot"/> SERVIDOR LOCAL <span>v1.0</span></div></div></aside>
-    <main><header className="topbar"><span>Binance Spot <span className="separator">/</span> {tab==='coin'?'Por moneda':tab==='bstocks'?'bStocks':tab==='dashboard'?'Mi cuenta':tab==='robots'?'Robots configurados':tab==='backtest'?'Probar robot':tab==='history'?'Historial':tab==='protection'?'Asegurar tramos':tab==='guide'?'Guía del robot y CSV':'Configuración'}</span><PublicIp/><DailyPnl history={history} historyVersion={dashboard?.historyVersion} environment={settings?.environment??dashboard?.environment??'demo'} loaded={!!dashboard}/><button type="button" className="sound-toggle" aria-pressed={sounds.enabled} onClick={()=>void sounds.toggle()} title="Avisos de operaciones mientras esta página esté abierta">{sounds.enabled?'Sonido activado':'Activar sonido'}</button><select className="account-selector" aria-label="Cuenta mostrada" value={settings?.environment??dashboard?.environment??'demo'} disabled={busy} onChange={e=>void action(()=>api('/environment',{environment:e.target.value}))}>{(['demo','testnet','real'] as const).map(env=><option key={env} value={env} disabled={env!=='demo'&&!settings?.availableModes[env]}>{environmentName[env]}</option>)}</select></header>
+    <main><header className="topbar"><span>Binance Spot <span className="separator">/</span> {tab==='coin'?'Por moneda':tab==='bstocks'?'bStocks':tab==='dashboard'?'Mi cuenta':tab==='robots'?'Robots configurados':tab==='backtest'?'Probar robot':tab==='history'?'Historial':tab==='protection'?'Asegurar tramos':tab==='guide'?'Guía del robot y CSV':'Configuración'}</span><PublicIp/><DailyPnl history={history} historyVersion={dashboard?.historyVersion} environment={settings?.environment??dashboard?.environment??'demo'} loaded={!!dashboard}/><button type="button" className="sound-toggle" aria-pressed={sounds.enabled} onClick={()=>void sounds.toggle()} title="Avisos de operaciones mientras esta página esté abierta">{sounds.enabled?'Sonido activado':'Activar sonido'}</button>{clientSession.mode&&clientSession.mode!=='local'&&<span className="session-actions"><span title={clientSession.email}>{clientSession.profileName??'Perfil'}</span><button type="button" className="button secondary" onClick={()=>void logout(false)}>Cerrar sesión</button><button type="button" className="button secondary" onClick={()=>void logout(true)}>Cerrar todas las sesiones</button></span>}<select className="account-selector" aria-label="Cuenta mostrada" value={settings?.environment??dashboard?.environment??'demo'} disabled={busy} onChange={e=>void action(()=>api('/environment',{environment:e.target.value}))}>{(['demo','testnet','real'] as const).map(env=><option key={env} value={env} disabled={env!=='demo'&&!settings?.availableModes[env]}>{environmentName[env]}</option>)}</select></header>
     <div className="content">{runtimeState.error&&<p role="status" className="hint">{runtimeState.error}</p>}{sounds.message&&<p className="sound-message" role="status">{sounds.message}</p>}{error&&<Alert onClose={()=>setError('')}>{error}</Alert>}{readError&&<Alert onClose={()=>setReadErrors({})}>{readError}{updated&&<small>Última lectura correcta: {updated}. Los datos pueden estar desactualizados.</small>}</Alert>}{notice&&<div className="notice" role="status">✓ {notice}<button className="icon-button" aria-label="Cerrar aviso" onClick={()=>setNotice('')}><Icon name="close" size={16}/></button></div>}
     {!!dashboard?.deniedEnvironments?.length&&<Alert>Binance rechazó consultas privadas en {dashboard.deniedEnvironments.map(env=>environmentName[env]).join(', ')}. Los datos pueden estar desactualizados. Verifica las órdenes directamente en Binance y revisa la clave, la IP y los permisos.</Alert>}
     {dashboard?.backgroundPaused&&<div className="notice" role="status"><strong>Prioridad de ejecución</strong><p>{dashboard.backgroundPauseReason}. Saldo, precios visuales, estadísticas y pruebas históricas en pausa. Se reanudarán automáticamente; las órdenes y la protección siguen funcionando.</p></div>}
@@ -135,7 +140,7 @@ export function App(){
     {tab==='history'&&<HistoryView history={history} historyVersion={dashboard?.historyVersion} busy={busy} action={action}/>}
     {tab==='guide'&&<GuidePage/>}
     {tab==='protection'&&<StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} soundEnabled={sounds.enabled} toggleSound={sounds.toggle} onConfigureRepeat={setPurchaseRepeat} onSettings={()=>{setTab('settings');requestAnimationFrame(()=>document.getElementById('stop-profiles')?.scrollIntoView());}}/>}
-    {tab==='settings'&&<><SettingsPage settings={settings} busy={busy} action={action}/><TelegramAlertSettingsCard/><StopProfilesSettings profiles={settings?.stopProtectionProfiles??[]} busy={busy} action={action}/></>}
+    {tab==='settings'&&<><SettingsPage settings={settings} busy={busy} action={action}/><EmergencyPauseCard/><PasskeysSettings/>{clientSession.mode&&clientSession.mode!=='local'&&<InvitationsSettings/>}<TelegramAlertSettingsCard/><StopProfilesSettings profiles={settings?.stopProtectionProfiles??[]} busy={busy} action={action}/></>}
     </SectionLoader>
     <ActivationQueuePanel jobs={activations.jobs} error={activations.error} onCancel={activations.cancel}
       receipts={activations.receipts} unconfirmed={activations.unconfirmed} onResolve={activations.resolveReceipt}/>
@@ -284,27 +289,56 @@ function MarketSessionSettings({openingTime,busy,action}:{openingTime:string;bus
 }
 function SettingsPage({settings,busy,action}:{settings?:Settings;busy:boolean;action:(fn:()=>Promise<unknown>,message?:string)=>Promise<void>}){
   const [apiKey,setKey]=useState('');const [apiSecret,setSecret]=useState('');const [env,setEnv]=useState<'testnet'|'real'>('testnet');const [result,setResult]=useState('');const [testing,setTesting]=useState(false);const [deleting,setDeleting]=useState(false);
+  const [replacing,setReplacing]=useState(false);const [proposal,setProposal]=useState<{proposalId:string;accountLabel:string;expiresAt:string}|null>(null);
   const profile=settings?.profiles.find(p=>p.environment===env);
-  function selectProfile(value:'testnet'|'real'){setEnv(value);setKey('');setSecret('');setResult('');setDeleting(false);}
-  async function test(){setTesting(true);setResult('');try{const r=await api<{message:string}>('/settings/test',apiKey||apiSecret?{apiKey,apiSecret,environment:env}:{environment:env});setResult(`${r.message}${apiSecret?' Vuelve a introducir el Secret si deseas guardar estas credenciales.':''}`);}catch(e){setResult((e as Error).message);}finally{setSecret('');setTesting(false);}}
-  async function save(e:React.FormEvent){e.preventDefault();await action(()=>api('/settings',{apiKey,apiSecret,environment:env},'PUT'),'Credenciales cifradas y conexión comprobada.');setKey('');setSecret('');}
+  const connection=settings?.connections?.find(item=>item.environment===env);
+  function clearSecrets(){setKey('');setSecret('');}
+  function selectProfile(value:'testnet'|'real'){if(proposal){void api('/settings/binance/cancel',{proposalId:proposal.proposalId},'POST').catch(()=>{});}setEnv(value);clearSecrets();setResult('');setDeleting(false);setReplacing(false);setProposal(null);}
+  async function test(){setTesting(true);setResult('');try{const r=await api<{message:string}>('/settings/test',apiKey||apiSecret?{apiKey,apiSecret,environment:env}:{environment:env});setResult(`${r.message}${apiSecret?' Vuelve a introducir el Secret si deseas guardar estas credenciales.':''}`);}catch(e){setResult((e as Error).message);}finally{clearSecrets();setTesting(false);}}
+  async function save(e:React.FormEvent){e.preventDefault();try{await action(()=>api('/settings',{apiKey,apiSecret,environment:env},'PUT'),'Credenciales cifradas y conexión comprobada.');}finally{clearSecrets();}}
+  async function prepareReplace(e:React.FormEvent){
+    e.preventDefault();setTesting(true);setResult('');
+    try{
+      const prepared=await api<{proposalId:string;accountLabel:string;expiresAt:string}>('/settings/binance/prepare',{environment:env,intent:'replace',apiKey,apiSecret},'POST');
+      setProposal(prepared);setResult(`Cambio preparado para ${prepared.accountLabel}. Vence ${date(prepared.expiresAt)}.`);
+    }catch(error){setResult((error as Error).message);}
+    finally{clearSecrets();setTesting(false);}
+  }
+  async function confirmReplace(){
+    if(!proposal)return;setTesting(true);
+    try{
+      await action(async()=>{
+        try{
+          const applied=await api<{credentialVersion:number}>('/settings/binance/confirm',{proposalId:proposal.proposalId},'POST');
+          setProposal(null);setReplacing(false);setResult(`Clave reemplazada. La cuenta y su historial se conservan en ${environmentName[env]} (versión ${applied.credentialVersion}).`);
+        }catch(error){setResult((error as Error).message);throw error;}
+      });
+    }finally{setTesting(false);}
+  }
+  async function cancelReplace(){
+    const current=proposal;setProposal(null);setReplacing(false);setResult('');
+    if(current){try{await api('/settings/binance/cancel',{proposalId:current.proposalId},'POST');}catch{/* expired proposals are discarded on the server */}}
+  }
   return <><div className="page-heading"><div><div className="eyebrow">TU CONEXIÓN, EN PRIVADO</div><h1>Configuración</h1><p>Configura Testnet y Real por separado; elige el modo al crear cada robot.</p></div></div><SystemStatus/><div className="settings-grid"><section className="settings-card" aria-label="Conexión Binance"><h2><Icon name="settings"/>Conexión Binance</h2><p className="hint">Las credenciales se envían al servidor local y se almacenan cifradas. El Secret nunca se devuelve al navegador ni se guarda en su almacenamiento. Máximo dos cuentas: Testnet y Real.</p>
   <div className="segmented">{(['testnet','real'] as const).map(value=>{const configured=settings?.profiles.find(p=>p.environment===value)?.configured;return <button type="button" key={value} className={env===value?'selected':''} disabled={busy||testing} onClick={()=>selectProfile(value)}>{environmentName[value]} {configured?'· Activa ✓':'· Sin configurar'}</button>;})}</div>
   {profile?.configured?<>
     <div className="configured active-connection" role="status" aria-label={`Cuenta ${environmentName[env]} activa`}>
       <strong className="active-badge">✓ Cuenta activa · {environmentName[env]}</strong>
+      {connection&&<span>Cuenta <strong>{connection.accountLabel}</strong></span>}
       <span>API Key <strong>Ingresada (oculta)</strong></span>
       <span>Secret <strong>Ingresado (oculto)</strong></span>
       <span>Credenciales <strong>Configuradas y en uso</strong></span>
     </div>
-    <p className="hint">Ya hay una cuenta ingresada en {environmentName[env]}. Para agregar una cuenta nueva, elimina primero las credenciales actuales.</p>
+    <p className="hint">Ya hay una cuenta ingresada en {environmentName[env]}. Para agregar una cuenta nueva, elimina primero las credenciales actuales. Para reemplazar la clave conservando el historial, usa «Reemplazar clave»: se verifica el UID de la cuenta.</p>
     {profile.activeBots&&<Alert>Hay robots pendientes, programados o activaciones en cola en {environmentName[env]}. Conserva sus credenciales para mantener el inicio y el monitoreo.</Alert>}
-    <div className="settings-actions"><button type="button" className="button secondary" disabled={testing||busy} onClick={()=>void test()}>{testing?'Comprobando…':'Probar conexión'}</button></div>
+    <div className="settings-actions"><button type="button" className="button secondary" disabled={testing||busy} onClick={()=>void test()}>{testing?'Comprobando…':'Probar conexión'}</button><button type="button" className="button primary" disabled={testing||busy||replacing} onClick={()=>{setReplacing(true);setResult('');}}>Reemplazar clave</button></div>
+    {replacing&&<form onSubmit={prepareReplace} aria-label="Reemplazar clave de Binance"><p className="hint">La clave actual sigue activa hasta confirmar. La nueva API Key debe pertenecer a la misma cuenta de Binance.</p><fieldset disabled={busy||testing}><label className="field">Nueva API Key de {environmentName[env]}<input type="password" autoComplete="off" spellCheck={false} value={apiKey} onChange={e=>setKey(e.target.value)} placeholder="Nueva API Key" minLength={16} required/></label><label className="field">Nuevo API Secret<input type="password" autoComplete="new-password" spellCheck={false} value={apiSecret} onChange={e=>setSecret(e.target.value)} placeholder="Solo se envía al backend" minLength={16} required/></label><div className="settings-actions"><button type="button" className="button secondary" disabled={testing||busy} onClick={()=>void cancelReplace()}>Cancelar reemplazo</button><button className="button primary" disabled={testing||busy||!apiKey||!apiSecret}>{testing?'Verificando…':'Preparar reemplazo'}</button></div></fieldset></form>}
+    {proposal&&<div className="inline-confirm" role="status"><span>Cambio preparado para {proposal.accountLabel}. La clave anterior no se modificó.</span><button type="button" className="button primary" disabled={testing||busy} onClick={()=>void confirmReplace()}>Confirmar reemplazo</button><button type="button" className="button secondary" disabled={testing||busy} onClick={()=>void cancelReplace()}>Cancelar</button></div>}
     {result&&<div className="test-result" role="status">{result}</div>}
     {deleting?<div className="inline-confirm"><span>¿Eliminar las credenciales de {environmentName[env]}?</span><button className="button danger" disabled={busy||profile.activeBots} onClick={()=>{void action(()=>api('/settings',{environment:env},'DELETE'),'Credenciales de este entorno eliminadas.');setDeleting(false);}}>Confirmar eliminación</button><button className="button secondary" onClick={()=>setDeleting(false)}>Volver</button></div>:<button className="text-danger" disabled={busy||profile.activeBots} onClick={()=>setDeleting(true)}>Eliminar credenciales de este entorno</button>}
   </>:<>
     {profile?.activeBots&&<Alert>Hay robots pendientes, programados o activaciones en cola en {environmentName[env]}. Conserva sus credenciales para mantener el inicio y el monitoreo.</Alert>}
     <form onSubmit={save}><fieldset disabled={busy||testing||profile?.activeBots}><label className="field">API Key de {environmentName[env]}<input type="password" autoComplete="off" spellCheck={false} value={apiKey} onChange={e=>setKey(e.target.value)} placeholder="API Key de este entorno" minLength={16} required/></label><label className="field">API Secret<input type="password" autoComplete="new-password" spellCheck={false} value={apiSecret} onChange={e=>setSecret(e.target.value)} placeholder="Solo se envía al backend" minLength={16} required/></label><div className="settings-actions"><button type="button" className="button secondary" disabled={testing||busy||!apiKey||!apiSecret} onClick={()=>void test()}>{testing?'Comprobando…':'Probar conexión'}</button><button className="button primary">Guardar y conectar</button></div></fieldset></form>{result&&<div className="test-result" role="status">{result}</div>}
   </>}
-  </section><div>{settings&&<MarketSessionSettings key={settings.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} openingTime={settings.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} busy={busy} action={action}/>}<section className="settings-card"><h2><Icon name="shield"/>Antes de comenzar</h2><ul className="check-list"><li>Usa una API Key con permiso Spot Trading.</li><li>Mantén deshabilitados los retiros.</li><li>Probar conexión consulta permisos de la clave en Real, cuenta Spot y balances, sin enviar órdenes.</li><li>Para inicios programados, mantén el equipo encendido, sin suspensión, y el backend abierto.</li><li>El saldo de reserva reduce el capital disponible, pero no limita el gasto Market.</li></ul><a href="https://testnet.binance.vision/" target="_blank" rel="noreferrer" className="external-link">Crear credenciales Testnet ↗</a></section><section className="settings-card mode-card"><h2>Prueba y compra real</h2><p>Al crear cada robot puedes elegir Prueba local, Binance Testnet o Compra real. Las cuentas y reservas se mantienen separadas, incluso con robots de distintos modos en ejecución.</p><button className="button secondary" disabled={busy||settings?.environment==='demo'} onClick={()=>void action(()=>api('/environment',{environment:'demo'}),'Mostrando la cuenta de prueba local.')}>Ver cuenta de prueba</button><p className="hint">El selector de cuenta cambia los balances mostrados; no cambia el modo de los robots existentes. Testnet valida órdenes nativas con fondos ficticios y sus propias credenciales.</p></section></div></div></>;
+  </section><div>{settings&&<MarketSessionSettings key={settings.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} openingTime={settings.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} busy={busy} action={action}/>}<section className="settings-card"><h2><Icon name="shield"/>Antes de comenzar</h2><ul className="check-list"><li>Usa una API Key con permiso Spot Trading.</li><li>Mantén deshabilitados los retiros.</li><li>Probar conexión consulta permisos de la clave en Real, cuenta Spot y balances, sin enviar órdenes.</li><li>Para inicios programados, mantén el equipo encendido, sin suspensión, y el backend abierto.</li><li>El saldo de reserva reduce el capital disponible, pero no limita el gasto Market.</li></ul><a href="https://testnet.binance.vision/" target="_blank" rel="noreferrer" className="external-link">Crear credenciales Testnet →</a></section><section className="settings-card mode-card"><h2>Prueba y compra real</h2><p>Al crear cada robot puedes elegir Prueba local, Binance Testnet o Compra real. Las cuentas y reservas se mantienen separadas, incluso con robots de distintos modos en ejecución.</p><button className="button secondary" disabled={busy||settings?.environment==='demo'} onClick={()=>void action(()=>api('/environment',{environment:'demo'}),'Mostrando la cuenta de prueba local.')}>Ver cuenta de prueba</button><p className="hint">El selector de cuenta cambia los balances mostrados; no cambia el modo de los robots existentes. Testnet valida órdenes nativas con fondos ficticios y sus propias credenciales.</p></section></div></div></>;
 }

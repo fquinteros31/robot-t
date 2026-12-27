@@ -54,6 +54,15 @@ import { ReadBudgetError, withReadBudget } from './read-budget';
 import { MAX_NEAR_LOW_HISTORY_DAYS } from '../shared/near-low';
 import { DEFAULT_MARKET_OPENING_TIME, isMarketOpeningTime } from '../shared/market-session';
 import { telegramSettingsSchema, telegramTestSchema, type TelegramAlerts } from './telegram-alerts';
+import { MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP } from '../shared/telegram-alerts';
+import type { CredentialRotation } from './credential-rotation';
+import { CredentialRotationError, canonicalUid, maskedAccountLabel, personalAccountFor, personalProfileRecord } from './profile-identity';
+import { AuthError, AUTH_MAX_AGE_MS, type AuthService, type AuthSession } from './auth';
+import type { AccessMode } from './access-mode';
+import { ActionApproval, ActionApprovalError, approvalRequestDigest } from './action-approval';
+import { MAX_POLICY_USDT, TradingPolicyError, defaultTradingPolicy, readTradingPolicy, updateTradingPolicy } from './trading-policy';
+import { routePolicy } from './route-policy';
+import { entryPauseState, isEntryPauseError, setEntryPause } from './entry-pause';
 
 
 export interface AppDependencies {
@@ -74,14 +83,20 @@ export interface AppDependencies {
   lifecycle?: ServiceLifecycle;
   telegram?: TelegramAlerts;
   unprotectedSpot: UnprotectedSpotReader;
+  credentialRotation: CredentialRotation;
+  accessMode?: AccessMode;
+  auth?: AuthService;
+  actionApproval: ActionApproval;
   onShutdown?: () => Promise<void>;
 }
 
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
   historyCache, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
-  lifecycle, onShutdown, telegram, unprotectedSpot,
+  lifecycle, onShutdown, telegram, unprotectedSpot, credentialRotation, accessMode='local', auth, actionApproval,
 }: AppDependencies) {
+  const remoteAccess=accessMode!=='local';
+  if(remoteAccess&&!auth)throw new Error('El modo de acceso remoto requiere el servicio de autenticación');
   const validatePresets=(rows:{environment:Environment;config:BotConfig;afterSalePositionId?:string|null;afterSaleExternal?:unknown;manualSaleDraft?:boolean}[])=>{
     // Saving performs best-effort market checks within one short budget.
     // The execution path independently validates the live market before a BUY.
@@ -198,8 +213,32 @@ export function createApp({
   });
   app.use(helmet());app.use(express.json({limit:'512kb'}));
   const session=randomBytes(32).toString('hex');const csrf=randomBytes(32).toString('hex');
+  const localScreenId=randomUUID();
+  const contextVersionKey='profile_context_version';
+  if(!store.get<string>(contextVersionKey))store.set(contextVersionKey,randomUUID());
+  const currentProfileId=()=>store.usesProfileIdentity()?personalProfileRecord(store.db)?.profileId??'personal':'personal';
+  const currentProfileName=()=>store.usesProfileIdentity()?personalProfileRecord(store.db)?.name??'Personal':'Personal';
+  const currentContextVersion=()=>store.get<string>(contextVersionKey)!;
   const origins=new Set(allowedOrigins);
   const hosts=new Set(allowedOrigins.map(origin=>new URL(origin).host));
+  const cookieValue=(req:express.Request,name:string)=>{
+    for(const part of (req.headers.cookie??'').split(';')){
+      const separator=part.indexOf('=');
+      if(separator<0)continue;
+      if(part.slice(0,separator).trim()===name)return part.slice(separator+1).trim();
+    }
+    return undefined;
+  };
+  const currentAuthSession=(req:express.Request)=>(req as express.Request&{authSession?:AuthSession}).authSession;
+  const contextRejected=(req:express.Request,res:express.Response)=>{
+    if(req.method==='GET'||req.method==='HEAD')return false;
+    const sentContext=req.headers['x-spot-context'];
+    if(typeof sentContext==='string'&&sentContext!==currentContextVersion()){
+      res.status(409).json({code:'PROFILE_CONTEXT_CHANGED',error:'El contexto del perfil cambió. Recarga los datos antes de repetir la acción.',requestId:res.getHeader('X-Request-Id')});
+      return true;
+    }
+    return false;
+  };
   let requests=0,readRequests=0,telemetryRequests=0,stopRequests=0,windowStart=Date.now();
   app.use('/api',(req,res,next)=>{
     if(!hosts.has(req.headers.host??''))return res.status(403).json({code:'INVALID_HOST',error:'Host no autorizado',requestId:res.getHeader('X-Request-Id')});
@@ -211,7 +250,6 @@ export function createApp({
     else if(isSafety){if(++stopRequests>300)return res.status(429).json({code:'RATE_LIMIT_SAFETY',error:'Demasiadas solicitudes de detención; espera unos segundos',requestId:res.getHeader('X-Request-Id')});}
     else if(req.method==='GET'?++readRequests>1200:++requests>180)return res.status(429).json({code:'RATE_LIMIT_EXCEEDED',error:'Demasiadas solicitudes; espera un minuto',requestId:res.getHeader('X-Request-Id')});
     res.setHeader('Cache-Control','no-store');
-    if(req.path==='/session'&&req.method==='GET')return next();
     const isControlRoute=req.method==='POST'&&(req.path==='/service/drain'||req.path==='/service/resume'||req.path==='/service/shutdown');
     if(isControlRoute){
       if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
@@ -222,12 +260,363 @@ export function createApp({
       }
       return next();
     }
-    const cookie=req.headers.cookie?.split(';').map(v=>v.trim()).includes(`spot_session=${session}`);
+    if(remoteAccess){
+      const token=cookieValue(req,auth!.cookieName);
+      const current=auth!.validateSession(token);
+      if(!current){
+        diagnostics.log('warn','REMOTE_SESSION_REJECTED',{reason:'missing-or-invalid',status:401,path:req.path});
+        return res.status(401).json({code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.',mode:accessMode,requestId:res.getHeader('X-Request-Id')});
+      }
+      const mutating=req.method!=='GET'&&req.method!=='HEAD'&&req.method!=='OPTIONS';
+      if(mutating&&!auth!.verifyCsrf(current,typeof req.headers['x-csrf-token']==='string'?req.headers['x-csrf-token']:undefined)){
+        diagnostics.log('warn','REMOTE_SESSION_REJECTED',{reason:'invalid-csrf',status:403,path:req.path});
+        return res.status(403).json({code:'INVALID_CSRF',error:'Token CSRF inválido. Recarga la página antes de repetir la acción.',requestId:res.getHeader('X-Request-Id')});
+      }
+      if(contextRejected(req,res))return;
+      if(mutating&&!auth!.touchSession(current.tokenHash)){
+        return res.status(401).json({code:'SESSION_EXPIRED',error:'La sesión venció. Vuelve a iniciar sesión con Google.',requestId:res.getHeader('X-Request-Id')});
+      }
+      (req as express.Request&{authSession?:AuthSession}).authSession=current;
+      return next();
+    }
+    if(req.path==='/session'&&req.method==='GET')return next();
+    const cookie=cookieValue(req,'spot_session')===session;
     if(!cookie){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'missing-or-expired-cookie',status:401});return res.status(401).json({error:'La sesión local venció. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
     if(req.method!=='GET'&&req.headers['x-csrf-token']!==csrf){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'stale-csrf',status:403});return res.status(403).json({error:'La sesión local cambió. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
+    if(contextRejected(req,res))return;
     next();
   });
-  app.get('/api/session',(_req,res)=>{res.cookie('spot_session',session,{httpOnly:true,sameSite:'strict',path:'/',maxAge:24*60*60*1000});res.json({csrf});});
+  if(remoteAccess){
+    const authHostGuard=(req:express.Request,res:express.Response)=>{
+      if(hosts.has(req.headers.host??''))return true;
+      res.status(403).json({code:'INVALID_HOST',error:'Host no autorizado'});
+      return false;
+    };
+    app.get('/auth/google/start',async(req,res)=>{
+      if(!authHostGuard(req,res))return;
+      res.setHeader('Cache-Control','no-store');
+      try{
+        const enrollment=typeof req.query.enrollment==='string'?req.query.enrollment:undefined;
+        const invitation=typeof req.query.invitation==='string'?req.query.invitation:undefined;
+        const started=await auth!.startLogin({enrollmentCode:enrollment,invitationToken:invitation});
+        res.redirect(302,started.url);
+      }catch(error){
+        if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
+        diagnostics.log('warn','AUTH_START_FAILED',{path:req.path},error);
+        res.status(503).json({code:'AUTH_PROVIDER_UNAVAILABLE',error:'No se pudo iniciar sesión con Google.'});
+      }
+    });
+    app.get('/auth/google/callback',async(req,res)=>{
+      if(!authHostGuard(req,res))return;
+      res.setHeader('Cache-Control','no-store');
+      try{
+        const base=new URL(auth!.redirectUri);
+        base.search=new URL(req.originalUrl,'http://localhost').search;
+        const result=await auth!.completeLogin(base.toString(),{expectedRedirectUri:auth!.redirectUri});
+        res.cookie(auth!.cookieName,result.token,{httpOnly:true,secure:true,sameSite:'lax',path:'/',maxAge:AUTH_MAX_AGE_MS});
+        res.redirect(303,'/');
+      }catch(error){
+        if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
+        diagnostics.log('warn','AUTH_CALLBACK_FAILED',{path:req.path},error);
+        res.status(503).json({code:'AUTH_PROVIDER_UNAVAILABLE',error:'No se pudo completar el acceso con Google.'});
+      }
+    });
+  }
+  app.get('/api/session',(req,res)=>{
+    if(remoteAccess){
+      const current=currentAuthSession(req);
+      if(!current)return res.status(401).json({code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.'});
+      return res.json({csrf:current.csrf,screenId:current.screenId,profileId:current.profileId,profile:{profileId:current.profileId,name:current.profileName},email:current.email,contextVersion:currentContextVersion(),mode:accessMode});
+    }
+    res.cookie('spot_session',session,{httpOnly:true,sameSite:'strict',path:'/',maxAge:24*60*60*1000});
+    res.json({csrf,profileId:currentProfileId(),profile:{profileId:currentProfileId(),name:currentProfileName()},screenId:localScreenId,contextVersion:currentContextVersion(),mode:accessMode});
+  });
+  app.post('/api/logout',(req,res)=>{
+    if(!remoteAccess)return res.json({ok:true,revoked:0});
+    const current=currentAuthSession(req)!;
+    const revoked=auth!.logout(cookieValue(req,auth!.cookieName));
+    res.clearCookie(auth!.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
+    res.json({ok:true,revoked,userId:current.userId});
+  });
+  app.post('/api/logout-all',(req,res)=>{
+    if(!remoteAccess)return res.json({ok:true,revoked:0});
+    const current=currentAuthSession(req)!;
+    const revoked=auth!.logoutAll(current.userId);
+    res.clearCookie(auth!.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
+    res.json({ok:true,revoked});
+  });
+  const currentActor=(req:express.Request)=>{
+    const remote=currentAuthSession(req);
+    return remote
+      ?{sessionId:remote.screenId,userId:remote.userId,profileId:remote.profileId,userName:remote.email}
+      :{sessionId:localScreenId,userId:'local-owner',profileId:currentProfileId(),userName:'local-owner'};
+  };
+  const requestOrigin=(req:express.Request)=>{
+    const header=typeof req.headers.origin==='string'?req.headers.origin:undefined;
+    if(header&&origins.has(header))return header;
+    const byHost=[...origins].find(origin=>new URL(origin).host===req.headers.host);
+    return byHost??allowedOrigins[0];
+  };
+  const approvalContextFor=(req:express.Request,environment:Environment)=>{
+    const actor=currentActor(req);
+    const account=store.usesProfileIdentity()?personalAccountFor(store.db,environment):undefined;
+    const origin=requestOrigin(req);
+    return {
+      sessionId:actor.sessionId,userId:actor.userId,profileId:actor.profileId,userName:actor.userName,
+      accountId:account?.accountId??`account:${environment}`,environment,
+      credentialVersion:account?.credentialVersion??0,origin,rpID:new URL(origin).hostname,
+    };
+  };
+  const environmentValue=(value:unknown):Environment|undefined=>value==='demo'||value==='testnet'||value==='real'?value:undefined;
+  const findResourceEnvironment=(id:unknown):Environment|undefined=>{
+    if(typeof id!=='string'||!id)return undefined;
+    try{return store.preset(id).environment;}catch{}
+    try{const bot=store.findBot(id);if(bot)return bot.environment;}catch{}
+    try{return store.bot(id).environment;}catch{}
+    const job=activationQueue.list().find(item=>item.id===id);if(job)return job.environment;
+    return undefined;
+  };
+  const collectActionPresets=(req:express.Request,policyPath:string,body:Record<string,unknown>):RobotPreset[]=>{
+    const found=new Map<string,RobotPreset>();
+    const addId=(id:unknown)=>{
+      if(typeof id!=='string')return;
+      try{const preset=store.preset(id);found.set(preset.id,preset);}catch{}
+    };
+    for(const match of req.path.matchAll(/\/presets\/([^/]+)/g)){
+      let id=match[1];try{id=decodeURIComponent(id);}catch{}
+      addId(id);
+    }
+    for(const list of [body.ids,body.presets,body.expected]){
+      if(!Array.isArray(list))continue;
+      for(const item of list){
+        if(typeof item==='string')addId(item);
+        else if(item&&typeof item==='object'&&typeof (item as {id?:unknown}).id==='string')addId((item as {id:string}).id);
+      }
+    }
+    for(const key of ['presetId','repeatPresetId','requestId']){
+      if(typeof body[key]==='string')addId(body[key]);
+    }
+    if(policyPath==='PUT /api/presets/capital'||policyPath==='DELETE /api/presets'){
+      const rawScope=typeof req.query.scope==='string'?req.query.scope:undefined;
+      const scope=rawScope==='scheduled'||rawScope==='immediate'||rawScope==='repeat'?rawScope:undefined;
+      const list=scope?presetsInGroup(store.presets(),scope):store.presets();
+      for(const preset of list)found.set(preset.id,preset);
+    }
+    return [...found.values()];
+  };
+  const resolveActionEnvironment=(req:express.Request,policyPath:string):Environment|undefined=>{
+    const body=req.body&&typeof req.body==='object'&&!Array.isArray(req.body)?req.body as Record<string,unknown>:{};
+    const candidates:Environment[]=[];
+    const addEnv=(value:unknown)=>{const environment=environmentValue(value);if(environment&&!candidates.includes(environment))candidates.push(environment);};
+    for(const preset of collectActionPresets(req,policyPath,body))addEnv(preset.environment);
+    for(const match of req.path.matchAll(/\/(?:bots|positions|activations)\/([^/]+)/g)){
+      let id=match[1];try{id=decodeURIComponent(id);}catch{}
+      addEnv(findResourceEnvironment(id));
+    }
+    for(const key of ['presetId','repeatPresetId','requestId','botId','positionId','activationId']){
+      if(typeof body[key]==='string')addEnv(findResourceEnvironment(body[key]));
+    }
+    if(Array.isArray(body.presets)){
+      for(const item of body.presets){
+        if(item&&typeof item==='object')addEnv((item as Record<string,unknown>).environment);
+      }
+    }
+    if(body.environment==='all')addEnv('real');
+    addEnv(body.environment);
+    if(candidates.includes('real'))return 'real';
+    return candidates[0];
+  };
+  const redactApproval=(value:unknown,depth=0):unknown=>{
+    if(value===null||value===undefined||typeof value!=='object')return value;
+    if(depth>=3)return '…';
+    if(Array.isArray(value))return value.slice(0,20).map(item=>redactApproval(item,depth+1));
+    const result:Record<string,unknown>={};
+    for(const [key,item] of Object.entries(value as Record<string,unknown>)){
+      if(/secret|token|apikey|password|chatid|uid|response|code/i.test(key))result[key]='••••';
+      else result[key]=redactApproval(item,depth+1);
+    }
+    return result;
+  };
+  app.use('/api',async(req,res,next)=>{
+    const method=req.method.toUpperCase();
+    if(method==='GET'||method==='HEAD'||method==='OPTIONS')return next();
+    const routePath=`${req.baseUrl}${req.path}`;
+    const policy=routePolicy(method,routePath);
+    if(!policy||policy.access==='session'||policy.access==='control'||policy.access==='public')return next();
+    let environment=resolveActionEnvironment(req,policy.path)??runtime.environment;
+    if(policy.access==='approval-real'&&environment!=='real')return next();
+    const actor=currentActor(req);
+    const owner={userId:actor.userId,profileId:actor.profileId};
+    const hasKeys=actionApproval.hasActivePasskeys(owner);
+    const enrolled=actionApproval.hasEnrolledPasskeys(owner);
+    if(!hasKeys&&!remoteAccess&&!enrolled)return next();
+    const body=req.body&&typeof req.body==='object'&&!Array.isArray(req.body)?req.body as Record<string,unknown>:{};
+    if(policy.access==='security'){
+      const registrationOptions=req.path==='/security/passkeys/options';
+      const bootstrapRegistration=req.path==='/security/passkeys'&&!hasKeys;
+      const recovery=req.path==='/security/recovery-codes/redeem'||(req.path.endsWith('/revoke')&&typeof body.recoveryCode==='string'&&body.recoveryCode.length>0);
+      if(registrationOptions||bootstrapRegistration||recovery)return next();
+    }
+    const context=approvalContextFor(req,environment);
+    const action=`${method} ${policy.path}`;
+    const {approvalId,approvalResponse,...actionBody}=body;
+    const params=approvalRequestDigest(actionBody);
+    const snapshot={method,path:policy.path,environment};
+    const collectedResources=collectActionPresets(req,policy.path,actionBody);
+    const resources=collectedResources.slice(0,100).map((preset):Record<string,unknown>=>{
+      const config=preset.config;
+      return {
+        id:preset.id,symbol:config.symbol,environment:preset.environment,
+        capital:config.capital,capitalMode:config.capitalMode,
+        ...(config.capitalFallbackPercent!==undefined?{capitalFallbackPercent:config.capitalFallbackPercent}:{}),
+        ...(config.loop?{loop:true,loopMaxBuys:config.loopMaxBuys??null,unlimitedRepetition:!config.loopMaxBuys,loopMaxLossPercent:config.loopMaxLossPercent??null}:{loop:false}),
+        ...(config.scheduledLocal?{scheduledLocal:config.scheduledLocal}:{}),
+        ...(preset.afterSale?{afterSale:true}:{}),
+        updatedAt:preset.updatedAt,
+      };
+    });
+    const warnings:string[]=[];
+    if(policy.path==='/api/activations'||policy.path==='/api/presets/play-many'){
+      if(resources.some(row=>row.environment==='real'&&row.loop&&row.unlimitedRepetition))warnings.push('Hay repetición sin límite de compras.');
+      if(typeof actionBody.maxStartTime==='string')warnings.push(`Hora máxima de inicio: ${actionBody.maxStartTime} (Chile).`);
+      if(actionBody.retryNow===true)warnings.push('Reintento inmediato de un robot.');
+    }
+    if(policy.path==='/api/presets/:id/after-sale'||policy.path==='/api/stop-protection/positions')warnings.push('La activación o repetición quedará armada para después de confirmar la venta.');
+    const summary={
+      action:policy.description,method,path:policy.path,environment,
+      ...(resources.length?{resources,resourcesTotal:collectedResources.length}:{}),
+      ...(warnings.length?{warnings}:{}),
+      details:redactApproval(actionBody),
+    };
+    try{
+      if(typeof approvalId!=='string'||approvalResponse===undefined){
+        const approval=await actionApproval.prepare({context,action,params,snapshot,summary});
+        return res.status(428).json({code:'APPROVAL_REQUIRED',error:'Confirma esta acción con una llave de acceso.',approval});
+      }
+      const confirmation=await actionApproval.confirm(approvalId,approvalResponse,context,()=>undefined,{action,params,snapshot});
+      if(confirmation.replayed)return res.status(409).json({code:'APPROVAL_ALREADY_USED',error:'Esta confirmación ya fue utilizada. La acción no se repitió; consulta el recibo con el mismo ID.',receipt:confirmation.receipt,requestId:res.getHeader('X-Request-Id')});
+    }catch(error){
+      if(error instanceof ActionApprovalError)return res.status(error.status).json({code:error.code,error:error.message,requestId:res.getHeader('X-Request-Id')});
+      throw error;
+    }
+    delete (req.body as Record<string,unknown>).approvalId;
+    delete (req.body as Record<string,unknown>).approvalResponse;
+    (res.locals as Record<string,unknown>).actionApproved=true;
+    return next();
+  });
+  const invitationOwner=(req:express.Request,res:express.Response)=>{
+    if(!remoteAccess||!auth){
+      res.status(409).json({code:'INVITATIONS_UNAVAILABLE',error:'Las invitaciones requieren acceso con Google.'});
+      return undefined;
+    }
+    const actor=currentActor(req);
+    return {userId:actor.userId,profileId:actor.profileId};
+  };
+  app.get('/api/invitations',(req,res)=>{
+    const owner=invitationOwner(req,res);
+    if(!owner)return;
+    res.json({invitations:auth!.listInvitations(owner)});
+  });
+  app.post('/api/invitations',(req,res)=>{
+    const owner=invitationOwner(req,res);
+    if(!owner)return;
+    const body=z.object({
+      email:z.string().max(254),
+      ttlMs:z.number().int().min(1000).max(7*24*60*60_000).optional(),
+      profileName:z.string().trim().min(1).max(80).optional(),
+    }).strict().parse(req.body??{});
+    try{
+      const created=auth!.createInvitation(owner,body);
+      res.status(201).json({...created,acceptPath:`/auth/google/start?invitation=${encodeURIComponent(created.token)}`});
+    }catch(error){
+      if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
+      throw error;
+    }
+  });
+  app.post('/api/invitations/:id/revoke',(req,res)=>{
+    const owner=invitationOwner(req,res);
+    if(!owner)return;
+    const id=z.uuid().parse(req.params.id);
+    try{
+      res.json(auth!.revokeInvitation(owner,id));
+    }catch(error){
+      if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
+      throw error;
+    }
+  });
+  app.get('/api/trading-policy',(_req,res)=>res.json({policy:readTradingPolicy(store),defaults:defaultTradingPolicy(),maximums:{maxOrderUsdt:MAX_POLICY_USDT,maxExposureUsdt:MAX_POLICY_USDT}}));
+  app.put('/api/trading-policy',(req,res)=>{
+    const body=z.object({
+      maxOrderUsdt:z.number().finite().positive().max(MAX_POLICY_USDT),
+      maxExposureUsdt:z.number().finite().positive().max(MAX_POLICY_USDT),
+    }).strict().parse(req.body);
+    const policy=updateTradingPolicy(store,body,{
+      confirmedByPasskey:(res.locals as Record<string,unknown>).actionApproved===true,
+      actorUserId:currentActor(req).userId,
+    });
+    res.json(policy);
+  });
+  const emergencyState=()=>{
+    const openEntries=store.liveBots().filter(bot=>bot.entrySubmitted&&!bot.buyCost&&(!bot.entryOrder||!['FILLED','CANCELED','REJECTED','EXPIRED','EXPIRED_IN_MATCH'].includes(bot.entryOrder.status))).length;
+    return {...entryPauseState(store),openEntries,queuedActivations:activationQueue.list().filter(activationPending).length};
+  };
+  app.get('/api/emergency',(_req,res)=>res.json(emergencyState()));
+  app.post('/api/emergency/pause',(req,res)=>{
+    const body=z.object({reason:z.string().max(300).optional()}).strict().parse(req.body??{});
+    setEntryPause(store,true,{reason:body.reason,by:currentActor(req).userId});
+    res.json(emergencyState());
+  });
+  app.post('/api/emergency/resume',(req,res)=>{
+    setEntryPause(store,false,{by:currentActor(req).userId});
+    activationQueue.resume();
+    afterSaleStarts.tick();
+    runtime.resumeAdmissions();
+    res.json({...emergencyState(),queueResumed:true});
+  });
+  app.get('/api/approvals/:id',(req,res)=>{
+    const id=z.uuid().parse(req.params.id);
+    for(const env of ['demo','testnet','real'] as const){
+      const receipt=actionApproval.receipt(id,approvalContextFor(req,env));
+      if(receipt){res.json(receipt);return;}
+    }
+    res.status(404).json({code:'APPROVAL_NOT_FOUND',error:'La confirmación no existe o no corresponde a esta sesión.'});
+  });
+  const passkeyOwner=(req:express.Request)=>{
+    const actor=currentActor(req);const origin=requestOrigin(req);
+    return {sessionId:actor.sessionId,userId:actor.userId,profileId:actor.profileId,userName:actor.userName,origin,rpID:new URL(origin).hostname};
+  };
+  app.get('/api/security/passkeys',(req,res)=>{
+    const owner={userId:currentActor(req).userId,profileId:currentActor(req).profileId};
+    res.json({passkeys:actionApproval.listPasskeys(owner),recoveryCodesRemaining:actionApproval.recoveryCodeCount(owner)});
+  });
+  app.post('/api/security/passkeys/options',async(req,res)=>{
+    const body=z.object({label:z.string().trim().max(60).optional()}).strict().parse(req.body??{});
+    res.json(await actionApproval.beginRegistration(passkeyOwner(req)));
+  });
+  app.post('/api/security/passkeys',async(req,res)=>{
+    const body=z.object({registrationId:z.uuid(),response:z.unknown(),label:z.string().trim().max(60).optional()}).strict().parse(req.body);
+    res.json(await actionApproval.finishRegistration(body.registrationId,body.response,passkeyOwner(req),body.label));
+  });
+  app.post('/api/security/passkeys/:id/revoke',(req,res)=>{
+    const body=z.object({recoveryCode:z.string().min(1).max(80).optional()}).strict().parse(req.body??{});
+    const actor=currentActor(req);
+    const result=actionApproval.revokePasskey(req.params.id,{userId:actor.userId,profileId:actor.profileId},{recoveryCode:body.recoveryCode});
+    if(body.recoveryCode&&auth&&currentAuthSession(req)){
+      auth.logoutAll(actor.userId);
+      res.clearCookie(auth.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
+    }
+    res.json(result);
+  });
+  app.post('/api/security/recovery-codes',(req,res)=>{
+    const body=z.object({count:z.number().int().min(1).max(10).optional()}).strict().parse(req.body??{});
+    const actor=currentActor(req);
+    res.json({codes:actionApproval.generateRecoveryCodes({userId:actor.userId,profileId:actor.profileId},body.count)});
+  });
+  app.post('/api/security/recovery-codes/redeem',(req,res)=>{
+    const body=z.object({code:z.string().min(4).max(80)}).strict().parse(req.body);
+    const actor=currentActor(req);
+    res.json(actionApproval.consumeRecoveryCode({userId:actor.userId,profileId:actor.profileId},body.code));
+  });
   const readPublicIp=publicIpReader(request);
   app.get('/api/public-ip',async(_req,res)=>{
     try{res.json(await readPublicIp());}
@@ -305,6 +694,11 @@ export function createApp({
     app.put('/api/settings/telegram',(req,res)=>res.json(telegram.save(telegramSettingsSchema.parse(req.body))));
     app.delete('/api/settings/telegram',(_req,res)=>res.json(telegram.remove()));
     app.post('/api/settings/telegram/test',async(req,res)=>res.json(await telegram.test(telegramTestSchema.parse(req.body??{}))));
+    app.post('/api/settings/telegram/pair',async(req,res)=>res.json(await telegram.requestPairing(telegramTestSchema.parse(req.body??{}))));
+    app.post('/api/settings/telegram/pair/confirm',(req,res)=>{
+      const body=z.object({pairingId:z.uuid(),code:z.string().regex(/^\d{6}$/),stepPercent:z.number().min(MIN_TELEGRAM_STEP).max(MAX_TELEGRAM_STEP).multipleOf(0.01).optional()}).strict().parse(req.body);
+      res.json(telegram.confirmPairing(body.pairingId,body.code,body.stepPercent));
+    });
   }
   app.put('/api/settings/market-session',(req,res)=>{
     const {openingTime}=z.object({openingTime:z.string().refine(isMarketOpeningTime,'La hora de apertura debe ser anterior a las 18:00 de Chile')}).strict().parse(req.body);
@@ -397,10 +791,47 @@ export function createApp({
     res.json(await runtime.botEngine(id).setPositionProtectionProfile(id,stopProtectionProfileSchema.parse(req.body)));
   });
   const credentialSchema=z.object({apiKey:z.string().min(16).max(256).regex(/^[A-Za-z0-9]+$/),apiSecret:z.string().min(16).max(256).regex(/^[A-Za-z0-9]+$/),environment:z.enum(['testnet','real'])}).strict();
-  async function check(c:Credentials){await checkSpotAccess(credentialGateway(c));return {ok:true,message:c.environment==='real'?'Conexión correcta · API Key con lectura y trading Spot habilitados; cuenta Spot habilitada y balances disponibles. No se realizó ninguna operación.':'Conexión correcta · Cuenta Spot Testnet habilitada y balances disponibles. Testnet no ofrece la consulta de permisos de la API Key. No se realizó ninguna operación.'};}
+  const binanceChangeSchema=credentialSchema.extend({intent:z.enum(['initial','replace','recover'])}).strict();
+  async function check(c:Credentials){
+    const account=await checkSpotAccess(credentialGateway(c));
+    let identity='';
+    if(store.usesProfileIdentity()){
+      let uid:string;
+      try{uid=canonicalUid(account?.uid);}
+      catch(error){throw new Error(error instanceof Error?error.message:'UID de Binance inválido');}
+      identity=` Cuenta verificada: ${maskedAccountLabel(c.environment,uid)}.`;
+    }
+    return {ok:true,message:(c.environment==='real'?'Conexión correcta · API Key con lectura y trading Spot habilitados; cuenta Spot habilitada y balances disponibles. No se realizó ninguna operación.':'Conexión correcta · Cuenta Spot Testnet habilitada y balances disponibles. Testnet no ofrece la consulta de permisos de la API Key. No se realizó ninguna operación.')+identity};
+  }
   app.post('/api/settings/test',async(req,res)=>{const parsed=credentialSchema.safeParse(req.body);const stored=z.object({environment:externalEnvironmentSchema}).strict().safeParse(req.body);const c=parsed.success?parsed.data:stored.success?runtime.credentials(stored.data.environment):undefined;if(!c)throw new Error('Introduce API Key y API Secret válidos para ese entorno');res.json(await check(c));});
-  app.put('/api/settings',async(req,res)=>{const parsed=credentialSchema.safeParse(req.body);if(parsed.success&&operations.environmentBusy(parsed.data.environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');if(!parsed.success)throw new Error('API Key y API Secret deben ser alfanuméricos válidos');let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(parsed.data.environment).gateway;}catch{}await runtime.save(parsed.data);if(previousGateway)unprotectedSpot.invalidate(previousGateway);res.json({ok:true});});
-  app.delete('/api/settings',async(req,res)=>{const environment=externalEnvironmentSchema.parse(req.body.environment);if(operations.environmentBusy(environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(environment).gateway;}catch{}await runtime.remove(environment);if(previousGateway)unprotectedSpot.invalidate(previousGateway);res.json({ok:true});});
+  app.post('/api/settings/binance/prepare',async(req,res)=>{const body=binanceChangeSchema.parse(req.body);if(operations.environmentBusy(body.environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');res.json(await credentialRotation.prepare(body));});
+  app.post('/api/settings/binance/confirm',async(req,res)=>{const body=z.object({proposalId:z.uuid()}).passthrough().parse(req.body);res.json(await credentialRotation.confirm(body.proposalId,body));});
+  app.post('/api/settings/binance/cancel',(req,res)=>{const body=z.object({proposalId:z.uuid()}).strict().parse(req.body);res.json(credentialRotation.cancel(body.proposalId));});
+  app.put('/api/settings',async(req,res)=>{
+    const parsed=credentialSchema.safeParse(req.body);
+    if(parsed.success&&operations.environmentBusy(parsed.data.environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');
+    if(!parsed.success)throw new Error('API Key y API Secret deben ser alfanuméricos válidos');
+    if(store.usesProfileIdentity()){
+      const account=personalAccountFor(store.db,parsed.data.environment);
+      if(!account)throw new CredentialRotationError('ACCOUNT_UNAVAILABLE','Cuenta no disponible');
+      if(account.verifiedUidCiphertext||account.credentialVersion>0||runtime.credentials(parsed.data.environment)){
+        throw new CredentialRotationError('REPLACEMENT_REQUIRES_APPROVAL','Ya existe una cuenta vinculada en ese entorno. Usa «Reemplazar clave» para verificar la nueva API Key.');
+      }
+    }
+    let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(parsed.data.environment).gateway;}catch{}
+    await runtime.save(parsed.data,store.usesProfileIdentity()?{intent:'initial'}:undefined);
+    if(previousGateway)unprotectedSpot.invalidate(previousGateway);
+    res.json({ok:true});
+  });
+  app.delete('/api/settings',async(req,res)=>{
+    const environment=externalEnvironmentSchema.parse(req.body.environment);
+    if(operations.environmentBusy(environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');
+    let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(environment).gateway;}catch{}
+    await runtime.remove(environment);
+    if(previousGateway)unprotectedSpot.invalidate(previousGateway);
+    const account=store.usesProfileIdentity()?personalAccountFor(store.db,environment):undefined;
+    res.json({ok:true,...(account?{accountRetained:true,credentialVersion:account.credentialVersion}: {})});
+  });
   app.post('/api/environment',async(req,res)=>{runtime.select(environmentSchema.parse(req.body.environment));res.json({ok:true});});
   const dashboardEpoch=randomUUID();
   const readHistory=createHistoryReader(store,environment=>runtime.profileFor(environment));
@@ -415,10 +846,10 @@ export function createApp({
     const historyVersion=historyRevision===undefined?undefined:`${dashboardEpoch}:${historyRevision}`;
     const [priorEpoch,priorRevision]=typeof req.query.historySince==='string'?req.query.historySince.split(':'):[];
     const terminalBots=historyRevision!==undefined&&priorEpoch===dashboardEpoch&&/^\d+$/.test(priorRevision??'')&&Number(priorRevision)<historyRevision
-      ?store.terminalChanges(Number(priorRevision)):undefined;
+      ?store.terminalChanges(Number(priorRevision)).filter(bot=>store.profileVisible(bot.id,runtime.profileFor(bot.environment))):undefined;
     res.json({...dashboard,backgroundPaused:priority.paused,backgroundPauseReason:priority.reason,
       deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:compact?active:store.viewSnapshot().bots.filter(bot=>store.profileVisible(bot.id,runtime.profileFor(bot.environment))),
-      historyVersion,historyRevision,historyCount:historyRevision===undefined?undefined:store.historyCount(historyRevision),terminalBots});
+      historyVersion,historyRevision,historyCount:historyRevision===undefined?undefined:store.historyCount(historyRevision,store.usesProfileIdentity()?{demo:runtime.profileFor('demo'),testnet:runtime.profileFor('testnet'),real:runtime.profileFor('real')}:undefined),terminalBots});
   });
   app.get('/api/history', (req,res)=>{
     const query=z.object({environment:z.enum(['all','demo','testnet','real']),result:z.enum(['all','completed','cancelled','missed','error']),
@@ -447,7 +878,7 @@ export function createApp({
   });
   app.get('/api/daily-pnl/manual',(req,res)=>{
     const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
-    res.json(runtime.get(environment).manualDailyPnl(day)??null);
+    res.json(runtime.manualDailyPnl(environment,day)??null);
   });
   // Older open tabs must not keep launching wallet/history scans after this update.
   // LEGACY wallet tabs keep 410; see docs/LEGADO_CARTERA.md before removing consumers.
@@ -824,11 +1255,11 @@ export function createApp({
     const {revision,presetRevision,...filter}=z.object({environment:z.enum(['all','demo','testnet','real']),day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),revision:z.number().int().nonnegative().optional(),presetRevision:z.string().optional()}).strict().parse(req.body);
     if((revision!==undefined&&revision!==store.historyRevision())||(presetRevision!==undefined&&presetRevision!==store.presetRevision()))
       return res.status(409).json({code:'HISTORY_CHANGED',error:'Cambió el historial o sus vínculos. Vuelve a revisar la cantidad antes de eliminar.'});
-    res.json(deleteCancelledHistory(store,filter));
+    res.json(deleteCancelledHistory(store,filter,environment=>runtime.profileFor(environment)));
   });
-  app.delete('/api/bots/:id/history',(req,res)=>{deleteFinishedHistory(store,z.uuid().parse(req.params.id));res.json({ok:true});});
-  app.get('/api/events',(_req,res)=>res.json(store.events()));
-  app.post('/api/demo/:id/event',async(req,res)=>{const body=z.object({event:z.enum(['partial','filled','sell','price']),price:z.string().optional()}).strict().parse(req.body);const engine=runtime.get('demo');await engine.exclusive(async()=>{if(!(engine.gateway instanceof Demo))throw new Error('Los eventos de prueba solo existen en modo local');const bot=store.bot(z.uuid().parse(req.params.id));if(bot.environment!=='demo')throw new Error('Robot externo');const id=body.event==='sell'?bot.exitClientId:bot.entryClientId;await engine.gateway.inject(id,body.event,body.price);});await engine.reconcile();res.json({ok:true});});
+  app.delete('/api/bots/:id/history',(req,res)=>{deleteFinishedHistory(store,z.uuid().parse(req.params.id),environment=>runtime.profileFor(environment));res.json({ok:true});});
+  app.get('/api/events',(_req,res)=>res.json(store.events(runtime.profileFor(runtime.environment))));
+  app.post('/api/demo/:id/event',async(req,res)=>{const body=z.object({event:z.enum(['partial','filled','sell','price']),price:z.string().optional()}).strict().parse(req.body);const engine=runtime.get('demo');await engine.exclusive(async()=>{if(!(engine.gateway instanceof Demo))throw new Error('Los eventos de prueba solo existen en modo local');const bot=store.bot(z.uuid().parse(req.params.id));if(bot.environment!=='demo'||!store.profileVisible(bot.id,runtime.profileFor('demo')))throw new Error('Robot externo');const id=body.event==='sell'?bot.exitClientId:bot.entryClientId;await engine.gateway.inject(id,body.event,body.price);});await engine.reconcile();res.json({ok:true});});
   app.use('/api',(req,res)=>res.status(404).json({code:'API_NOT_FOUND',error:'Ruta de API no encontrada',requestId:res.getHeader('X-Request-Id'),path:req.path}));
   if(staticDirectory){
     app.use(express.static(staticDirectory));
@@ -836,8 +1267,8 @@ export function createApp({
   }
   app.use((error:unknown,req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     diagnostics.log('error','API_ERROR',{method:req.method,path:req.path,environment:req.query.environment??req.body?.environment,botId:req.params.id,config:req.body?.config??req.body?.preset?.config},error);
-    const status=error instanceof ServiceDrainingError?503:error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
-    const code=error instanceof ServiceDrainingError?'SERVICE_DRAINING':error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
+    const status=error instanceof ServiceDrainingError?503:isEntryPauseError(error)?423:error instanceof ActionApprovalError?error.status:error instanceof TradingPolicyError?error.status:error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof CredentialRotationError?(['PROPOSAL_NOT_FOUND'].includes(error.code)?404:['APPROVAL_REJECTED','APPROVAL_UNAVAILABLE'].includes(error.code)?403:['UID_MISMATCH','STALE_VERSION','ACCOUNT_CHANGED','ACCOUNT_ALREADY_LINKED','PENDING_WORK','REPLACEMENT_REQUIRES_APPROVAL','ACCOUNT_IN_USE'].includes(error.code)?409:400):error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
+    const code=error instanceof ServiceDrainingError?'SERVICE_DRAINING':isEntryPauseError(error)?'ENTRY_PAUSED':error instanceof ActionApprovalError?error.code:error instanceof TradingPolicyError?error.code:error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof CredentialRotationError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
     res.status(status).json({
       code,
       requestId:res.getHeader('X-Request-Id'),

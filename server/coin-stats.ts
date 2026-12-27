@@ -95,19 +95,26 @@ function computeCoinAggregate(store:Store,query:CoinQuery,capture:{scope:string;
   };
 }
 
-export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string;capturing:boolean;segment?:string},profileId?:string):CoinStats{
+function readCoinStatsAttempt(store:Store,query:CoinQuery,capture:{scope:string;capturing:boolean;segment?:string}|undefined,profileId:string|undefined,attempt:number):CoinStats{
   const {environment,symbol,from,to,origin}=query;
   const [start,until]=chileDayRange(from,to);
-  const cacheKey=JSON.stringify([environment,profileId??null,symbol,from,to,origin,capture?.scope??null,store.historyRevision(),store.attributionRevision(),store.manualPnl.revision()]);
+  const identityStamp=store.identityStamp();
+  const cacheKey=JSON.stringify([environment,profileId??null,identityStamp,symbol,from,to,origin,capture?.scope??null,store.historyRevision(),store.attributionRevision(),store.manualPnl.revision()]);
   let perStore=coinCacheByStore.get(store);
   if(!perStore){perStore=new Map();coinCacheByStore.set(store,perStore);}
   let aggregate=perStore.get(cacheKey);
+  let computed=false;
   if(aggregate){
     coinCacheCounters.hits++;
     perStore.delete(cacheKey);perStore.set(cacheKey,aggregate);
   }else{
     coinCacheCounters.misses++;
     aggregate=computeCoinAggregate(store,query,capture,profileId,start,until);
+    if(store.identityStamp()!==identityStamp){
+      if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1);
+      throw new Error('La identidad de la cuenta cambió durante la lectura');
+    }
+    computed=true;
     if(aggregate.rows.length<=COIN_CACHE_MAX_ENTRY_ROWS){
       perStore.set(cacheKey,aggregate);
       let totalRows=0;
@@ -125,7 +132,7 @@ export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string
   const coverage=capture&&origin!=='robot'
     ?store.manualPnl.coverage(capture.scope,Date.parse(start),Date.parse(until),{capturing:capture.capturing,currentSegment:capture.segment})
     :undefined;
-  return {
+  const result:CoinStats={
     since:capture&&origin!=='robot'?store.manualPnl.since(capture.scope):undefined,
     capturing:origin!=='robot'?capture?.capturing:undefined,
     degraded:capture&&origin!=='robot'?store.manualPnl.degraded(capture.scope)||undefined:undefined,
@@ -136,4 +143,13 @@ export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string
     days:aggregate.days,sources:aggregate.sources,
     summary:aggregate.summary,
   };
+  if(computed&&store.identityStamp()!==identityStamp){
+    perStore.delete(cacheKey);
+    if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1);
+  }
+  return result;
+}
+
+export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string;capturing:boolean;segment?:string},profileId?:string):CoinStats{
+  return readCoinStatsAttempt(store,query,capture,profileId,0);
 }

@@ -6,7 +6,10 @@ export const MIN_TELEGRAM_POSITION_USDT = 10;
 export interface TelegramAlertSettings {
   stepPercent: number;
   configured: boolean;
+  /** Masked chat label; the full Chat ID never returns to the browser. */
   chatId: string;
+  chatLabel?: string;
+  destinationVersion?: string;
   error?: string;
   delivery?: TelegramAlertDeliveryReport;
 }

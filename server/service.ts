@@ -1,25 +1,29 @@
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createApp } from './app';
-import { Backups } from './backups';
-import { BacktestHistoryCache } from './backtest-history-cache';
-import { OptimizationJobs } from './backtest-optimization';
-import { BacktestWorkQueue } from './backtest-work';
-import { OptimizationFiles } from './optimization-files';
-import { BStocksReader } from './bstocks';
+import { join } from 'node:path';
 import type { Gateway } from './binance';
 import { diagnostics } from './diagnostics';
-import { ProbabilityReader } from './probability';
-import type { Runtime } from './runtime';
-import { RuntimeHealth } from './runtime-health';
-import type { Credentials, Vault } from './security';
-import type { Store } from './store';
-import { BackgroundGate } from './trading-priority';
-import { ServiceLifecycle } from './service-drain';
-import { TelegramAlerts } from './telegram-alerts';
-import { UnprotectedSpotReader } from './unprotected-spot';
+import { Runtime } from './runtime';
+import { Store } from './store';
+import { Vault, type Credentials } from './security';
+import type { ServiceLifecycle } from './service-drain';
+import type { CredentialApprovalVerifier } from './credential-rotation';
+import type { AccessMode } from './access-mode';
+import type { AuthService } from './auth';
+import type { WebAuthnAdapter } from './action-approval';
+import { createProfileContext, type ProfileContext } from './profile-context';
+import type { ProductionReadinessReport } from './production-config';
+import { ProfileDirectoryRegistry } from './profile-directories';
+import { ProfileHost } from './profile-host';
+import { migrateProfileIdentity } from './profile-identity';
 
 export const DEFAULT_API_PORT=4002;
+
+export interface ProfileResourceInput {
+  profileId:string;
+  name:string;
+  directory:string;
+}
 
 interface ServiceOptions {
   port:number;
@@ -28,13 +32,28 @@ interface ServiceOptions {
   credentialGateway:(credentials:Credentials)=>Gateway;
   backupDirectory:string;
   historyDirectory?:string;
+  optimizationDirectory?:string;
   staticDirectory?:string;
   frontendOrigins?:readonly string[];
   request:typeof fetch;
   backgroundTasks?:boolean;
   openTelegramVault?:()=>Pick<Vault,'encryptText'|'decryptText'>;
+  verifyCredentialChange?:CredentialApprovalVerifier;
+  accessMode?:AccessMode;
+  auth?:AuthService;
+  createAuth?:(origin:string)=>AuthService;
+  webauthn?:WebAuthnAdapter;
+  approvalNow?:()=>number;
+  startupGate?:{evaluate:()=>Promise<ProductionReadinessReport>|ProductionReadinessReport;lockReason?:string};
+  publicOrigin?:string;
   lifecycle?:ServiceLifecycle;
   onCoordinatedShutdown?:()=>void;
+  /** New profiles receive their own directory below this root; defaults to backupDirectory. */
+  profileDirectoryRoot?:string;
+  profileDirectoryRegistry?:ProfileDirectoryRegistry;
+  openProfileStore?:(input:ProfileResourceInput)=>Store;
+  createProfileRuntime?:(input:ProfileResourceInput&{store:Store})=>Runtime;
+  openProfileTelegramVault?:(input:ProfileResourceInput)=>Pick<Vault,'encryptText'|'decryptText'>;
 }
 
 function closeListener(server:Server){
@@ -61,113 +80,119 @@ export async function startService(options:ServiceOptions){
   });
   const {port}=server.address() as AddressInfo;
 
-  let store:Store|undefined;
-  let runtime:Runtime|undefined;
-  let cleanup=async()=>{};
+  let host:ProfileHost|undefined;
   let started=false;
   try{
-    const db=store=options.openStore();
-    const lifecycle=options.lifecycle??new ServiceLifecycle({controlToken:process.env.SPOT_CONTROL_TOKEN});
-    const engine=runtime=options.createRuntime(db);
-    runtime.attachLifecycle(lifecycle);
-    const health=new RuntimeHealth();
-    let stopping=false;
-    const backgroundGate=new BackgroundGate(()=>engine.priority(),100,state=>diagnostics.log('info','TRADING_PRIORITY_CHANGED',{...state}));
-    const unprotectedSpot=new UnprotectedSpotReader(()=>!stopping&&backgroundGate.allowed(),Date.now,()=>db.liveBots().filter(bot=>db.profileVisible(bot.id,engine.profileFor(bot.environment))));
-    const telegram=options.openTelegramVault&&new TelegramAlerts(db,options.openTelegramVault(),
-      ()=>db.get('credentials-real')?engine.get('real').gateway:undefined,()=>!stopping&&backgroundGate.allowed(),options.request,unprotectedSpot);
-    const backups=new Backups(options.backupDirectory,backgroundGate.allowed);
-    const bstocksReader=new BStocksReader(db,backgroundGate.allowed,options.request);
-    const probabilityReader=new ProbabilityReader(db,options.request,backgroundGate.allowed);
-    const historyCache=new BacktestHistoryCache(options.historyDirectory);
-    const optimizationJobs=new OptimizationJobs(options.request,historyCache,backgroundGate.wait);
-    const backtestQueue=new BacktestWorkQueue();
-    await OptimizationFiles.cleanupOrphans().catch(()=>{});
-    const allowedOrigins=[
-      `http://127.0.0.1:${port}`,`http://localhost:${port}`,...(options.frontendOrigins??[]),
-    ];
+    const accessMode=options.accessMode??'local';
+    const allowedOrigins=accessMode==='vps'&&options.publicOrigin
+      ? [options.publicOrigin]
+      : [`http://127.0.0.1:${port}`,`http://localhost:${port}`,...(options.frontendOrigins??[]),...(options.publicOrigin?[options.publicOrigin]:[])];
+    const auth=options.auth??options.createAuth?.(`http://127.0.0.1:${port}`);
+    const registry=options.profileDirectoryRegistry??new ProfileDirectoryRegistry(options.profileDirectoryRoot??options.backupDirectory);
     let closing:Promise<void>|undefined;
-    let shutdownNoticeSent=false;
     const shutdown=()=>closing??=(async()=>{
       options.onCoordinatedShutdown?.();
       try{
-        await cleanup();
+        await host?.stop();
         await closeListener(server);
-        db.close();
+        host?.close();
       }catch(error){
-        diagnostics.log('error','SERVICE_SHUTDOWN_BLOCKED',{instanceId:lifecycle.instanceId,activeWork:lifecycle.activeWork},error);
+        let primary:ProfileContext|undefined;
+        try{primary=host?.context('personal');}catch{/* Best effort diagnostics. */}
+        diagnostics.log('error','SERVICE_SHUTDOWN_BLOCKED',{instanceId:primary?.lifecycle.instanceId,activeWork:primary?.lifecycle.activeWork},error);
         throw error;
       }
     })();
-    const createdApp=createApp({
-      store:db,runtime:engine,health,backups,backgroundGate,bstocksReader,probabilityReader,historyCache,
-      optimizationJobs,backtestQueue,request:options.request,credentialGateway:options.credentialGateway,
-      allowedOrigins,staticDirectory:options.staticDirectory,lifecycle,telegram,unprotectedSpot,
-      onShutdown:async()=>{
-        if(!shutdownNoticeSent){
-          shutdownNoticeSent=true;
-          if(typeof process.send==='function')process.send({type:'coordinated-shutdown',instanceId:lifecycle.instanceId});
-        }
-        await shutdown();
-      },
+    const createProfile=(profile:{profileId:string;name:string})=>{
+      const directory=registry.registerNew(profile.profileId);
+      const input:ProfileResourceInput={profileId:profile.profileId,name:profile.name,directory};
+      const profileVault=new Vault(join(directory,'keys'),{profileId:profile.profileId,now:options.approvalNow?()=>new Date(options.approvalNow!()):undefined});
+      return createProfileContext({
+        profileId:profile.profileId,
+        allowedOrigins,
+        openStore:()=>{
+          if(options.openProfileStore)return options.openProfileStore(input);
+          const store=new Store(join(directory,'spot.sqlite'));
+          migrateProfileIdentity(store,{profileName:profile.name,profileId:profile.profileId});
+          return store;
+        },
+        createRuntime:store=>options.createProfileRuntime
+          ?options.createProfileRuntime({...input,store})
+          :new Runtime(store,profileVault,options.credentialGateway),
+        credentialGateway:options.credentialGateway,
+        backupDirectory:registry.backupDirectoryFor(profile.profileId),
+        historyDirectory:registry.historyDirectoryFor(profile.profileId),
+        optimizationDirectory:registry.optimizationDirectoryFor(profile.profileId),
+        staticDirectory:options.staticDirectory,
+        request:options.request,
+        backgroundTasks:options.backgroundTasks,
+        openTelegramVault:options.openProfileTelegramVault
+          ?()=>options.openProfileTelegramVault!(input)
+          :()=>profileVault,
+        verifyCredentialChange:options.verifyCredentialChange,
+        accountGuard:auth?.accountRegistry,
+        accessMode,
+        auth,
+        webauthn:options.webauthn,
+        approvalNow:options.approvalNow,
+        startupGate:options.startupGate,
+      });
+    };
+    host=new ProfileHost({
+      primaryProfileId:'personal',
+      accessMode,
+      auth,
+      createPrimary:()=>createProfileContext({
+        profileId:'personal',
+        allowedOrigins,
+        openStore:options.openStore,
+        createRuntime:options.createRuntime,
+        credentialGateway:options.credentialGateway,
+        backupDirectory:options.backupDirectory,
+        historyDirectory:options.historyDirectory,
+        optimizationDirectory:options.optimizationDirectory??join(options.backupDirectory,'optimization-files'),
+        staticDirectory:options.staticDirectory,
+        request:options.request,
+        backgroundTasks:options.backgroundTasks,
+        openTelegramVault:options.openTelegramVault,
+        verifyCredentialChange:options.verifyCredentialChange,
+        accountGuard:auth?.accountRegistry,
+        accessMode,
+        auth,
+        webauthn:options.webauthn,
+        approvalNow:options.approvalNow,
+        startupGate:options.startupGate,
+        lifecycle:options.lifecycle,
+        onShutdown:async()=>{
+          if(typeof process.send==='function'){
+            process.send({type:'coordinated-shutdown',instanceId:host?.context('personal')?.lifecycle.instanceId});
+          }
+          await shutdown();
+        },
+        onCoordinatedShutdown:options.onCoordinatedShutdown,
+      }),
+      createProfile,
     });
-    const {app,activationQueue,afterSaleStarts}=createdApp;
-
-    const timers:ReturnType<typeof setInterval>[]=[];
-    const refreshes=new Set<Promise<void>>();
-    const every=(interval:number,name:string,refresh:()=>Promise<void>)=>{
-      let active=false;
-      const tick=()=>{
-        if(stopping||active)return;
-        active=true;
-        const job=Promise.resolve().then(refresh).catch(error=>diagnostics.log('error',name,{},error))
-          .finally(()=>{active=false;refreshes.delete(job);});
-        refreshes.add(job);
-      };
-      timers.push(setInterval(tick,interval));
-      tick();
-    };
-    cleanup=async()=>{
-      stopping=true;
-      createdApp.dispose?.();
-      const stoppingOptimizations=optimizationJobs.stop();
-      for(const timer of timers)clearInterval(timer);
-      health.stop();
-      backgroundGate.stop();
-      backtestQueue.stop();
-      activationQueue.stop();
-      engine.stop();
-      const idle=await lifecycle.waitIdle(5000);
-      await Promise.allSettled([...refreshes,stoppingOptimizations,backups.stop()]);
-      if(!idle)throw new Error('El cierre coordinado agotó la espera con operaciones críticas en curso; no se cerró SQLite.');
-    };
-
-    if(options.backgroundTasks!==false){
-      health.start();
-      engine.start();
-      backups.start();
-      afterSaleStarts.tick();
-      timers.push(setInterval(()=>afterSaleStarts.tick(),1000));
-      every(60_000,'BSTOCKS_REFRESH_FAILED',async()=>{await bstocksReader.refresh();});
-      every(15_000,'PROBABILITY_REFRESH_FAILED',()=>probabilityReader.refresh(db.presets().filter(preset=>!preset.config.loop).map(preset=>preset.config.symbol)));
-      if(telegram)every(60_000,'TELEGRAM_ALERT_REFRESH_FAILED',()=>telegram.tick());
-    }
-    activationQueue.start();
-    handler=app;
+    const context=await host.start();
+    const {app,activationQueue,lifecycle}=context;
+    handler=(req,res)=>{ void host!.handle(req,res); };
     started=true;
-
     return {
       port,server,activationQueue,lifecycle,
-      environment:()=>engine.environment,
-      health:()=>health.snapshot(),
+      startupGate:context.startupGate,startupReport:context.startupReport,
+      environment:()=>host!.primary.runtime.environment,
+      health:()=>host!.primary.health.snapshot(),
+      context:(profileId:string)=>host!.context(profileId),
+      ensureProfile:(profileId:string)=>host!.contextFor(profileId),
       close:shutdown,
     };
   }finally{
     if(!started){
-      try{await cleanup();runtime?.stop();}
+      try{await host?.stop();}
+      catch{/* Best effort on startup failure. */}
       finally{
-        try{store?.close();}
-        finally{await closeListener(server);}
+        try{host?.close();}
+        finally{await closeListener(server).catch(()=>{});}
       }
     }
   }

@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
+import { personalProfileRecord } from './profile-identity';
 import { openPositionBasis } from '../shared/open-pnl';
 import {
   DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_POSITION_USDT,
@@ -17,8 +18,19 @@ import { TELEGRAM_SETTINGS_KEY, telegramTradeText, type TelegramOutcomeInput, ty
 import { telegramProtectionLines } from './telegram-protection';
 
 const levelsKey = 'telegram-price-alert-levels';
+const pairingKey = 'telegram-pairing-challenge';
 const minute = 60_000;
 const day = 24 * 60 * minute;
+const PAIRING_TTL_MS = 5 * minute;
+const PAIRING_MAX_ATTEMPTS = 3;
+export function maskTelegramChat(chatId:string){
+  return `••••${chatId.length>4?chatId.slice(-4):chatId.slice(-1)}`;
+}
+type PairingChallenge={id:string;destination:string;codeHash:string;expiresAt:number;attempts:number};
+type AlertRoute={profileId:string;accountId:string;destinationRevision:string};
+export function sameAlertDestination(job:AlertRoute,current:AlertRoute|undefined){
+  return current!==undefined&&job.profileId===current.profileId&&job.accountId===current.accountId&&job.destinationRevision===current.destinationRevision;
+}
 const destinationSchema = z.object({
   token: z.string().trim().regex(/^\d{1,20}:[A-Za-z0-9_-]{20,100}$/, 'Introduce un token válido de BotFather.'),
   chatId: z.string().trim().regex(/^-?[1-9]\d{0,18}$/, 'Introduce el Chat ID numérico de Telegram.'),
@@ -133,6 +145,17 @@ export class TelegramAlerts {
   ) {}
 
   private saved() { return this.store.get<SavedSettings>(TELEGRAM_SETTINGS_KEY); }
+  private profileId(): string {
+    const db = (this.store as { db?: { prepare: (sql: string) => { get: (key: string) => unknown } } }).db;
+    if (!db) return '';
+    try { return personalProfileRecord(db as never)?.profileId ?? ''; }
+    catch { return ''; }
+  }
+  private normalizeChatId(value: string | undefined, old?: Destination): string | undefined {
+    if (value === undefined) return old?.chatId;
+    if (old && value === maskTelegramChat(old.chatId)) return old.chatId;
+    return value;
+  }
 
   private destination(saved: SavedSettings): Destination {
     try { return destinationSchema.parse(JSON.parse(this.vault.decryptText(saved.destination))); }
@@ -151,9 +174,28 @@ export class TelegramAlerts {
     // gateway there is no scope to read, and another profile's results are not exposed.
     const gateway = this.gateway();
     const scope = gateway ? gateway.manualPnlScope ?? 'real' : undefined;
+    const chatLabel = chatId ? maskTelegramChat(chatId) : '';
     return { stepPercent: saved?.stepPercent ?? DEFAULT_TELEGRAM_STEP,
-      configured: !!chatId, chatId, error,
-      delivery: scope ? this.store.telegramTrades.report(scope) : undefined };
+      configured: !!chatId, chatId: chatLabel, chatLabel, destinationVersion: saved?.revision,
+      error, delivery: scope ? this.store.telegramTrades.report(scope) : undefined };
+  }
+
+  private persistDestination(destination: Destination, stepPercent: number) {
+    const previous = this.saved();
+    let old: Destination | undefined;
+    if (previous) {
+      try { old = this.destination(previous); }
+      catch { /* A damaged previous destination can be replaced by a validated one. */ }
+    }
+    const revision = randomUUID();
+    const sameDestination = old?.token === destination.token && old.chatId === destination.chatId;
+    this.store.set(TELEGRAM_SETTINGS_KEY, {
+      stepPercent, revision,
+      levelsId: sameDestination && previous?.stepPercent === stepPercent ? previous.levelsId : revision,
+      destination: this.vault.encryptText(JSON.stringify(destination)),
+    } satisfies SavedSettings);
+    this.error = undefined;
+    this.retryAt = 0;
   }
 
   save(input: SettingsInput) {
@@ -165,15 +207,54 @@ export class TelegramAlerts {
     }
     const token = input.token ?? old?.token;
     if (!token) throw new Error('Introduce el token del bot de Telegram.');
-    const revision = randomUUID();
-    const sameDestination = old?.token === token && old.chatId === input.chatId;
-    this.store.set(TELEGRAM_SETTINGS_KEY, {
-      stepPercent: input.stepPercent, revision,
-      levelsId: sameDestination && previous?.stepPercent === input.stepPercent ? previous.levelsId : revision,
-      destination: this.vault.encryptText(JSON.stringify({ token, chatId: input.chatId })),
-    } satisfies SavedSettings);
-    this.error = undefined;
-    this.retryAt = 0;
+    const chatId = this.normalizeChatId(input.chatId, old);
+    const destination = destinationSchema.parse({ token, chatId });
+    this.persistDestination(destination, input.stepPercent);
+    return this.settings();
+  }
+
+  async requestPairing(input: Partial<Destination>, stepPercent?: number) {
+    const previous = this.saved();
+    let old: Destination | undefined;
+    if (previous) { try { old = this.destination(previous); } catch { /* replace damaged destination */ } }
+    const destination = destinationSchema.parse({
+      token: input.token ?? old?.token,
+      chatId: this.normalizeChatId(input.chatId, old),
+    });
+    const pending = this.store.get<PairingChallenge>(pairingKey);
+    const now = this.now();
+    if (pending && pending.expiresAt <= now) this.store.remove(pairingKey);
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+    await sendTelegram(this.request, destination, `Código de verificación de robot-t: ${code}. Vence en 5 minutos. No contiene datos financieros.`);
+    const challenge: PairingChallenge = {
+      id: randomUUID(), destination: this.vault.encryptText(JSON.stringify(destination)),
+      codeHash: createHash('sha256').update(code).digest('hex'),
+      expiresAt: now + PAIRING_TTL_MS, attempts: 0,
+    };
+    this.store.set(pairingKey, challenge);
+    return { pairingId: challenge.id, chatLabel: maskTelegramChat(destination.chatId), expiresAt: new Date(challenge.expiresAt).toISOString(),
+      ...(stepPercent !== undefined ? { stepPercent } : {}) };
+  }
+
+  confirmPairing(pairingId: string, code: string, stepPercent?: number) {
+    const challenge = this.store.get<PairingChallenge>(pairingKey);
+    if (!challenge || challenge.id !== pairingId) throw new Error('El desafío de emparejamiento no existe o ya fue utilizado.');
+    if (challenge.expiresAt <= this.now()) { this.store.remove(pairingKey); throw new Error('El código de emparejamiento venció. Solicita uno nuevo.'); }
+    if (challenge.attempts >= PAIRING_MAX_ATTEMPTS) { this.store.remove(pairingKey); throw new Error('Demasiados intentos de emparejamiento. Solicita un código nuevo.'); }
+    const expected = Buffer.from(challenge.codeHash, 'hex');
+    const provided = createHash('sha256').update(String(code).trim()).digest();
+    if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+      const attempts = challenge.attempts + 1;
+      if (attempts >= PAIRING_MAX_ATTEMPTS) this.store.remove(pairingKey);
+      else this.store.set(pairingKey, { ...challenge, attempts });
+      throw new Error('Código de emparejamiento incorrecto.');
+    }
+    let destination: Destination;
+    try { destination = destinationSchema.parse(JSON.parse(this.vault.decryptText(challenge.destination))); }
+    catch { this.store.remove(pairingKey); throw new Error('El destino pendiente de emparejamiento no es válido.'); }
+    this.store.remove(pairingKey);
+    const saved = this.saved();
+    this.persistDestination(destination, stepPercent ?? saved?.stepPercent ?? DEFAULT_TELEGRAM_STEP);
     return this.settings();
   }
 
@@ -189,9 +270,10 @@ export class TelegramAlerts {
 
   async test(input: Partial<Destination> = {}) {
     const saved = this.saved();
-    const previous = saved && (!input.token || !input.chatId) ? this.destination(saved) : undefined;
+    let previous: Destination | undefined;
+    if (saved) { try { previous = this.destination(saved); } catch { previous = undefined; } }
     const token = input.token ?? previous?.token;
-    const chatId = input.chatId ?? previous?.chatId;
+    const chatId = this.normalizeChatId(input.chatId, previous);
     if (!token || !chatId) throw new Error('Introduce el token y el Chat ID para enviar la prueba.');
     const scope = this.gateway()?.manualPnlScope ?? 'real';
     try {
@@ -214,11 +296,18 @@ export class TelegramAlerts {
       this.error = 'Configura una conexión válida con Binance Real para vigilar tus compras.';
       return;
     }
-    const sameConfig = () => this.saved()?.revision === saved.revision && this.gateway() === gateway;
+    const accountId = gateway.manualPnlScope ?? 'real';
+    const route: AlertRoute = { profileId: this.profileId(), accountId, destinationRevision: saved.revision };
+    const currentRoute = (): AlertRoute | undefined => {
+      const currentSaved = this.saved();
+      const currentGateway = this.gateway();
+      if (!currentSaved || !currentGateway) return undefined;
+      return { profileId: this.profileId(), accountId: currentGateway.manualPnlScope ?? 'real', destinationRevision: currentSaved.revision };
+    };
+    const sameConfig = () => sameAlertDestination(route, currentRoute()) && this.gateway() === gateway;
     const current = () => this.allowed() && sameConfig();
     try {
       const destination = this.destination(saved);
-      const accountId = gateway.manualPnlScope ?? 'real';
       const stored = this.store.get<Levels>(levelsKey);
       const state: Levels = stored?.id === saved.levelsId && stored.account === accountId
         ? stored : { id: saved.levelsId, account: accountId, positions: {} };
@@ -274,6 +363,20 @@ export class TelegramAlerts {
       let delivered = 0;
       for (const trade of this.store.telegramTrades.pending(accountId, now - day)) {
         if (!current() || delivered >= 2) break;
+        if (trade.profileId !== undefined || trade.destinationRevision !== undefined) {
+          const tradeRoute: AlertRoute = {
+            profileId: trade.profileId ?? '',
+            accountId: trade.scope ?? accountId,
+            destinationRevision: trade.destinationRevision ?? '',
+          };
+          if (!sameAlertDestination(tradeRoute, route)) {
+            this.store.telegramTrades.finishWithOutcome(trade.id, {
+              scope: accountId, kind: 'trade', status: 'skipped', reason: 'destination-changed', at: now,
+              data: { symbol: trade.symbol, side: trade.side, orderId: trade.orderId },
+            });
+            continue;
+          }
+        }
         const watched = monitored[trade.symbol];
         const tramosSource = trade.tramos || watched?.tramos;
         if (!watched && !(trade.tramos && new Decimal(trade.amount).gt(MIN_TELEGRAM_POSITION_USDT))) {

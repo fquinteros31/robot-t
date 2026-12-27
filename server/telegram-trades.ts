@@ -6,6 +6,7 @@ import type { Gateway } from './binance';
 import { inventoryCost } from './inventory-cost';
 import { withReadBudget } from './read-budget';
 import { telegramProtectionLines } from './telegram-protection';
+import { identityActive, knownLedgerScope, personalProfileRecord } from './profile-identity';
 
 export interface TelegramOutcomeInput {
   scope: string;
@@ -21,7 +22,7 @@ export const TELEGRAM_SETTINGS_KEY = 'telegram-price-alerts';
 const day = 86_400_000;
 type Trade = { symbol: string; orderId: number; side: Order['side']; at: number; amount: string; tramos?: boolean;
   pnl?: string; percent?: string; feesComplete?: boolean; protection?: string[] };
-type PendingTrade = Trade & { id: number };
+type PendingTrade = Trade & { id: number; scope?: string; profileId?: string; destinationRevision?: string };
 
 export class TelegramTrades {
   constructor(private db: DatabaseSync) {
@@ -39,11 +40,22 @@ export class TelegramTrades {
       );
       CREATE INDEX IF NOT EXISTS telegram_alert_outcomes_scope ON telegram_alert_outcomes(scope,id);
     `);
+    const columns=new Set((db.prepare('PRAGMA table_info(telegram_trades)').all() as Array<{name:string}>).map(column=>column.name));
+    if(!columns.has('profile_id'))db.exec("ALTER TABLE telegram_trades ADD COLUMN profile_id TEXT NOT NULL DEFAULT ''");
+    if(!columns.has('destination_revision'))db.exec("ALTER TABLE telegram_trades ADD COLUMN destination_revision TEXT NOT NULL DEFAULT ''");
   }
 
   record(scope: string, order: Order, bot?: Bot) {
+    if (identityActive(this.db) && !knownLedgerScope(this.db, scope)) throw new Error('Cuenta no disponible');
     if (!order.symbol.endsWith('USDT') || !(Number(order.executedQty) > 0)) return;
-    if (!this.db.prepare('SELECT 1 FROM settings WHERE key=?').get(TELEGRAM_SETTINGS_KEY)) return;
+    const settings=this.db.prepare('SELECT value FROM settings WHERE key=?').get(TELEGRAM_SETTINGS_KEY) as {value:string}|undefined;
+    if (!settings) return;
+    let destinationRevision='';
+    try{
+      const saved=JSON.parse(String(settings.value)) as {revision?:unknown};
+      if(typeof saved?.revision==='string')destinationRevision=saved.revision;
+    }catch{/* Legacy or synthetic setting without a revision cannot be routed. */}
+    const profileId=personalProfileRecord(this.db)?.profileId ?? '';
     const at = order.updateTime ?? order.time ?? Date.now();
     if (at < Date.now() - day) return;
     const trade: Trade = {
@@ -52,20 +64,26 @@ export class TelegramTrades {
       ...(bot ? { tramos: !!bot.config.stopProtection, pnl: bot.realizedPnl,
         percent: bot.realizedPercent, feesComplete: bot.feesComplete, protection: telegramProtectionLines(bot) } : {}),
     };
-    this.db.prepare(`INSERT INTO telegram_trades(scope,symbol,order_id,at,managed,data) VALUES (?,?,?,?,?,?)
-      ON CONFLICT(scope,symbol,order_id) DO UPDATE SET managed=1,data=excluded.data
+    this.db.prepare(`INSERT INTO telegram_trades(scope,symbol,order_id,at,managed,data,profile_id,destination_revision) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(scope,symbol,order_id) DO UPDATE SET managed=1,data=excluded.data,profile_id=excluded.profile_id,destination_revision=excluded.destination_revision
       WHERE excluded.managed=1 AND telegram_trades.done=0`)
-      .run(scope, trade.symbol, trade.orderId, at, Number(!!bot), JSON.stringify(trade));
+      .run(scope, trade.symbol, trade.orderId, at, Number(!!bot), JSON.stringify(trade), profileId, destinationRevision);
   }
 
   pending(scope: string, cutoff: number): PendingTrade[] {
-    this.db.prepare('DELETE FROM telegram_trades WHERE at<?').run(cutoff - day);
-    return this.db.prepare(`SELECT t.id,t.data FROM telegram_trades t
+    const exact = identityActive(this.db);
+    if (!exact) this.db.prepare('DELETE FROM telegram_trades WHERE at<?').run(cutoff - day);
+    else {
+      if (!knownLedgerScope(this.db, scope)) return [];
+      this.db.prepare('DELETE FROM telegram_trades WHERE scope=? AND at<?').run(scope, cutoff - day);
+    }
+    const managedScope = exact ? 'm.scope=t.scope' : "(m.scope=t.scope OR m.scope='')";
+    const rows=this.db.prepare(`SELECT t.id,t.scope,t.profile_id,t.destination_revision,t.data FROM telegram_trades t
       WHERE t.scope=? AND t.done=0 AND t.at>=? AND (t.managed=1 OR NOT EXISTS (
-        SELECT 1 FROM manual_pnl_managed_profile m WHERE (m.scope=t.scope OR m.scope='') AND m.environment='real' AND m.symbol=t.symbol
+        SELECT 1 FROM manual_pnl_managed_profile m WHERE ${managedScope} AND m.environment='real' AND m.symbol=t.symbol
           AND m.order_id=t.order_id AND (m.released_at IS NULL OR t.at<m.released_at)
-      )) ORDER BY t.at,t.id LIMIT 40`).all(scope, cutoff)
-      .map(({ id, data }) => ({ ...JSON.parse(String(data)), id: Number(id) }));
+      )) ORDER BY t.at,t.id LIMIT 40`).all(scope, cutoff) as Array<{id:number;scope:string;profile_id:string;destination_revision:string;data:string}>;
+    return rows.map(row=>({...JSON.parse(String(row.data)),id:Number(row.id),scope:row.scope,profileId:row.profile_id,destinationRevision:row.destination_revision}));
   }
 
   finish(id: number) { this.db.prepare('UPDATE telegram_trades SET done=1 WHERE id=?').run(id); }
@@ -75,6 +93,7 @@ export class TelegramTrades {
   // never resent just because the process restarted. Only bounded, non-sensitive fields are
   // kept (kind, status, reason code, time and small identifiers provided by the caller).
   recordOutcome(outcome: TelegramOutcomeInput) {
+    if (identityActive(this.db) && !knownLedgerScope(this.db, outcome.scope)) throw new Error('Cuenta no disponible');
     this.db.prepare('INSERT INTO telegram_alert_outcomes(scope,kind,status,reason,at,data) VALUES(?,?,?,?,?,?)')
       .run(outcome.scope, outcome.kind, outcome.status, outcome.reason, outcome.at, JSON.stringify(outcome.data));
     this.db.prepare(`DELETE FROM telegram_alert_outcomes WHERE scope=? AND id NOT IN (
@@ -84,6 +103,7 @@ export class TelegramTrades {
 
   // Outcome + local transition together: one transaction when not already inside one.
   finishWithOutcome(id: number, outcome: TelegramOutcomeInput) {
+    if (identityActive(this.db) && !knownLedgerScope(this.db, outcome.scope)) throw new Error('Cuenta no disponible');
     const run = () => { this.finish(id); this.recordOutcome(outcome); };
     if (this.db.isTransaction) { run(); return; }
     this.db.exec('BEGIN IMMEDIATE');
@@ -96,6 +116,9 @@ export class TelegramTrades {
   report(scope: string): TelegramAlertDeliveryReport {
     const counts: Record<TelegramAlertOutcomeStatus, number> = { confirmed: 0, uncertain: 0, skipped: 0, 'temporary-error': 0 };
     let total = 0, oldestAt: number | undefined;
+    if (identityActive(this.db) && !knownLedgerScope(this.db, scope)) {
+      return { counts, total: 0, oldestAt: undefined, last: undefined };
+    }
     for (const row of this.db.prepare('SELECT status,COUNT(*) AS n FROM telegram_alert_outcomes WHERE scope=? GROUP BY status').all(scope) as Array<{ status: string; n: number }>) {
       if (row.status in counts) counts[row.status as TelegramAlertOutcomeStatus] = Number(row.n);
     }

@@ -115,7 +115,7 @@ export type ProbabilityClassification='MUY FAVORABLE'|'FAVORABLE'|'NORMAL'|'DÉB
 export interface SessionProbability {moneda:string;fecha_sesion:string;probabilidad:number;clasificacion:ProbabilityClassification;retorno_1d:number;retorno_3d:number;racha_roja:number;movimiento_fuerte_5d:boolean;calculatedAt:string;provisional?:boolean;dataThrough?:string;}
 export interface RobotPresetView extends RobotPreset {latestRun?:Bot;lastExecutionAt?:string;recentResults?:{id:string;realizedPercent:string;realizedPnl?:string;finishedAt:string;feesComplete?:boolean}[];executing?:boolean;canPlay?:boolean;activationPending?:boolean;activeRun?:Bot;lastRun?:Bot;changes:MarketChanges;marketOpeningTime?:string;marketError?:string;probability?:SessionProbability;probabilityError?:string;}
 export interface SymbolInfo {symbol:string;baseAsset:string;quoteAsset:string;status:string;isSpotTradingAllowed:boolean;allowTrailingStop:boolean;orderTypes:string[];filters:Record<string,string|number|boolean>[];}
-export interface Account {canTrade:boolean;accountType?:string;permissions?:string[];balances:{asset:string;free:string;locked:string}[];}
+export interface Account {canTrade:boolean;accountType?:string;permissions?:string[];uid?:string;balances:{asset:string;free:string;locked:string}[];}
 export interface Dashboard {
   environment:Environment;connected:boolean;stream:string;error?:string;balanceError?:string;balanceUpdatedAt?:string;balancePending?:boolean;
   usdtTotal?:string;usdtLocked?:string;reserved:string;invested:string;available?:string;openPnl:string;openPnlPercent:string;

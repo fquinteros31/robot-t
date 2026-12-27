@@ -50,16 +50,86 @@ export class BinanceRateLimitCoordinator {
 
 export const defaultRateLimitCoordinator=new BinanceRateLimitCoordinator();
 
+export interface EgressBudgetOptions {
+  limit?: number;
+  windowMs?: number;
+}
+
+export interface EgressBudgetConsumption {
+  allowed: boolean;
+  used: number;
+  remaining: number;
+  retryAfterMs: number;
+}
+
+/**
+ * One shared request budget per outbound IP. Profile boundaries are intentionally
+ * absent: every profile served through the same egress address consumes the same quota.
+ */
+export class SharedEgressBudget {
+  private readonly windows=new Map<string,{start:number;used:number}>();
+  private readonly limit:number;
+  private readonly windowMs:number;
+
+  constructor(private readonly now:()=>number=Date.now,options:EgressBudgetOptions={}){
+    this.limit=Math.max(1,Math.trunc(options.limit??6000));
+    this.windowMs=Math.max(1,Math.trunc(options.windowMs??60_000));
+  }
+
+  consume(egressKey:string,cost=1):EgressBudgetConsumption{
+    if(!egressKey)throw new Error('Falta la clave de salida compartida');
+    if(!Number.isFinite(cost)||cost<=0)throw new Error('Costo de solicitud inválido');
+    const now=this.now();
+    const current=this.windows.get(egressKey);
+    const window=!current||now-current.start>=this.windowMs?{start:now,used:0}:current;
+    if(window.used+cost>this.limit){
+      this.windows.set(egressKey,window);
+      return {allowed:false,used:window.used,remaining:Math.max(0,this.limit-window.used),retryAfterMs:Math.max(0,this.windowMs-(now-window.start))};
+    }
+    window.used+=cost;
+    this.windows.set(egressKey,window);
+    return {allowed:true,used:window.used,remaining:Math.max(0,this.limit-window.used),retryAfterMs:0};
+  }
+
+  remaining(egressKey:string):number{
+    const current=this.windows.get(egressKey);
+    if(!current)return this.limit;
+    if(this.now()-current.start>=this.windowMs){this.windows.delete(egressKey);return this.limit;}
+    return Math.max(0,this.limit-current.used);
+  }
+
+  reset(egressKey?:string){
+    if(egressKey)this.windows.delete(egressKey);
+    else this.windows.clear();
+  }
+}
+
+export const defaultEgressBudget=new SharedEgressBudget();
+
+export interface RateLimitedFetchOptions {
+  /** Outbound IP identifier. All profiles sharing it share one budget. */
+  egressKey?: string;
+  budget?: SharedEgressBudget;
+  cost?: number;
+}
+
 export async function publicRateLimitedFetch(
   request:typeof fetch,
   url:string,
   init:RequestInit,
   scope='public:data-api.binance.vision',
   limiter:BinanceRateLimitCoordinator=defaultRateLimitCoordinator,
+  options:RateLimitedFetchOptions={},
 ):Promise<Response>{
   const waitMs=limiter.remainingMs(scope);
   if(waitMs>0){
     throw new Error(`Consultas públicas pausadas por límite de Binance (${Math.ceil(waitMs/1000)} s).`);
+  }
+  const budget=options.budget??defaultEgressBudget;
+  const egressKey=options.egressKey??'default-egress';
+  const reservation=budget.consume(egressKey,options.cost??1);
+  if(!reservation.allowed){
+    throw new Error(`Presupuesto compartido de salida a Binance agotado (${Math.ceil(reservation.retryAfterMs/1000)} s).`);
   }
   const response=await request(url,init);
   if(response.status===429||response.status===418){

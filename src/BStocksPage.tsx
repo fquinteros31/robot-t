@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
+import { scopedKey } from './profile-scope';
 import type { BStock, BStockMetric, BStocksSnapshot } from '../shared/bstocks';
 import type { RobotPresetView } from '../shared/types';
 import { chileLocal, chileToUtc } from '../shared/schedule';
@@ -16,11 +17,11 @@ const validThreshold=(value:string)=>value.trim()!==''&&Number.isFinite(Number(v
 const validTime=(time:string)=>/^([01]\d|2[0-3]):[0-5]\d$/.test(time);
 const todayInChile=()=>chileLocal(new Date()).slice(0,10);
 function savedFilters():Filters{
-  const days=localStorage.getItem('bstocks-days')??'';
-  const peakThreshold=localStorage.getItem('bstocks-peak-threshold')??'';
-  const start=localStorage.getItem('bstocks-start')??'',end=localStorage.getItem('bstocks-end')??'';
+  const days=localStorage.getItem(scopedKey('bstocks-days'))??'';
+  const peakThreshold=localStorage.getItem(scopedKey('bstocks-peak-threshold'))??'';
+  const start=localStorage.getItem(scopedKey('bstocks-start'))??'',end=localStorage.getItem(scopedKey('bstocks-end'))??'';
   return {days:validDays(days)?days:'7',day:todayInChile(),start:validTime(start)?start:'10:30',
-    end:validTime(end)?end:'18:00',now:localStorage.getItem('bstocks-until-now')!=='false',peakThreshold:validThreshold(peakThreshold)?peakThreshold:'3'};
+    end:validTime(end)?end:'18:00',now:localStorage.getItem(scopedKey('bstocks-until-now'))!=='false',peakThreshold:validThreshold(peakThreshold)?peakThreshold:'3'};
 }
 const number=displayNumber;
 const percent=(v?:number)=>v===undefined?'—':`${v>0?'+':''}${v.toFixed(2)}%`;
@@ -60,11 +61,11 @@ export function BStocksPage({presets,busy,onEdit,onCreate,onPlay}:{presets:Robot
       const from=chileToUtc(`${draft.day}T${draft.start}`);
       if(!draft.now&&chileToUtc(`${draft.day}T${draft.end}`)<=from)throw new Error('El fin del intervalo debe ser posterior al inicio.');
     }catch(e){setFilterError((e as Error).message);return;}
-    localStorage.setItem('bstocks-days',draft.days);
-    localStorage.setItem('bstocks-start',draft.start);
-    localStorage.setItem('bstocks-end',draft.end);
-    localStorage.setItem('bstocks-until-now',String(draft.now));
-    localStorage.setItem('bstocks-peak-threshold',draft.peakThreshold);
+    localStorage.setItem(scopedKey('bstocks-days'),draft.days);
+    localStorage.setItem(scopedKey('bstocks-start'),draft.start);
+    localStorage.setItem(scopedKey('bstocks-end'),draft.end);
+    localStorage.setItem(scopedKey('bstocks-until-now'),String(draft.now));
+    localStorage.setItem(scopedKey('bstocks-peak-threshold'),draft.peakThreshold);
     setApplied(draft);
   }
   function matchingRobots(symbol:string,kind:'scheduled'|'now'|'repeat'){

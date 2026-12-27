@@ -6,6 +6,7 @@ import { chileLocal } from '../shared/schedule';
 import { chileDayRange } from './history';
 import { diagnostics } from './diagnostics';
 import type { ExecutionReport } from './execution-report';
+import { identityActive, knownLedgerScope } from './profile-identity';
 
 interface StoredSegment {
   segment:string;
@@ -65,9 +66,17 @@ export class ManualPnlLedger {
     `);
   }
 
-  degraded(scope:string){return this.failures.has(scope);}
+  private exactMode(){return identityActive(this.db);}
+  private requireScope(scope:string){
+    if(this.exactMode()&&!knownLedgerScope(this.db,scope))throw new Error('Cuenta no disponible');
+  }
+  private readableScope(scope:string){return !this.exactMode()||knownLedgerScope(this.db,scope);}
+  private managedScopeCondition(){return this.exactMode()?"m.scope=f.scope":"(m.scope=f.scope OR m.scope='')";}
+
+  degraded(scope:string){return this.readableScope(scope)&&this.failures.has(scope);}
 
   start(scope:string,at:number){
+    this.requireScope(scope);
     try{
       this.db.prepare('INSERT OR IGNORE INTO manual_pnl_accounts VALUES(?,?)').run(scope,at);
     }catch(error){
@@ -77,6 +86,7 @@ export class ManualPnlLedger {
   }
 
   connect(scope:string,segment:string,at:number){
+    this.requireScope(scope);
     try{
       this.db.prepare('INSERT OR IGNORE INTO manual_pnl_accounts VALUES(?,?)').run(scope,at);
       // A still-open previous segment ended without a disconnect notice: its known
@@ -95,6 +105,7 @@ export class ManualPnlLedger {
   }
 
   disconnect(scope:string,segment:string,at:number,reason='disconnected'){
+    this.requireScope(scope);
     try{
       this.db.prepare(`UPDATE manual_pnl_segments
         SET ended_at=COALESCE(ended_at,?),end_reason=CASE WHEN ended_at IS NULL THEN ? ELSE end_reason END,last_activity_at=MAX(last_activity_at,?)
@@ -132,6 +143,7 @@ export class ManualPnlLedger {
   }
 
   coverage(scope:string,fromMs:number,untilMs:number,options:CoverageOptions={}):CaptureCoverage{
+    if(!this.readableScope(scope))return {status:'not-applicable',capturing:options.capturing,gaps:[]};
     const now=options.now??Date.now();
     const effectiveTo=Math.min(untilMs,now);
     const since=this.since(scope);
@@ -179,6 +191,7 @@ export class ManualPnlLedger {
   }
 
   markManaged(environment:string,order:Order,scope=''){
+    this.requireScope(scope);
     this.db.prepare(`
       INSERT INTO manual_pnl_managed_profile VALUES(?,?,?,?,NULL)
       ON CONFLICT(scope,environment,symbol,order_id) DO UPDATE SET released_at=NULL
@@ -188,12 +201,14 @@ export class ManualPnlLedger {
   }
 
   releaseSale(environment:string,order:Order,at:number,scope=''){
+    this.requireScope(scope);
     this.db.prepare('UPDATE manual_pnl_managed_profile SET released_at=? WHERE scope=? AND environment=? AND symbol=? AND order_id=?')
       .run(at,scope,environment,order.symbol,order.orderId);
     this.ledgerRevision++;
   }
 
   record(scope:string,segment:string,{order,fill}:ExecutionReport){
+    this.requireScope(scope);
     try{
       this.db.prepare('INSERT OR IGNORE INTO manual_pnl_fills VALUES(?,?,?,?,?,?,?,?,?)')
         .run(scope,order.symbol,fill.id,order.orderId,fill.time,chileLocal(new Date(fill.time)).slice(0,10),order.side,segment,JSON.stringify(fill));
@@ -214,21 +229,24 @@ export class ManualPnlLedger {
   }
 
   since(scope:string){
+    if(!this.readableScope(scope))return undefined;
     return this.db.prepare('SELECT since FROM manual_pnl_accounts WHERE scope=?').get(scope)?.since as number|undefined;
   }
 
   symbols(scope:string){
+    if(!this.readableScope(scope))return [];
     return this.db.prepare('SELECT DISTINCT symbol FROM manual_pnl_fills WHERE scope=?').all(scope).map(row=>String(row.symbol));
   }
 
   *coinMovements(scope:string,environment:string,symbol:string,from:string,until:number){
+    if(!this.readableScope(scope))return;
     // Earlier purchases and sales establish the remaining FIFO lots at the start of the range.
     const rows=this.db.prepare(`
       SELECT f.symbol,f.side,f.day,f.segment,f.data
       FROM manual_pnl_fills f
       WHERE f.scope=? AND f.symbol=? AND f.time<? AND NOT EXISTS (
         SELECT 1 FROM manual_pnl_managed_profile m
-        WHERE (m.scope=f.scope OR m.scope='') AND m.environment=? AND m.symbol=f.symbol AND m.order_id=f.order_id
+        WHERE ${this.managedScopeCondition()} AND m.environment=? AND m.symbol=f.symbol AND m.order_id=f.order_id
           AND (m.released_at IS NULL OR f.time<m.released_at)
       ) ORDER BY f.time,f.trade_id
     `).iterate(scope,symbol,until,environment);
@@ -239,6 +257,9 @@ export class ManualPnlLedger {
   }
 
   summary(scope:string,environment:string,day:string,options:CoverageOptions={}):ManualDailyPnl{
+    if(!this.readableScope(scope)){
+      return {day,since:undefined,net:'0',cost:'0',sales:0,pending:0,estimated:0,interrupted:0,capturing:options.capturing,degraded:undefined,coverage:undefined};
+    }
     const since=this.since(scope);
     const rows=this.db.prepare(`
       WITH symbols AS (
@@ -246,7 +267,7 @@ export class ManualPnlLedger {
       )
       SELECT f.symbol,f.side,f.day,f.segment,f.data,(m.order_id IS NOT NULL) AS managed
       FROM symbols JOIN manual_pnl_fills f USING(symbol)
-      LEFT JOIN manual_pnl_managed_profile m ON (m.scope=f.scope OR m.scope='') AND m.environment=? AND m.symbol=f.symbol AND m.order_id=f.order_id
+      LEFT JOIN manual_pnl_managed_profile m ON ${this.managedScopeCondition()} AND m.environment=? AND m.symbol=f.symbol AND m.order_id=f.order_id
         AND (m.released_at IS NULL OR f.time<m.released_at)
       WHERE f.scope=? AND f.day<=?
       ORDER BY f.time,f.trade_id

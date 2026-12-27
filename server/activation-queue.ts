@@ -7,6 +7,7 @@ import { isTransientError, retryDelay } from './transient-error';
 import { chileToUtc } from '../shared/schedule';
 import { ActivationDeadlineError, assertActivationDeadline } from './activation-deadline';
 import { isServiceDrainingError, type ServiceLifecycle } from './service-drain';
+import { entriesPaused, EntryPauseError, isEntryPauseError } from './entry-pause';
 
 interface StoredJob extends ActivationJob {preset:RobotPreset;}
 interface ReceiptCommit {
@@ -43,7 +44,9 @@ export class ActivationQueue {
     this.kick();
   }
   stop(){this.enabled=false;if(this.wake)clearTimeout(this.wake);}
+  private get paused(){return entriesPaused(this.store);}
   reserve(id:string,slots:number){
+    if(this.paused)throw new EntryPauseError();
     if(this.storageFault)throw new Error('La cola está pausada por un error de almacenamiento.');
     this.checkCapacity(this.jobs,id,slots);
     this.reservations.set(id,slots);
@@ -55,6 +58,7 @@ export class ActivationQueue {
   }
   enqueue(presets:RobotPreset[],startDeadlineAt?:string,requestId?:string,receipt?:ReceiptCommit){
     if(this.storageFault)throw new Error('La cola está pausada por un error de almacenamiento. Revisa el diagnóstico del servicio.');
+    if(this.paused)throw new EntryPauseError();
     if(requestId&&presets.length!==1)throw new Error('La activación identificada admite un solo robot');
     assertActivationDeadline(startDeadlineAt);
     const next=[...this.jobs];
@@ -108,7 +112,7 @@ export class ActivationQueue {
     diagnostics.log('error','ACTIVATION_QUEUE_STORAGE_ERROR',{},error);
   }
   private kick(){
-    if(!this.enabled||!this.admitting)return;
+    if(!this.enabled||!this.admitting||this.paused)return;
     try{
       this.processScheduled();
       void this.process();
@@ -117,7 +121,7 @@ export class ActivationQueue {
   }
   private due(job:StoredJob){return job.preset.config.scheduledLocal?Date.parse(chileToUtc(job.preset.config.scheduledLocal)):undefined;}
   private processScheduled(){
-    if(!this.enabled||!this.admitting)return;
+    if(!this.enabled||!this.admitting||this.paused)return;
     this.expireQueued();
     for(const job of this.jobs.filter(j=>j.status==='queued'&&j.preset.config.scheduledLocal&&(!j.retryAt||Date.now()>=Date.parse(j.retryAt)))){
       if(!this.admitting)break;
@@ -128,7 +132,7 @@ export class ActivationQueue {
   }
   private armWake(){
     if(this.wake){clearTimeout(this.wake);this.wake=undefined;}
-    if(!this.enabled||!this.admitting)return;
+    if(!this.enabled||!this.admitting||this.paused)return;
     const next=this.jobs.filter(j=>j.status==='queued').flatMap(j=>[j.retryAt,j.startDeadlineAt].filter((time):time is string=>!!time).map(time=>Date.parse(time)));
     if(next.length)this.wake=setTimeout(()=>this.kick(),Math.max(100,Math.min(...next)-Date.now()));
   }
@@ -169,12 +173,12 @@ export class ActivationQueue {
         event='PRESET_QUEUED_ACTIVATION_COMPLETED';
       }
     }catch(e){
-      if(isServiceDrainingError(e)){
+      if(isServiceDrainingError(e)||isEntryPauseError(e)){
         const deferred:StoredJob={...job,status:'queued'};
         try{
           if(this.jobs.find(current=>current.id===job.id)?.status==='running')this.update(deferred);
         }catch(error){this.pauseAfterStorageFailure(error);return;}
-        diagnostics.log('info','ACTIVATION_DEFERRED',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,phase:'activation',status:'queued'});
+        diagnostics.log('info',isEntryPauseError(e)?'ACTIVATION_PAUSED':'ACTIVATION_DEFERRED',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,phase:'activation',status:'queued'});
         return;
       }
       diagnostics.log('error','ACTIVATION_ERROR',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,operationId:undefined,phase:'activation',jobId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,retryCount:job.retryCount,durationMs:Date.now()-started,nextCheckAt:job.retryAt},e);
@@ -200,7 +204,7 @@ export class ActivationQueue {
   private async process(){
     if(!this.enabled||this.processing||!this.admitting)return;this.processing=true;
     try{
-      while(this.enabled&&this.admitting){
+      while(this.enabled&&this.admitting&&!this.paused){
         this.expireQueued();
         const job=this.jobs.find(j=>j.status==='queued'&&!j.preset.config.scheduledLocal&&(!j.retryAt||Date.now()>=Date.parse(j.retryAt)));if(!job)break;
         const running:StoredJob={...job,status:'running'};

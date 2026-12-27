@@ -149,7 +149,7 @@ export class OptimizationJobs {
   private running=false;
   private processing?:Promise<void>;
   private stopped=false;
-  constructor(private requestHistory:typeof fetch=fetch,private historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),private waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{}){}
+  constructor(private requestHistory:typeof fetch=fetch,private historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),private waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},private filesDirectory?:string){}
   create(input:unknown):OptimizationJob{
     if(this.stopped)throw new Error('El servicio está cerrando; inicia la búsqueda cuando vuelva a estar disponible.');
     const plan=optimizationPlan(input);
@@ -198,7 +198,7 @@ export class OptimizationJobs {
             },this.requestHistory,this.historyCache,this.waitForBackground);
             controller.signal.throwIfAborted();
             if(plan.request.exportOnly){
-              prepared=await OptimizationFiles.create(result,{...job,finishedAt:new Date().toISOString()},controller.signal,undefined,this.waitForBackground);
+              prepared=await OptimizationFiles.create(result,{...job,finishedAt:new Date().toISOString()},controller.signal,this.filesDirectory,this.waitForBackground);
               controller.signal.throwIfAborted();
               const r=currentPlan.request;
               const summary={symbol:r.config.symbol,dateFrom:result.effectiveDateFrom??r.dateFrom,dateTo:result.effectiveDateTo??r.dateTo,startTime:r.startTime,endTime:r.endTime,days:result.trainingDates.length+result.validationDates.length,requestedDateFrom:r.dateFrom,requestedDateTo:r.dateTo,missingDates:result.missingDates,combinations:plan.configs.length,exportedCombinations:result.candidates.length,positiveOnly:!!r.positiveOnly};

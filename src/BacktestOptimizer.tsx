@@ -9,8 +9,9 @@ import { OptimizationResults } from './OptimizationResults';
 import { OptimizationHistoryNotice } from './OptimizationHistoryNotice';
 import { optimizationMarkdown, optimizationExportBasename, type OptimizationExportView } from '../shared/optimization-export';
 
-function savedJob(key:string){try{return sessionStorage.getItem(key)??undefined;}catch{return undefined;}}
-function saveJob(key:string,id?:string){try{if(id)sessionStorage.setItem(key,id);else sessionStorage.removeItem(key);}catch{/* Storage may be disabled. */}}
+import { scopedKey } from './profile-scope';
+function savedJob(key:string){try{return sessionStorage.getItem(scopedKey(key))??undefined;}catch{return undefined;}}
+function saveJob(key:string,id?:string){try{if(id)sessionStorage.setItem(scopedKey(key),id);else sessionStorage.removeItem(scopedKey(key));}catch{/* Storage may be disabled. */}}
 const valueFor=(config:BotConfig,field:OptimizationField)=>optimizationFieldValue(config,field)??0;
 const fieldName=(field:OptimizationField,config:BotConfig)=>field==='activationValue'?config.activationMode==='price'?'Activation Price (USDT)':'Activation Price (%)':field==='pursuitActivationValue'?config.pursuit?.activationMode==='price'?'Activation Price de persecución (USDT)':'Activation Price de persecución (%)':field==='cancelDropPercent'&&config.pursuitOnly?'Caídas para iniciar persecución (%)':field==='pursuitExitPercent'&&config.pursuit?.exitMode==='trailing'?'Trailing SELL de persecución (%)':optimizationFields[field].label;
 

@@ -89,7 +89,7 @@ export async function startStable({project=resolve(dirname(fileURLToPath(import.
  await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok);});
  const launch=()=>{
   if(closing||coordinatedExit)return;startedAt=Date.now();
-  child=spawn(process.execPath,['--import','tsx',entry],{cwd:project,env:{...process.env,SPOT_STABLE:'1',SPOT_API_PORT:String(apiPort),SPOT_CONTROL_TOKEN:controlToken},windowsHide:true,stdio:['ignore','pipe','pipe','ipc']});
+  child=spawn(process.execPath,['--import','tsx',entry],{cwd:project,env:{...process.env,SPOT_STABLE:'1',SPOT_API_PORT:String(apiPort),SPOT_CONTROL_TOKEN:controlToken,SPOT_INSTALLATION:process.env.SPOT_INSTALLATION??'pc',SPOT_ACCESS_MODE:process.env.SPOT_ACCESS_MODE??'local'},windowsHide:true,stdio:['ignore','pipe','pipe','ipc']});
   child.stdout.pipe(stdout,{end:false});child.stderr.pipe(stderr,{end:false});persist();note('BACKEND_STARTED',{pid:child.pid,restartCount});
   child.on('message',msg=>{
    if(msg&&typeof msg==='object'&&msg.type==='coordinated-shutdown'){

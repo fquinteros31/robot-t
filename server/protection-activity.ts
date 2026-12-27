@@ -4,6 +4,7 @@ import type { Bot } from '../shared/types';
 import { DEFAULT_PROTECTION_ALERT_PERCENT, PROTECTION_ACTIVITY_LIMIT, PROTECTION_HISTORY_MAX_PER_PROFILE, PROTECTION_HISTORY_RETENTION_DAYS, type ProtectionActivityEntry, type ProtectionActivitySnapshot, type ProtectionHistoryEntry, type ProtectionHistoryQuery, type ProtectionHistoryRead, type ProtectionMovement } from '../shared/protection-activity';
 import { chileLocal } from '../shared/schedule';
 import { D } from './rules';
+import { identityActive, knownLedgerScope } from './profile-identity';
 
 const settingsKey='protection_activity_alerts';
 const prunedKey=(profileId:string)=>`protection_history_pruned:${profileId}`;
@@ -50,6 +51,13 @@ export class ProtectionActivity {
   }
 
   snapshot(profileIds?:readonly string[]):ProtectionActivitySnapshot{
+    if(identityActive(this.db)){
+      if(profileIds===undefined)return {entries:[],stepPercent:this.setting.stepPercent};
+      const known=profileIds.filter(scope=>knownLedgerScope(this.db,scope));
+      if(!known.length)return {entries:[],stepPercent:this.setting.stepPercent};
+      const rows=this.db.prepare(`SELECT id,data FROM protection_activity WHERE profile_id IN (${known.map(()=> '?').join(',')}) ORDER BY id DESC LIMIT ?`).all(...known,PROTECTION_ACTIVITY_LIMIT);
+      return {entries:rows.map(row=>({...JSON.parse(String(row.data)),id:Number(row.id)} as ProtectionActivityEntry)),stepPercent:this.setting.stepPercent};
+    }
     const rows=profileIds===undefined
       ?this.db.prepare('SELECT id,data FROM protection_activity ORDER BY id DESC LIMIT ?').all(PROTECTION_ACTIVITY_LIMIT)
       :this.db.prepare(`SELECT id,data FROM protection_activity WHERE profile_id IS NULL OR profile_id='' OR profile_id IN (${profileIds.map(()=> '?').join(',')||'\'__none__\''}) ORDER BY id DESC LIMIT ?`).all(...profileIds,PROTECTION_ACTIVITY_LIMIT);
@@ -59,6 +67,7 @@ export class ProtectionActivity {
 
   record(bot:Bot,movements:ProtectionMovement[],profileId=''){
     if(!movements.length)return;
+    if(identityActive(this.db)&&!knownLedgerScope(this.db,profileId))throw new Error('Cuenta no disponible');
     const insert=this.db.prepare('INSERT INTO protection_activity(data,profile_id) VALUES (?,?)');
     for(const movement of movements)insert.run(JSON.stringify({...movement,symbol:bot.config.symbol,environment:bot.environment}),profileId);
     this.db.prepare('DELETE FROM protection_activity WHERE id <= (SELECT id FROM protection_activity ORDER BY id DESC LIMIT 1 OFFSET ?)').run(PROTECTION_ACTIVITY_LIMIT);
@@ -83,6 +92,7 @@ export class ProtectionActivity {
   // per profile by received age and by row count, independently of the brief list of 20.
   recordHistorical(bot:Bot,events:ProtectionHistoryEventInput[],profileId='',receivedAt=Date.now()){
     if(!events.length)return;
+    if(identityActive(this.db)&&!knownLedgerScope(this.db,profileId))throw new Error('Cuenta no disponible');
     const sequence={value:Number((this.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM protection_history_events WHERE bot_id=?').get(bot.id) as {seq:number}).seq)};
     const insert=this.db.prepare(`INSERT OR IGNORE INTO protection_history_events
       (profile_id,environment,symbol,bot_id,seq,at,received_at,day,kind,tier_index,order_id,dedupe_key,data)
@@ -122,6 +132,13 @@ export class ProtectionActivity {
   }
 
   private prunedCount(profileIds?:readonly string[]){
+    if(identityActive(this.db)){
+      if(profileIds===undefined)return 0;
+      return profileIds.filter(scope=>knownLedgerScope(this.db,scope)).reduce((sum,profileId)=>{
+        const row=this.db.prepare('SELECT value FROM settings WHERE key=?').get(prunedKey(profileId)) as {value:string}|undefined;
+        return sum+(row?Number(JSON.parse(String(row.value)))||0:0);
+      },0);
+    }
     if(profileIds===undefined){
       const rows=this.db.prepare("SELECT value FROM settings WHERE key LIKE 'protection_history_pruned:%'").all() as Array<{value:string}>;
       return rows.reduce((sum,row)=>sum+(Number(JSON.parse(String(row.value)))||0),0);
@@ -134,7 +151,14 @@ export class ProtectionActivity {
 
   history(profileIds:readonly string[]|undefined,query:ProtectionHistoryQuery):ProtectionHistoryRead{
     const conditions:string[]=[],params:(string|number)[]=[];
-    if(profileIds!==undefined){
+    if(identityActive(this.db)){
+      if(profileIds===undefined){conditions.push('0');}
+      else{
+        const known=profileIds.filter(scope=>knownLedgerScope(this.db,scope));
+        if(known.length){conditions.push(`profile_id IN (${known.map(()=> '?').join(',')})`);params.push(...known);}
+        else conditions.push('0');
+      }
+    }else if(profileIds!==undefined){
       if(profileIds.length){conditions.push(`(profile_id='' OR profile_id IN (${profileIds.map(()=> '?').join(',')}))`);params.push(...profileIds);}
       else conditions.push(`profile_id=''`);
     }

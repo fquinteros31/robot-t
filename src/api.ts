@@ -1,8 +1,42 @@
-import { diagnosticsSession, reportDiagnostic } from './diagnostics';
+import { clearDiagnosticsSession, diagnosticsSession, reportDiagnostic } from './diagnostics';
 import { isNetworkFailure, requestErrorMessage } from '../shared/request-errors';
+import { currentProfileContextVersion, currentProfileEpoch, setProfileContextVersion, updateProfileScope } from './profile-scope';
 let token='';
 let sessionVersion=0;
 let sessionPromise:Promise<void>|undefined;
+
+export type ClientAccessMode='local'|'local-google'|'vps';
+export interface ClientSessionState {
+  status:'unknown'|'authenticated'|'unauthenticated';
+  mode?:ClientAccessMode;
+  csrf?:string;
+  screenId?:string;
+  profileId?:string;
+  profileName?:string;
+  email?:string;
+}
+let clientSession:ClientSessionState={status:'unknown'};
+const sessionListeners=new Set<(state:ClientSessionState)=>void>();
+function publishSession(state:ClientSessionState){
+  clientSession=state;
+  for(const listener of [...sessionListeners]){try{listener(state);}catch{/* Session listeners must never break the request. */}}
+}
+export function getClientSession(){return clientSession;}
+export function subscribeClientSession(listener:(state:ClientSessionState)=>void){
+  sessionListeners.add(listener);
+  return ()=>{sessionListeners.delete(listener);};
+}
+export function markClientLoggedOut(){
+  token='';
+  clearDiagnosticsSession();
+  sessionVersion++;
+  publishSession({status:'unauthenticated',mode:clientSession.mode,profileId:clientSession.profileId,profileName:clientSession.profileName,email:clientSession.email});
+}
+export async function refreshClientSession(){
+  token='';
+  await session();
+}
+
 function aborted(signal:AbortSignal):Error{
   const reason=signal.reason;
   if(reason&&typeof reason==='object'&&'name' in reason)return reason as Error;
@@ -38,8 +72,76 @@ async function responseData<T>(response:Response,method:string):Promise<T & {err
     throw new Error(`El servicio devolvió una respuesta inválida${status}. ${method==='GET'?'Revisa que el servidor siga encendido.':'Comprueba el estado del robot antes de repetir la acción.'}`);
   }
 }
-async function session(){sessionPromise??=fetch('/api/session',{credentials:'same-origin',signal:AbortSignal.timeout(20_000)}).then(async r=>{if(!r.ok)throw new Error('No se pudo iniciar la sesión');const data=await responseData<{csrf:string}>(r,'GET');if(!data||typeof data.csrf!=='string'||!data.csrf.trim())throw new Error('No se pudo iniciar la sesión: respuesta inválida del servicio');token=data.csrf;sessionVersion++;diagnosticsSession(token);}).finally(()=>{sessionPromise=undefined;});return sessionPromise;}
+async function session(){
+  sessionPromise??=fetch('/api/session',{credentials:'same-origin',signal:AbortSignal.timeout(20_000)}).then(async r=>{
+    let data:{csrf?:string;profileId?:string;contextVersion?:string;mode?:ClientAccessMode;screenId?:string;email?:string;profile?:{name?:string};code?:string;error?:string}|undefined;
+    try{data=await responseData<typeof data>(r,'GET');}
+    catch(error){
+      if(r.status===401){publishSession({status:'unauthenticated',mode:clientSession.mode});}
+      throw error;
+    }
+    if(!r.ok){
+      if(r.status===401){
+        publishSession({status:'unauthenticated',mode:data?.mode??clientSession.mode,profileId:clientSession.profileId,profileName:clientSession.profileName,email:clientSession.email});
+        const error=new Error(typeof data?.error==='string'?data.error:'Inicia sesión para continuar.') as ApiError;
+        error.code=data?.code??'AUTH_REQUIRED';error.status=401;
+        throw error;
+      }
+      throw new Error('No se pudo iniciar la sesión');
+    }
+    if(!data||typeof data.csrf!=='string'||!data.csrf.trim())throw new Error('No se pudo iniciar la sesión: respuesta inválida del servicio');
+    updateProfileScope(data.profileId);
+    setProfileContextVersion(data.contextVersion);
+    token=data.csrf;sessionVersion++;
+    publishSession({status:'authenticated',mode:data.mode??'local',csrf:data.csrf,screenId:data.screenId,profileId:data.profileId,profileName:data.profile?.name,email:data.email});
+    diagnosticsSession(token);
+  }).finally(()=>{sessionPromise=undefined;});
+  return sessionPromise;
+}
+function describeApprovalSummary(summary:unknown):string|undefined{
+  if(!summary||typeof summary!=='object'||Array.isArray(summary))return undefined;
+  const value=summary as {action?:unknown;environment?:unknown;resources?:unknown;warnings?:unknown;details?:unknown};
+  const lines:string[]=[];
+  if(typeof value.action==='string'&&value.action.trim())lines.push(value.action);
+  if(typeof value.environment==='string'&&value.environment.trim())lines.push(`Entorno: ${value.environment}`);
+  if(Array.isArray(value.resources)){
+    for(const item of value.resources.slice(0,12)){
+      if(!item||typeof item!=='object')continue;
+      const row=item as Record<string,unknown>;
+      const parts:string[]=[];
+      if(typeof row.symbol==='string')parts.push(row.symbol);
+      if(typeof row.environment==='string')parts.push(row.environment);
+      if(typeof row.capital==='number')parts.push(`${row.capital} ${row.capitalMode==='amount'?'USDT':'%'}`);
+      if(row.loop===true)parts.push(row.unlimitedRepetition===true?'Repetición sin límite de compras':typeof row.loopMaxBuys==='number'?`Máximo ${row.loopMaxBuys} compras`:'Repetición');
+      if(typeof row.scheduledLocal==='string')parts.push(`Horario ${row.scheduledLocal} Chile`);
+      if(row.afterSale===true)parts.push('Después de la venta');
+      if(parts.length)lines.push('• '+parts.join(' · '));
+    }
+    if(Array.isArray(value.resources)&&value.resources.length>12)lines.push(`• … y ${value.resources.length-12} más`);
+  }
+  if(Array.isArray(value.warnings)){
+    for(const warning of value.warnings)if(typeof warning==='string'&&warning.trim())lines.push(`Aviso: ${warning}`);
+  }
+  if(value.details&&typeof value.details==='object'&&!Array.isArray(value.details)){
+    const skipped=new Set(['ids','presets','expected','confirmedReal']);
+    const parts:string[]=[];
+    try{
+      for(const [key,item] of Object.entries(value.details as Record<string,unknown>)){
+        if(skipped.has(key)||item===undefined||item===null)continue;
+        const text=typeof item==='string'?item:typeof item==='number'||typeof item==='boolean'?String(item):Array.isArray(item)?`${item.length} elementos`:(()=>{try{return JSON.stringify(item);}catch{return '…';}})();
+        parts.push(`${key}: ${text.length>180?text.slice(0,180)+'…':text}`);
+        if(parts.length>=14){parts.push('…');break;}
+      }
+    }catch{/* Ignore malformed optional details. */}
+    if(parts.length)lines.push('Datos: '+parts.join(' · '));
+  }
+  if(!lines.length)return undefined;
+  lines.push('La acción no se ejecutará hasta confirmar con tu llave de acceso.');
+  return lines.join('\n');
+}
 export async function api<T>(path:string,body?:unknown,method=body===undefined?'GET':'POST',onMarketWarning?:(warning?:string)=>void,signal?:AbortSignal):Promise<T>{
+  let requestBody=body;
+  let approvalPayload:Record<string,unknown>|undefined;
   for(let attempt=0;;attempt++){
     let requestId:string|undefined,status:number|undefined;const started=performance.now();
     try{
@@ -49,24 +151,53 @@ export async function api<T>(path:string,body?:unknown,method=body===undefined?'
       const timeout=method==='GET'?20_000:path==='/backtest'||path==='/presets/play-many'?undefined:120_000;
       const timeoutSignal=timeout?AbortSignal.timeout(timeout):undefined;
       const requestSignal=signal&&timeoutSignal?AbortSignal.any([signal,timeoutSignal]):signal??timeoutSignal;
-      const send=()=>fetch(`/api${path}`,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':token},...(requestSignal?{signal:requestSignal}:{}),...(body!==undefined?{body:JSON.stringify(body)}:{})});
+      const send=()=>fetch(`/api${path}`,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':token,...(currentProfileContextVersion()?{'X-Spot-Context':currentProfileContextVersion()}:{})},...(requestSignal?{signal:requestSignal}:{}),...(requestBody!==undefined?{body:JSON.stringify(requestBody)}:{})});
       const sentVersion=sessionVersion;
+      const sentEpoch=currentProfileEpoch();
       let r=await send();requestId=r.headers.get('X-Request-Id')??undefined;status=r.status;
       if(signal?.aborted)throw aborted(signal);
+      if(currentProfileEpoch()!==sentEpoch){const changed=new Error('El perfil o la sesión cambió mientras se completaba la lectura.');changed.name='AbortError';throw changed;}
       let data=await responseData<T>(r,method);
-      // Renew and retry mutations ONLY on explicit LOCAL_SESSION_EXPIRED emitted before execution.
-      const shouldRenewSession=method==='GET'
+      const approvalChallenge=r.status===428&&(data as {code?:string})?.code==='APPROVAL_REQUIRED'?(data as {approval?:{approvalId?:string;options?:unknown;summary?:unknown}}).approval:undefined;
+      if(approvalChallenge?.approvalId&&approvalChallenge.options&&!approvalPayload&&typeof window!=='undefined'&&typeof navigator!=='undefined'&&navigator.credentials){
+        const summary=describeApprovalSummary(approvalChallenge.summary);
+        if(summary&&typeof window.confirm==='function'&&!window.confirm(summary)){
+          const cancelled=new Error('No se confirmó la acción. No se ejecutó.') as Error&{code?:string;status?:number};
+          cancelled.code='APPROVAL_CANCELLED';cancelled.status=403;
+          throw cancelled;
+        }
+        try{
+          const {startAuthentication}=await import('@simplewebauthn/browser');
+          const assertion=await startAuthentication({optionsJSON:approvalChallenge.options as never});
+          approvalPayload={approvalId:approvalChallenge.approvalId,approvalResponse:assertion};
+          requestBody={...(body&&typeof body==='object'&&!Array.isArray(body)?body as Record<string,unknown>:{}),...approvalPayload};
+          reportDiagnostic('PASSKEY_CONFIRMATION',{path,method,approvalId:approvalChallenge.approvalId});
+          continue;
+        }catch(error){
+          const rejected=new Error('No se confirmó con la llave de acceso. La acción no se ejecutó.') as Error&{code?:string;status?:number};
+          rejected.code='APPROVAL_FAILED';rejected.status=403;rejected.cause=error;
+          throw rejected;
+        }
+      }
+      const remote=clientSession.mode==='local-google'||clientSession.mode==='vps';
+      // Renew and retry LOCAL sessions only on explicit LOCAL_SESSION_EXPIRED. Remote
+      // access never renews silently and returns to the login screen on 401.
+      const shouldRenewSession=!remote&&(method==='GET'
         ?(r.status===401||r.status===403&&data?.code==='LOCAL_SESSION_EXPIRED')
-        :((r.status===401||r.status===403)&&data?.code==='LOCAL_SESSION_EXPIRED');
+        :((r.status===401||r.status===403)&&data?.code==='LOCAL_SESSION_EXPIRED'));
       if(shouldRenewSession){
         reportDiagnostic('LOCAL_SESSION_RENEWAL',{path,method,status,requestId});
         if(sessionVersion===sentVersion)await session();
         if(signal?.aborted)throw aborted(signal);
         r=await send();requestId=r.headers.get('X-Request-Id')??undefined;status=r.status;
         if(signal?.aborted)throw aborted(signal);
+        if(currentProfileEpoch()!==sentEpoch){const changed=new Error('El perfil o la sesión cambió mientras se completaba la lectura.');changed.name='AbortError';throw changed;}
         data=await responseData<T>(r,method);
       }
       if(!r.ok){
+        if(remote&&r.status===401){
+          markClientLoggedOut();
+        }
         const err=new Error(typeof data?.error==='string'?data.error:`No se pudo completar la solicitud (HTTP ${r.status})`) as Error & {code?:string;requestId?:string;status?:number};
         err.code=data?.code;err.requestId=requestId;err.status=r.status;
         throw err;

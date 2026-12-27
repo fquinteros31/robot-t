@@ -32,6 +32,8 @@ try{
     else if(path==='/api/diagnostics/client'){await route.fulfill({status:204});return;}
     else if(path==='/api/settings')data={environment:'demo',configured:false,profiles:configuredSettings?[{environment:'testnet',configured:true,apiKey:'••••••••',activeBots:false},{environment:'real',configured:false,apiKey:null,activeBots:false}]:[],availableModes:{demo:true,testnet:configuredSettings,real:false}};
     else if(path==='/api/settings/telegram')data={stepPercent:3,configured:telegramConfigured,chatId:telegramConfigured?'-1001234':''};
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/security/passkeys')data={passkeys:[],recoveryCodesRemaining:0};
     else if(path==='/api/dashboard'){
       if(invalidDashboard){await route.fulfill({status:502,contentType:'text/html',body:'<html>Service unavailable</html>'});return;}
       data=baseDashboard({

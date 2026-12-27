@@ -12,6 +12,7 @@ import { Vault } from '../server/security';
 import { Backups } from '../server/backups';
 import { verifyBackupCopy } from '../server/backup-verifier';
 import { rehearseRestore, verifyEncryptedProfiles } from '../server/backup-restore';
+import { AuthService, rehearseAccessRestore, verifyAccessBackup, type GoogleIdentity, type OidcProvider } from '../server/auth';
 
 const execFileAsync=promisify(execFile);
 const seedConfig={symbol:'BTCUSDT',capitalMode:'amount' as const,capital:50,reservePercent:0,entryTrailingPercent:1,activationMode:'none' as const,activationValue:0,exitMode:'trailing' as const,exitPercent:1,sellPercent:100,partialConfirmed:false};
@@ -163,6 +164,61 @@ test('real vault key check opens matching profiles and rejects a different key',
     assert.throws(()=>verifyEncryptedProfiles(source,keyDirB));
     assert.equal(JSON.stringify(verifyBackupCopy(source)).includes('fake-secret-plain'),false);
   }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('offline access restore verifies schema and revokes every restored session',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'spot-access-restore-'));
+  const identity:GoogleIdentity={issuer:'https://accounts.google.com',sub:'access-owner-sub',email:'owner@example.test',emailVerified:true};
+  const provider:OidcProvider={
+    authorizationUrl:({state})=>`https://accounts.google.test/authorize?state=${encodeURIComponent(state)}`,
+    exchangeCode:async({callbackUrl,state})=>{
+      const callback=new URL(callbackUrl);
+      if(callback.searchParams.get('state')!==state||!callback.searchParams.get('code'))throw new Error('bad callback');
+      return identity;
+    },
+  };
+  const options={mode:'vps' as const,origin:'https://panel.example',redirectUri:'https://panel.example/auth/google/callback',issuer:'https://accounts.google.com',provider};
+  try{
+    const source=join(dir,'access.sqlite');
+    const auth=new AuthService({...options,path:source});
+    const enrollment=auth.createEnrollment();
+    const login=async(code:string,enrollmentCode?:string)=>{
+      const started=await auth.startLogin({...(enrollmentCode?{enrollmentCode}:{})});
+      const state=new URL(started.url).searchParams.get('state')!;
+      return auth.completeLogin(`https://panel.example/auth/google/callback?${new URLSearchParams({state,code})}`);
+    };
+    const first=await login('first-code',enrollment.code);
+    const second=await login('second-code');
+    assert.ok(first.token);assert.ok(second.token);
+    auth.close();
+    assert.equal(verifyAccessBackup(source).ok,true);
+    assert.equal(verifyAccessBackup(source).activeSessions,2);
+
+    const destination=join(dir,'restored','access.sqlite');
+    const report=await rehearseAccessRestore({source,destination,now:Date.parse('2026-12-27T12:00:00Z')});
+    assert.equal(report.ok,true);
+    assert.equal(report.code,'ok');
+    assert.equal(report.revoked,2);
+    const revoked=verifyAccessBackup(destination);
+    assert.equal(revoked.ok,true);
+    assert.equal(revoked.sessions,2);
+    assert.equal(revoked.activeSessions,0,'restored sessions are never valid without explicit login');
+
+    const restored=new AuthService({...options,path:destination});
+    try{
+      assert.equal(restored.validateSession(first.token),undefined);
+      assert.equal(restored.validateSession(second.token),undefined);
+      const freshStarted=await restored.startLogin();
+      const freshState=new URL(freshStarted.url).searchParams.get('state')!;
+      const fresh=await restored.completeLogin(`https://panel.example/auth/google/callback?${new URLSearchParams({state:freshState,code:'fresh-code'})}`);
+      assert.equal(restored.validateSession(fresh.token)?.email,identity.email,'restored users and memberships remain usable with a new login');
+    }finally{restored.close();}
+
+    const occupied=await rehearseAccessRestore({source,destination});
+    assert.equal(occupied.ok,false);assert.equal(occupied.code,'destination-exists');
+    const missing=await rehearseAccessRestore({source:join(dir,'missing.sqlite'),destination:join(dir,'new.sqlite')});
+    assert.equal(missing.code,'source-missing');
+  }finally{await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200});}
 });
 
 test('restore rehearsal CLI exits 2 with pending key, 3 for occupied destination and 0/5 for vault key outcomes',async()=>{

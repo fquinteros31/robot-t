@@ -2,6 +2,7 @@ import { safeLogValue } from '../shared/log-redaction';
 let csrf='',sending=false;
 const queue:Record<string,unknown>[]=[];const recent=new Map<string,number>();
 export function diagnosticsSession(value:string){if(typeof window==='undefined')return;csrf=value;void flush();}
+export function clearDiagnosticsSession(){csrf='';queue.splice(0);}
 async function flush(){
   if(sending||!csrf||!queue.length)return;sending=true;
   const batch=queue.splice(0,20);let delivered=false;

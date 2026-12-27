@@ -10,6 +10,7 @@ Generado automáticamente a partir de `scripts/*-qa.mjs`.
 | `bstocks-interval-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `coin-stats-qa.mjs` | Vigente (aislado) | Estadísticas por moneda con SQLite en memoria. Cubre filtros, entornos, tramos, selección sincronizada de gráficos, aciertos y paginación a 360, 390, 768, 1024 y 1440 px. |
 | `drop-reference-qa.mjs` | Vigente (requiere QA_URL) |  |
+| `entry-approval-qa.mjs` | Vigente (aislado) | Pantalla de llaves y recuperación, pausa de emergencia con reanudación confirmada por passkey, registro de primera y segunda llave, códigos de recuperación de un uso, revocación por pérdida de dispositivo y diseño móvil sobre build efímero y API simulada. |
 | `entry-options-qa.mjs` | Revisar (puerto fijo) | usa 3002/4002 |
 | `field-dependencies-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `form-order-qa.mjs` | Vigente (requiere QA_URL) |  |
@@ -18,6 +19,7 @@ Generado automáticamente a partir de `scripts/*-qa.mjs`.
 | `near-low-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `open-guards-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `optimization-pursuit-qa.mjs` | Vigente (requiere QA_URL) |  |
+| `profile-access-qa.mjs` | Vigente (aislado) | Pantalla de acceso remoto, reemplazo de API Key con preparación/confirmación, creación y revocación de invitaciones privadas sin guardar el token en el navegador, rechazo por UID sin filtrar secretos, consulta y pausa autorizada desde móvil con sesión/CSRF, cierre de sesión y diseño móvil sobre build efímero y API simulada. |
 | `preset-groups-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `probability-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `pullback-exit-row-qa.mjs` | Vigente (requiere QA_URL) |  |

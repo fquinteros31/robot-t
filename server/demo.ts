@@ -8,7 +8,8 @@ export const demoSymbols:SymbolInfo[]=Object.keys(prices).map((symbol):SymbolInf
 // Deterministic test fixture: events are injected manually. No local trailing logic.
 export class Demo implements Gateway {
   readonly environment='demo' as const;streamStatus='Eventos de prueba locales';streamUpdatedAt=Date.now();private onEvent?:()=>void;
-  constructor(private store:Store){}
+  manualPnlScope?:string;
+  constructor(private store:Store,manualPnlScope?:string){this.manualPnlScope=manualPnlScope;}
   private orders(){return this.store.db.prepare('SELECT data FROM demo_orders').all().map(r=>JSON.parse(String(r.data)) as Order);}
   private save(o:Order,params?:Record<string,string>){if(params)this.store.db.prepare('INSERT INTO demo_orders VALUES(?,?,?)').run(o.clientOrderId,JSON.stringify(o),JSON.stringify(params));else this.store.db.prepare('UPDATE demo_orders SET data=? WHERE client_id=?').run(JSON.stringify(o),o.clientOrderId);}
   async account():Promise<Account>{

@@ -1,0 +1,37 @@
+{
+  "formatVersion": 1,
+  "installation": "vps",
+  "accessMode": "vps",
+  "publicOrigin": "https://panel.example.test",
+  "google": {
+    "issuer": "https://accounts.google.com",
+    "redirectUri": "https://panel.example.test/auth/google/callback"
+  },
+  "tls": {
+    "mode": "reverse-proxy",
+    "certificatePath": "/etc/ssl/panel.example.test/fullchain.pem",
+    "privateKeyPath": "/etc/ssl/panel.example.test/privkey.pem"
+  },
+  "network": {
+    "bindAddress": "127.0.0.1",
+    "apiPort": 4002,
+    "publicPort": 443,
+    "proxyAddress": "127.0.0.1"
+  },
+  "directories": {
+    "data": "/var/lib/robot-t",
+    "logs": "/var/log/robot-t"
+  },
+  "keyProvider": {
+    "type": "external",
+    "reference": "vault-provider://robot-t/panel"
+  },
+  "limits": {
+    "maxOrderUsdt": 1000,
+    "maxExposureUsdt": 5000
+  },
+  "rehearsal": {
+    "dataClassification": "synthetic",
+    "realOrderActivationRequiresOwnerApproval": true
+  }
+}

@@ -4,6 +4,29 @@ import { copyFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { Vault } from './security';
 import { verifyBackupCopy, type BackupVerificationReport } from './backup-verifier';
+import { canonicalUid } from './profile-identity';
+
+export const ENCRYPTED_SETTINGS_KEYS = [
+  'credentials','credentials-real','credentials-testnet',
+  'telegram-price-alerts','telegram-pairing-challenge','credential-rotation-proposals',
+] as const;
+
+type StoreLike = {
+  get<T = unknown>(key: string): T | undefined;
+  db?: DatabaseSync;
+};
+
+/** True when any persisted secret would be unrecoverable without the vault key. */
+export function hasEncryptedSecrets(store: StoreLike): boolean {
+  if (ENCRYPTED_SETTINGS_KEYS.some(key => store.get(key) !== undefined)) return true;
+  try {
+    if (store.db) {
+      const uid = store.db.prepare('SELECT 1 AS present FROM trading_accounts WHERE verified_uid_ciphertext IS NOT NULL LIMIT 1').get();
+      if (uid) return true;
+    }
+  } catch { /* Older stores may not have the identity tables yet. */ }
+  return false;
+}
 
 export type RestoreRehearsalCode=
   |'ok'
@@ -151,7 +174,40 @@ export function verifyEncryptedProfiles(rehearsalPath:string,keyDirectory:string
         const parsed:unknown=JSON.parse(encrypted);
         if(typeof parsed==='string')encrypted=parsed;
       }catch{/* A raw stored value is passed through to the vault check below. */}
-      vault.decryptText(encrypted);
+      const plain=vault.decryptText(encrypted);
+      try{
+        const credentials=JSON.parse(plain) as {apiKey?:unknown;apiSecret?:unknown;environment?:unknown};
+        if(credentials&&typeof credentials==='object'&&'environment' in credentials&&
+          (typeof credentials.apiKey!=='string'||typeof credentials.apiSecret!=='string'||!['testnet','real'].includes(String(credentials.environment)))){
+          throw new Error('Credenciales cifradas inválidas');
+        }
+      }catch(error){if(error instanceof SyntaxError){/* Legacy rehearsal fixtures may store a sealed marker text. */}else throw error;}
+    }
+    const tables=new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{name:string}>).map(row=>row.name));
+    if(tables.has('trading_accounts')){
+      for(const row of db.prepare('SELECT verified_uid_ciphertext FROM trading_accounts WHERE verified_uid_ciphertext IS NOT NULL').all() as Array<{verified_uid_ciphertext:string}>){
+        canonicalUid(vault.decryptText(row.verified_uid_ciphertext));
+      }
+    }
+    const proposals=db.prepare("SELECT value FROM settings WHERE key='credential-rotation-proposals'").get() as {value:string}|undefined;
+    if(proposals){
+      const list=JSON.parse(String(proposals.value)) as Array<{candidateCiphertext?:unknown;uidCiphertext?:unknown}>;
+      if(Array.isArray(list))for(const proposal of list){
+        if(typeof proposal.candidateCiphertext==='string'){
+          const credentials=JSON.parse(vault.decryptText(proposal.candidateCiphertext)) as {apiKey?:unknown;apiSecret?:unknown;environment?:unknown};
+          if(!credentials||typeof credentials.apiKey!=='string'||typeof credentials.apiSecret!=='string'||!['testnet','real'].includes(String(credentials.environment)))throw new Error('Propuesta de credenciales inválida');
+        }
+        if(typeof proposal.uidCiphertext==='string')canonicalUid(vault.decryptText(proposal.uidCiphertext));
+      }
+    }
+    const telegram=db.prepare("SELECT key,value FROM settings WHERE key IN ('telegram-price-alerts','telegram-pairing-challenge')").all() as Array<{key:string;value:string}>;
+    for(const row of telegram){
+      const parsed=JSON.parse(String(row.value)) as {destination?:unknown};
+      if(!parsed||typeof parsed!=='object'||typeof parsed.destination!=='string'||!parsed.destination.trim())throw new Error('Destino cifrado de Telegram inválido');
+      const destination=JSON.parse(vault.decryptText(parsed.destination)) as {token?:unknown;chatId?:unknown};
+      if(!destination||typeof destination.token!=='string'||!/^\d{1,20}:[A-Za-z0-9_-]{20,100}$/.test(destination.token)||typeof destination.chatId!=='string'||!/^-?[1-9]\d{0,18}$/.test(destination.chatId)){
+        throw new Error('Destino descifrado de Telegram inválido');
+      }
     }
     return true;
   }finally{db.close();}

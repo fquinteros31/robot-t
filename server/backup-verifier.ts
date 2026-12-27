@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
-import { CURRENT_ROBOT_CONFIG_VERSION, CURRENT_ROBOT_TYPE_VERSION } from './store';
+import { CURRENT_PROFILE_SCHEMA_VERSION, CURRENT_ROBOT_CONFIG_VERSION, CURRENT_ROBOT_TYPE_VERSION } from './store';
+import { CREDENTIAL_PROPOSALS_KEY } from './credential-rotation';
+import { CURRENT_PROFILE_IDENTITY_VERSION, PROFILE_IDENTITY_SCHEMA_KEY } from './profile-identity';
 import { isActiveRun } from '../shared/execution-state';
 import { presetIdentity } from '../shared/robot-kind';
 import type { ActivationReceipt } from '../shared/activations';
@@ -53,7 +55,7 @@ export interface BackupVerificationReport {
 }
 
 const REQUIRED_TABLES=['settings','bots','robot_presets','trades','activation_operations','orders','fills','events'] as const;
-const JSON_SETTING_KEYS=['robot_config_version','robot_type_version','activation-queue','credentials','credentials-real','credentials-testnet','stop-protection-profiles'];
+const JSON_SETTING_KEYS=['robot_config_version','robot_type_version','profile_schema_version',PROFILE_IDENTITY_SCHEMA_KEY,'activation-queue','entry-pause','credentials','credentials-real','credentials-testnet','telegram-price-alerts','telegram-pairing-challenge','stop-protection-profiles',CREDENTIAL_PROPOSALS_KEY];
 const RETIRED_RECEIPT_MS=30*86_400_000;
 
 function emptyReport(code:string,message:string):BackupVerificationReport{
@@ -124,11 +126,72 @@ export function verifyBackupCopy(path:string,now:(()=>number)|number=Date.now):B
     const asNumber=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)?value:0;
     const configVersion=asNumber(readSetting('robot_config_version'));
     const typeVersion=asNumber(readSetting('robot_type_version'));
-    const future=configVersion>CURRENT_ROBOT_CONFIG_VERSION||typeVersion>CURRENT_ROBOT_TYPE_VERSION;
+    const profileVersion=asNumber(readSetting('profile_schema_version'));
+    const identityVersion=asNumber(readSetting(PROFILE_IDENTITY_SCHEMA_KEY));
+    const future=configVersion>CURRENT_ROBOT_CONFIG_VERSION||typeVersion>CURRENT_ROBOT_TYPE_VERSION||profileVersion>CURRENT_PROFILE_SCHEMA_VERSION||identityVersion>CURRENT_PROFILE_IDENTITY_VERSION;
     if(configVersion>CURRENT_ROBOT_CONFIG_VERSION)problem('future-config-version',`robot_config_version futuro (${configVersion}).`,{table:'settings',id:'robot_config_version'});
     if(typeVersion>CURRENT_ROBOT_TYPE_VERSION)problem('future-type-version',`robot_type_version futuro (${typeVersion}).`,{table:'settings',id:'robot_type_version'});
+    if(profileVersion>CURRENT_PROFILE_SCHEMA_VERSION)problem('future-profile-version',`profile_schema_version futuro (${profileVersion}).`,{table:'settings',id:'profile_schema_version'});
+    if(identityVersion>CURRENT_PROFILE_IDENTITY_VERSION)problem('future-identity-version',`profile_identity_schema_version futuro (${identityVersion}).`,{table:'settings',id:PROFILE_IDENTITY_SCHEMA_KEY});
     const legacyVersions=configVersion<CURRENT_ROBOT_CONFIG_VERSION||typeVersion<CURRENT_ROBOT_TYPE_VERSION;
     if(legacyVersions)warning('legacy-schema-version',`La copia usa una versión anterior (${configVersion}/${typeVersion}); se migrará al abrirla.`);
+
+    // P01/P02: when the profile identity schema is active, validate its accounts,
+    // verified UID ciphertext contract and short-lived credential proposals.
+    if(identityVersion>=CURRENT_PROFILE_IDENTITY_VERSION){
+      if(profileVersion<CURRENT_PROFILE_SCHEMA_VERSION)problem('identity-without-b04',`La copia tiene identidad de perfiles sin la migración B04 (${profileVersion}).`,{table:'settings',id:'profile_schema_version'});
+      const identityTables=['profiles','trading_accounts'] as const;
+      for(const table of identityTables)if(!tables.has(table))problem('missing-table',`Falta la tabla ${table} en la copia.`,{table});
+      const profileIds=new Set<string>();
+      if(tables.has('profiles')){
+        for(const row of db.prepare('SELECT profile_id,name,created_at FROM profiles').all() as Array<Record<string,unknown>>){
+          const id=typeof row.profile_id==='string'?row.profile_id:'';
+          if(!id||profileIds.has(id))problem('invalid-profile',`El perfil ${id||'(vacío)'} no tiene identificador único.`,{table:'profiles',id:id||undefined});
+          else profileIds.add(id);
+          if(typeof row.name!=='string'||!row.name.trim())problem('invalid-profile',`El perfil ${id||'(vacío)'} no tiene nombre.`,{table:'profiles',id:id||undefined});
+          if(typeof row.created_at!=='string'||!row.created_at.trim())problem('invalid-profile',`El perfil ${id||'(vacío)'} no tiene fecha de creación.`,{table:'profiles',id:id||undefined});
+        }
+      }
+      if(tables.has('trading_accounts')){
+        const accountIds=new Set<string>(),scopes=new Set<string>(),environments=new Set<string>();
+        for(const row of db.prepare('SELECT account_id,profile_id,environment,ledger_scope,verified_uid_ciphertext,credential_version FROM trading_accounts').all() as Array<Record<string,unknown>>){
+          const accountId=typeof row.account_id==='string'?row.account_id:'';
+          if(!accountId||accountIds.has(accountId))problem('invalid-trading-account',`La cuenta ${accountId||'(vacía)'} no tiene identificador único.`,{table:'trading_accounts',id:accountId||undefined});
+          else accountIds.add(accountId);
+          const profileId=typeof row.profile_id==='string'?row.profile_id:'';
+          if(!profileIds.has(profileId))problem('orphan-trading-account',`La cuenta ${accountId||'(vacía)'} referencia un perfil ausente.`,{table:'trading_accounts',id:accountId||undefined});
+          const environment=typeof row.environment==='string'?row.environment:'';
+          if(!['demo','testnet','real'].includes(environment))problem('invalid-trading-account',`La cuenta ${accountId||'(vacía)'} tiene un entorno inválido.`,{table:'trading_accounts',id:accountId||undefined});
+          const envKey=`${profileId}|${environment}`;
+          if(environments.has(envKey))problem('duplicate-trading-environment',`El perfil ${profileId||'(vacío)'} tiene más de una cuenta ${environment}.`,{table:'trading_accounts',id:accountId||undefined});
+          else environments.add(envKey);
+          const scope=typeof row.ledger_scope==='string'?row.ledger_scope:'';
+          if(!scope||scopes.has(scope))problem('invalid-ledger-scope',`La cuenta ${accountId||'(vacía)'} no tiene un ámbito histórico único.`,{table:'trading_accounts',id:accountId||undefined});
+          else scopes.add(scope);
+          const version=Number(row.credential_version);
+          if(!Number.isInteger(version)||version<0)problem('invalid-credential-version',`La cuenta ${accountId||'(vacía)'} tiene una versión de credencial inválida.`,{table:'trading_accounts',id:accountId||undefined});
+          if(row.verified_uid_ciphertext!==null&&row.verified_uid_ciphertext!==undefined&&(typeof row.verified_uid_ciphertext!=='string'||!row.verified_uid_ciphertext.trim())){
+            problem('invalid-verified-uid',`La cuenta ${accountId||'(vacía)'} conserva un vínculo UID vacío.`,{table:'trading_accounts',id:accountId||undefined});
+          }
+        }
+      }
+      const proposalsValue=readSetting(CREDENTIAL_PROPOSALS_KEY);
+      if(proposalsValue!==undefined){
+        if(!Array.isArray(proposalsValue))problem('invalid-credential-proposals','Las propuestas de credenciales no son una lista.',{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+        else{
+          const proposalIds=new Set<string>();
+          for(const raw of proposalsValue as Array<Record<string,unknown>>){
+            const id=typeof raw?.proposalId==='string'?raw.proposalId:'';
+            if(!id||proposalIds.has(id))problem('invalid-credential-proposal',`La propuesta ${id||'(vacía)'} no tiene identificador único.`,{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+            else proposalIds.add(id);
+            if(typeof raw?.profileId!=='string'||!profileIds.has(raw.profileId))problem('invalid-credential-proposal',`La propuesta ${id||'(vacía)'} referencia un perfil ausente.`,{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+            if(typeof raw?.candidateCiphertext!=='string'||!raw.candidateCiphertext.trim())problem('invalid-credential-proposal',`La propuesta ${id||'(vacía)'} no conserva la candidata cifrada.`,{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+            if(typeof raw?.uidCiphertext!=='string'||!raw.uidCiphertext.trim())problem('invalid-credential-proposal',`La propuesta ${id||'(vacía)'} no conserva la identidad cifrada.`,{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+            if(typeof raw?.expiresAt!=='number'||!Number.isFinite(raw.expiresAt)||raw.expiresAt<=0)problem('invalid-credential-proposal',`La propuesta ${id||'(vacía)'} no tiene vencimiento válido.`,{table:'settings',id:CREDENTIAL_PROPOSALS_KEY});
+          }
+        }
+      }
+    }
 
     const encryptedProfiles=[...settings.keys()].filter(key=>['credentials','credentials-real','credentials-testnet'].includes(key)).length;
     const legacyCredentials=settings.has('credentials');

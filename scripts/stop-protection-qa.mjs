@@ -113,6 +113,8 @@ try{
       else if(path==='/api/activation-operations')data=[];
       else if(path==='/api/system')data={storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},mode:'development',uptimeSeconds:10,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:1,p99Ms:1,utilization:0},server:{responding:true,time:new Date().toISOString()},environments:[]};
       else if(path==='/api/settings/telegram')data={stepPercent:3,configured:false,chatId:''};
+      else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+      else if(path==='/api/security/passkeys')data={passkeys:[],recoveryCodesRemaining:0};
       else if(path==='/api/activations'&&method==='POST'){errors.push('Unexpected independent activation');throw new Error('Unexpected independent activation');}
       else if(!['/api/presets','/api/events','/api/activations','/api/diagnostics/client'].includes(path)){unmocked.push(`${method} ${path}`);throw new Error('Unexpected API '+path);}
       await route.fulfill({json:data,headers});

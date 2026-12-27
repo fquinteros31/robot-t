@@ -5,6 +5,7 @@ import type {Store} from './store';
 import type {ActivationQueue} from './activation-queue';
 import type {Bot,Environment,ExternalSaleSource,ManualProtectionResult,RobotPreset} from '../shared/types';
 import { ServiceDrainingError, type ServiceLifecycle } from './service-drain';
+import { entriesPaused, EntryPauseError } from './entry-pause';
 
 // The engine marks COMPLETED only after the SELL and its complete fills are verified.
 const saleConfirmed=(position:Bot)=>position.status==='COMPLETED'&&position.exitOrder?.status==='FILLED'&&!!position.finishedAt&&position.realizedPnl!==undefined;
@@ -67,6 +68,7 @@ export class AfterSaleStarts {
     return {...preset,afterSalePositionId:undefined,config:{...preset.config,scheduledLocal:undefined}};
   }
   async armConfigured(presetId:string,expected?:RobotPreset,receipt?:WaitCommit){
+    if(entriesPaused(this.store))throw new EntryPauseError();
     if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId);
     if(expected)this.requireUnchanged(expected);
@@ -84,6 +86,7 @@ export class AfterSaleStarts {
     return this.arm(preset.afterSalePositionId,presetId,receipt);
   }
   arm(positionId:string,presetId:string,receipt?:WaitCommit){
+    if(entriesPaused(this.store))throw new EntryPauseError();
     if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId),position=this.source(positionId,preset);
     if(preset.afterSale?.positionId===positionId)return preset;
@@ -107,7 +110,7 @@ export class AfterSaleStarts {
     return this.store.updatePresetState(presetId,current=>({...current,afterSale:undefined}),'REPEAT_AFTER_SALE_CANCELLED');
   }
   tick(){
-    if(!this.admitting)return;
+    if(!this.admitting||entriesPaused(this.store))return;
     for(const preset of this.store.presets().filter(p=>p.afterSale)){
       const link=preset.afterSale!;
       try{

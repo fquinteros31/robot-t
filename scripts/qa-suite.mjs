@@ -1,4 +1,4 @@
-export const isolatedQaScripts=['coin-stats-qa.mjs','history-restarts-qa.mjs','module-split-qa.mjs','reliability-qa.mjs','robot-issues-qa.mjs','save-execute-qa.mjs','status-accessibility-qa.mjs','stop-protection-qa.mjs','stopped-position-qa.mjs'];
+export const isolatedQaScripts=['coin-stats-qa.mjs','entry-approval-qa.mjs','history-restarts-qa.mjs','module-split-qa.mjs','profile-access-qa.mjs','reliability-qa.mjs','robot-issues-qa.mjs','save-execute-qa.mjs','status-accessibility-qa.mjs','stop-protection-qa.mjs','stopped-position-qa.mjs'];
 
 // Bidirectional detector (B14.1): every inventory-isolated script must be in the executor and vice versa.
 export function isolatedQaProblems(inventoryScripts,executorScripts,existingScripts=null){
