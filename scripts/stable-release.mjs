@@ -19,7 +19,7 @@ export async function validateRelease(buildPath,{requireManifest=false}={}){
   if(await exists(manifestPath)||requireManifest){
     if(!await exists(manifestPath))throw new Error(`Falta release-manifest.json en ${buildPath}`);
     let manifest;
-    try{manifest=JSON.parse(await readFile(manifestPath,'utf8'));}catch{throw new Error(`El manifiesto de la versión no es JSON válido en ${buildPath}`);}
+    try{manifest=JSON.parse((await readFile(manifestPath,'utf8')).replace(/^\uFEFF/,''));}catch{throw new Error(`El manifiesto de la versión no es JSON válido en ${buildPath}`);}
     if(manifest?.indexHash!==indexHash||!Array.isArray(manifest.assets)||JSON.stringify([...manifest.assets].sort())!==JSON.stringify(sorted))throw new Error(`El manifiesto de la versión no coincide con index.html en ${buildPath}`);
   }
   return {indexHash,assets:sorted};

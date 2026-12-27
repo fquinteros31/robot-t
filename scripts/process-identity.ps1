@@ -77,7 +77,8 @@ function Write-SpotReleaseManifest {
     assets = $Artifacts.assets
   }
   $target = Join-Path $BuildPath 'release-manifest.json'
-  $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $target -Encoding UTF8
+  $json = $manifest | ConvertTo-Json -Depth 4
+  [IO.File]::WriteAllText($target, $json, (New-Object System.Text.UTF8Encoding($false)))
   return $manifest
 }
 
