@@ -15,9 +15,10 @@ export const fakeCredentials:Credentials={
 
 import type { ServiceLifecycle } from '../../server/service-drain';
 
-export async function localApi({real=false,lifecycle,onShutdown,telegramVault,externalResponse}:{
+export async function localApi({real=false,lifecycle,onShutdown,telegramVault,externalResponse,wrapGateway}:{
   real?:boolean;lifecycle?:ServiceLifecycle;onShutdown?:()=>void;
   telegramVault?:Pick<Vault,'encryptText'|'decryptText'>;externalResponse?:typeof fetch;
+  wrapGateway?:(gateway:Gateway,credentials:Credentials)=>Gateway;
 }={}){
   const directory=await mkdtemp(join(tmpdir(),'spot-api-test-'));
   const outbound:string[]=[];
@@ -30,7 +31,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
   let realOrders=0;
   const credentialGateway=(credentials:Credentials):Gateway=>{
     const demo=new Demo(store);
-    return {
+    const gateway:Gateway={
       environment:credentials.environment,
       streamStatus:'Simulación',
       account:demo.account.bind(demo),symbols:demo.symbols.bind(demo),ticker:demo.ticker.bind(demo),
@@ -39,6 +40,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
       place:async params=>{realOrders++;return demo.place(params);},
       start:()=>{},stop:()=>{},
     };
+    return wrapGateway?wrapGateway(gateway,credentials):gateway;
   };
   const vault={encrypt:(value:Credentials)=>JSON.stringify(value),decrypt:(value:string)=>JSON.parse(value) as Credentials};
   const service=await startService({

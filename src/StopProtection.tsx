@@ -12,7 +12,8 @@ import { normalizeSymbol } from '../shared/symbol';
 import { api } from './api';
 import { NumericInput } from './NumericInput';
 import { CoinLink } from './CoinLink';
-import { displayNumber } from './format-number';
+import { displayPercent, displayPrice, displayQuantity, displayUsdt } from './format-number';
+import { startVisualPolling } from './visual-polling';
 import { useDialogFocus } from './useDialogFocus';
 import { UnprotectedSpotHoldings } from './UnprotectedSpotHoldings';
 import { ProtectionActivityPanel, type useProtectionActivity } from './ProtectionActivity';
@@ -26,8 +27,7 @@ const replaceableExit=(order:Order)=>order.status==='NEW'&&Number(order.executed
 const availableBuy=(buy:Choices['buys'][number])=>buy.tracking!=='active'&&buy.tracking!=='finished';
 const buyTrackingLabel={active:'En seguimiento',finished:'Ejecución finalizada',archived:'Seguimiento archivado'};
 const readableTime=(at:number)=>new Date(at).toLocaleString('es-CL',{timeZone:'America/Santiago'});
-const value=(raw:string|number,digits=2)=>displayNumber(raw,digits,digits);
-const precisePrice=new Intl.NumberFormat('es-CL',{maximumFractionDigits:12});
+const value=(raw:string|number,digits=2)=>displayPercent(raw,digits);
 const trailingDistance=(bot:Bot)=>Number(bot.exitOrder?.trailingDelta??bot.exitParams?.trailingDelta??0)/100;
 
 function positionStop(bot:Bot){
@@ -94,7 +94,7 @@ function ManualStopDialog({bot,stop,orderId,busy,onClose,onSave}:{bot:Bot;stop:P
         <fieldset className="modal-body" disabled={busy}>
           <label className="field">Tipo de protección<select value={mode} onChange={e=>{setMode(e.target.value==='trailing'?'trailing':'stop');setError('');}}><option value="stop">Stop Loss</option><option value="trailing">Trailing Stop</option></select></label>
           <label className="field">{mode==='stop'?'Stop desde compra (%)':'Caída desde el máximo (%)'}<NumericInput value={amount} required min={mode==='stop'?'-99.9999':'0.01'} max={mode==='stop'?'10000':'99.99'} step={mode==='stop'?'any':'0.01'} onChange={e=>{(mode==='stop'?setFixed:setDelta)(e.target.value);setError('');}}/></label>
-          {level&&<p className="hint">Stop solicitado a {displayNumber(level)} USDT. Binance ajustará el nivel al paso de precio del par.</p>}
+          {level&&<p className="hint">Stop solicitado a {displayPrice(level)} USDT. Binance ajustará el nivel al paso de precio del par.</p>}
           {mode==='trailing'&&<p className="hint">El nuevo trailing sigue su propio máximo desde que empieza a operar. Introduce un porcentaje positivo en pasos de 0,01 %.</p>}
           <p className="hint">El cambio reemplaza la venta activa por la misma cantidad. Los tramos siguientes solo lo reemplazarán si ofrecen un nivel de protección más alto.</p>
           {changed&&<p className="alert" role="status">La protección cambió. Vuelve a abrir el editor para ver el nivel vigente.</p>}
@@ -122,8 +122,8 @@ function PositionStopCell({bot,stop,busy,onSave}:{bot:Bot;stop:PositionRow['stop
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m4 16 12-12 4 4L8 20H4zM14 6l4 4"/></svg>
       </button>}
     </div>
-    {trailing>0&&<small>Trailing SELL {displayNumber(trailing)}%{stop?.estimated?' · nivel estimado':''}</small>}
-    {fixedTarget!==undefined&&<small title="El precio de la orden se ajusta al paso de precio del par">Objetivo del tramo {fixedTarget>0?'+':''}{displayNumber(fixedTarget)}%</small>}
+    {trailing>0&&<small>Trailing SELL {displayPercent(trailing,0)}%{stop?.estimated?' · nivel estimado':''}</small>}
+    {fixedTarget!==undefined&&<small title="El precio de la orden se ajusta al paso de precio del par">Objetivo del tramo {fixedTarget>0?'+':''}{displayPercent(fixedTarget,0)}%</small>}
     {margin!==undefined&&<small title="Caída desde el precio actual hasta el stop">{margin>0?`Margen ${value(margin)}%`:'Nivel del stop alcanzado'}</small>}
     {bot.stopProtection?.pending?.manualStopTier!==undefined&&<small>Confirmando ajuste…</small>}
     {orderId!==undefined&&<ManualStopDialog bot={bot} stop={stop} orderId={orderId} busy={busy} onClose={()=>setOrderId(undefined)} onSave={onSave}/>}
@@ -202,13 +202,12 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
   useEffect(()=>{
     let alive=true,reading=false;setQuote(undefined);setQuoteError('');
     if(!choices)return;
-    async function read(){
-      if(reading)return;reading=true;
-      try{const result=await api<{price:string}>('/price/'+encodeURIComponent(normalizeSymbol(symbol))+'?environment='+env);if(!(Number(result.price)>0))throw new Error('Precio actual no disponible');if(alive){setQuote({price:result.price,at:Date.now()});setQuoteError('');}}
-      catch(error){if(alive)setQuoteError((error as Error).message);}finally{reading=false;}
-    }
-    void read();const timer=setInterval(()=>void read(),5000);
-    return()=>{alive=false;clearInterval(timer);};
+    const stopPolling=startVisualPolling({intervalMs:5000,run:async()=>{
+      if(reading)return true;reading=true;
+      try{const result=await api<{price:string}>('/price/'+encodeURIComponent(normalizeSymbol(symbol))+'?environment='+env);if(!(Number(result.price)>0))throw new Error('Precio actual no disponible');if(alive){setQuote({price:result.price,at:Date.now()});setQuoteError('');}return true;}
+      catch(error){if(alive)setQuoteError((error as Error).message);return false;}finally{reading=false;}
+    }});
+    return()=>{alive=false;stopPolling();};
   },[choices,env,symbol]);
   const selectedBuy=choices?.buys.find(item=>String(item.orderId)===buy);
   const replaceExit=exit.startsWith('replace:');
@@ -330,9 +329,9 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
           const archivedExitId=choices.buys.find(item=>String(item.orderId)===orderId)?.archivedExitId;
           if(archivedExitId!==undefined)setExit(String(archivedExitId));
           else if(replaceExit||selectedBuy?.archivedExitId!==undefined&&exit===String(selectedBuy.archivedExitId))setExit('');
-        }}><option value="">Seleccionar compra</option>{choices.buys.map(item=><option key={item.orderId} value={item.orderId} disabled={!availableBuy(item)}>{readableTime(item.time)} · {displayNumber(item.quantity)} · {value(item.cost)} USDT · #{item.orderId}{item.tracking?' · '+buyTrackingLabel[item.tracking]:''}</option>)}</select></label>}
+        }}><option value="">Seleccionar compra</option>{choices.buys.map(item=><option key={item.orderId} value={item.orderId} disabled={!availableBuy(item)}>{readableTime(item.time)} · {displayQuantity(item.quantity)} · {displayUsdt(item.cost)} USDT · #{item.orderId}{item.tracking?' · '+buyTrackingLabel[item.tracking]:''}</option>)}</select></label>}
         <label className="field">Perfil de tramos<select required disabled={!!resume?.config.stopProtection||!!choices.coinProfile} value={profileId} onChange={e=>setProfileId(e.target.value)}>{resume?.config.stopProtection||choices.coinProfile?<option value={profileId}>{(resume?.config.stopProtection??choices.coinProfile)?.name}</option>:profiles.map(profile=><option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
-        <label className="field">Protección inicial<select value={exit} onChange={e=>{setExit(e.target.value);setAcceptExistingQuantity(false);setError('');}}><option value="">Crear stop fijo</option>{choices.exits.map(order=><option key={order.orderId} value={order.orderId}>Ya tengo stop: usar #{order.orderId} · {displayNumber(order.origQty)} · {order.trailingDelta?'Trailing '+displayNumber(order.trailingDelta/100)+'%':'Stop '+displayNumber(order.stopPrice)}</option>)}
+        <label className="field">Protección inicial<select value={exit} onChange={e=>{setExit(e.target.value);setAcceptExistingQuantity(false);setError('');}}><option value="">Crear stop fijo</option>{choices.exits.map(order=><option key={order.orderId} value={order.orderId}>Ya tengo stop: usar #{order.orderId} · {displayQuantity(order.origQty)} · {order.trailingDelta?'Trailing '+displayPercent(order.trailingDelta/100,0)+'%':'Stop '+displayPrice(order.stopPrice)}</option>)}
           {replacementChoices.map(order=><option key={'replace:'+order.orderId} value={'replace:'+order.orderId}>Reemplazar stop #{order.orderId} por stop fijo</option>)}
         </select></label>
         {wantsFixedStop&&<><label className="field">Definir stop fijo por<select value={stopMode} onChange={e=>{setStopMode(e.target.value as 'price'|'percent');setError('');}}><option value="price">Precio USDT</option><option value="percent">Porcentaje desde la compra</option></select></label>
@@ -341,20 +340,20 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
       </div>}
       {choices&&<div className="manual-purchase-preview" aria-live="polite">
         {selectedBuy?.tracking==='archived'&&<p>Al confirmar, se retomará esta compra si Binance permite verificar la cantidad pendiente y su protección.</p>}
-        <p>Precio promedio de compra: <strong>{average?precisePrice.format(Number(average))+' USDT':'—'}</strong> · Precio actual: <strong>{freshQuote?precisePrice.format(Number(freshQuote.price))+' USDT':'Consultando…'}</strong></p>
+        <p>Precio promedio de compra: <strong>{average?displayPrice(average)+' USDT':'—'}</strong> · Precio actual: <strong>{freshQuote?displayPrice(freshQuote.price)+' USDT':'Consultando…'}</strong></p>
         <p>P/L desde la compra (sin comisiones): <strong className={pnlPercent===undefined?'neutral':Number(pnlPercent)<0?'negative':'positive'}>{pnlPercent===undefined?'—':`${Number(pnlPercent)>0?'+':''}${value(pnlPercent)}%`}</strong></p>
-        {netQuantity&&<p>Cantidad neta de la compra: <strong>{displayNumber(netQuantity)}</strong>{selectedExit&&<> · Cantidad del stop existente: <strong>{displayNumber(selectedExit.origQty)}</strong></>}</p>}
-        {selectedExit&&replaceExit&&<p>Se solicitará reemplazar el stop #{selectedExit.orderId} por el stop fijo ingresado, limitado a la cantidad compatible de la compra{compatibleQty&&!resume?` (aprox. ${displayNumber(compatibleQty)})`:''}.{Number(extraQuantity)>0?' El saldo adicional que cubría el stop anterior quedará libre.':''}</p>}
+        {netQuantity&&<p>Cantidad neta de la compra: <strong>{displayQuantity(netQuantity)}</strong>{selectedExit&&<> · Cantidad del stop existente: <strong>{displayQuantity(selectedExit.origQty)}</strong></>}</p>}
+        {selectedExit&&replaceExit&&<p>Se solicitará reemplazar el stop #{selectedExit.orderId} por el stop fijo ingresado, limitado a la cantidad compatible de la compra{compatibleQty&&!resume?` (aprox. ${displayQuantity(compatibleQty)})`:''}.{Number(extraQuantity)>0?' El saldo adicional que cubría el stop anterior quedará libre.':''}</p>}
         {!exit&&choices.exits.length>0&&<p>Para cambiar el precio de una venta existente, elige «Reemplazar stop» y selecciona su número.</p>}
         {selectedExit&&!replaceExit&&<>
           {!incompatibleExtra&&<p>Se conservará el stop #{selectedExit.orderId} al iniciar el seguimiento. El perfil podrá ajustarlo cuando corresponda aplicar un tramo.</p>}
-          {incompatibleExtra?<><p role="alert" className="negative">El stop cubre {precisePrice.format(Number(extraQuantity))} unidades adicionales. Para conservarlo con ese saldo, debe estar sin ejecuciones, cubrir la posición completa y quedar dentro de la cantidad bruta pendiente.</p>
+          {incompatibleExtra?<><p role="alert" className="negative">El stop cubre {displayQuantity(extraQuantity)} unidades adicionales. Para conservarlo con ese saldo, debe estar sin ejecuciones, cubrir la posición completa y quedar dentro de la cantidad bruta pendiente.</p>
             {replacementChoices.includes(selectedExit)&&<button type="button" className="button secondary" onClick={()=>chooseReplacement(selectedExit)}>Usar stop fijo con la cantidad compatible</button>}</>:extraQuantity&&Number(extraQuantity)>0&&<>
             <CheckboxLabel><input type="checkbox" checked={acceptExistingQuantity} onChange={e=>{setAcceptExistingQuantity(e.target.checked);setError('');}}/>Aceptar la cantidad del stop existente</CheckboxLabel>
-            <p className="hint">El stop incluye {precisePrice.format(Number(extraQuantity))} unidades de tu saldo adicional. Al aceptar, se conserva la cantidad de la orden y el saldo adicional se contabiliza al precio promedio de la compra para estimar el P/L.</p>
+            <p className="hint">El stop incluye {displayQuantity(extraQuantity)} unidades de tu saldo adicional. Al aceptar, se conserva la cantidad de la orden y el saldo adicional se contabiliza al precio promedio de la compra para estimar el P/L.</p>
           </>}
         </>}
-        {wantsFixedStop&&stopPreview&&!stopError&&<p>Precio del stop: <strong>{precisePrice.format(Number(stopPreview))} USDT</strong> · Se ajustará al paso de precio de Binance.</p>}
+        {wantsFixedStop&&stopPreview&&!stopError&&<p>Precio del stop: <strong>{displayPrice(stopPreview)} USDT</strong> · Se ajustará al paso de precio de Binance.</p>}
         {wantsFixedStop&&<p className="hint">El porcentaje se mide desde el precio promedio de compra. El stop debe quedar por debajo del precio actual y se verifica antes de enviar la orden.</p>}
         {quoteError&&<p className="hint">No se pudo actualizar el precio: {quoteError}</p>}
         {wantsFixedStop&&stopError&&<p className="negative" role="alert">{stopError}</p>}
@@ -456,13 +455,12 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
   }
   useEffect(()=>{
     let alive=true,reading=false;
-    const read=async()=>{
-      if(reading)return;reading=true;
-      try{const rows=await api<Bot[]>('/stop-protection/positions');if(alive){setPositions(rows.filter(row=>!removedPositions.current.has(row.id)));setError('');}}
-      catch(reason){if(alive)setError((reason as Error).message);}finally{reading=false;}
-    };
-    void read();const timer=setInterval(()=>void read(),1000);
-    return()=>{alive=false;clearInterval(timer);};
+    const stopPolling=startVisualPolling({intervalMs:1000,run:async()=>{
+      if(reading)return true;reading=true;
+      try{const rows=await api<Bot[]>('/stop-protection/positions');if(alive){setPositions(rows.filter(row=>!removedPositions.current.has(row.id)));setError('');}return true;}
+      catch(reason){if(alive)setError((reason as Error).message);return false;}finally{reading=false;}
+    }});
+    return()=>{alive=false;stopPolling();};
   },[]);
   return <>
     <div className="page-heading"><div><h1>Asegurar tramos</h1><p>Protección por tramos de compras de robots y compras manuales.</p></div><div className="guide-actions"><button className="button secondary" onClick={onSettings}>Configurar perfiles</button><button className="button primary" disabled={!profiles.length} onClick={()=>setForm({})}>Agregar compra manual</button></div></div>
@@ -488,25 +486,25 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
         const peak=state?.peakPrice&&Number(bot.averageBuyPrice)>0?(Number(state.peakPrice)/Number(bot.averageBuyPrice)-1)*100:undefined;
         const pnl=valuation?.market,pnlClass=pnl&&Number(pnl.pnl)<0?'negative':'positive';
         const contextId=`position-context-${bot.id}`;
-        return <tr key={bot.id} data-status={status}><td><span id={contextId} className="sr-only">{bot.config.symbol} · {envNames[bot.environment]} · {status}</span><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayNumber(bot.averageBuyPrice)} USDT</small><small className="mobile-row-status table-status" aria-hidden="true">{status}</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
+        return <tr key={bot.id} data-status={status}><td><span id={contextId} className="sr-only">{bot.config.symbol} · {envNames[bot.environment]} · {status}</span><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayPrice(bot.averageBuyPrice)} USDT</small><small className="mobile-row-status table-status" aria-hidden="true">{status}</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
           <td>{pnl?<strong className={pnlClass}>{value(pnl.percent)}%</strong>:'—'}</td>
-          <td>{pnl?<strong className={pnlClass}>{value(pnl.pnl)} USDT</strong>:'—'}<small>{stale?'Precio sin actualizar':displayNumber(bot.price)+' USDT · '+readableTime(at)}</small></td>
+          <td>{pnl?<strong className={pnlClass}>{displayUsdt(pnl.pnl)} USDT</strong>:'—'}<small>{stale?'Precio sin actualizar':displayPrice(bot.price)+' USDT · '+readableTime(at)}</small></td>
           <PositionStopCell bot={bot} stop={stop} busy={!!pendingAction} onSave={saveManualStop}/>
           <td className="position-valuation">{valuation?<>
-            <div>Invertido <strong>{displayNumber(valuation.invested,2)}</strong></div>
-            <small>Valor actual {pnl?<strong>{displayNumber(pnl.value,2)}</strong>:'—'}</small>
+            <div>Invertido <strong>{displayUsdt(valuation.invested)}</strong></div>
+            <small>Valor actual {pnl?<strong>{displayUsdt(pnl.value)}</strong>:'—'}</small>
           </>:'—'}</td>
           <td>{state?.manualStopTier!==undefined&&working(order)?<>Personalizado{state.manualStopTier>=0&&<small>Desde el tramo {state.manualStopTier+1}</small>}</>:currentTier}</td>
           <td className="position-next-tier">
-            {next&&tier?<><strong>Tramo {next.index+1} al subir +{displayNumber(tier.rise)}%</strong>
-              <small>{tier.mode==='stop'?`Stop fijo +${displayNumber(tier.gain)}% desde compra`:`Trailing ${displayNumber(tier.percent)}% desde máximo`}</small>
-              {tier.mode==='stop'&&tier.fallback&&<small>{tier.fallback.mode==='trailing'?`Resguardo Trailing ${displayNumber(tier.fallback.percent)}%`:'Resguardo a mercado'}</small>}
+            {next&&tier?<><strong>Tramo {next.index+1} al subir +{displayPercent(tier.rise,0)}%</strong>
+              <small>{tier.mode==='stop'?`Stop fijo +${displayPercent(tier.gain,0)}% desde compra`:`Trailing ${displayPercent(tier.percent,0)}% desde máximo`}</small>
+              {tier.mode==='stop'&&tier.fallback&&<small>{tier.fallback.mode==='trailing'?`Resguardo Trailing ${displayPercent(tier.fallback.percent,0)}%`:'Resguardo a mercado'}</small>}
             </>:<small>{profile?'Sin tramo pendiente':'Sin perfil de tramos'}</small>}
             {profile&&<button className="button secondary" type="button" disabled={!!pendingAction} aria-describedby={contextId} aria-label={`Ver y editar tramos de ${bot.config.symbol}`} onClick={()=>setProfilePosition(bot)}>Ver tramos</button>}
           </td>
-          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayNumber(trailingDistance(bot))+'%':'Stop '+displayNumber(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayNumber(qty)} · #{order!.orderId}</small></>:'Sin venta activa confirmada'}</td>
+          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayPercent(trailingDistance(bot),0)+'%':'Stop '+displayPrice(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayQuantity(qty)} · #{order!.orderId}</small></>:'Sin venta activa confirmada'}</td>
           <td>{bot.config.loop?value(bot.loopCumulativePnlPercent??'0')+'%':'—'}</td>
-          <td>{bot.config.loop?value(bot.loopCumulativePnlUsdt??'0')+' USDT':'—'}</td>
+          <td>{bot.config.loop?displayUsdt(bot.loopCumulativePnlUsdt??'0')+' USDT':'—'}</td>
           <td>{status}{peak!==undefined&&<small>Máximo desde compra {peak>=0?'+':''}{value(peak)}%</small>}{bot.error&&<small>{bot.error}</small>}{bot.priceError&&<small>{bot.priceError}</small>}{state?.recovering&&!state.pending&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar recuperación</button>}{bot.manualSaleWatch?<button type="button" className="button primary" disabled={!profiles.length||!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Activar tramos sin perder la espera</button>:!state?.pending&&!state?.recovering&&(paused||!working(order)?<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Retomar seguimiento</button>:<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar seguimiento</button>)}
             {!bot.manualPosition&&bot.presetId&&!bot.tradingDisabled&&!bot.userStopRequested&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void stopRobot(bot.id)}>Detener</button>}
             {canRemovePositionTracking(bot)&&(removeConfirm===bot.id

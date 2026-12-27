@@ -3,7 +3,8 @@ import { UNPROTECTED_MIN_USDT, type UnprotectedHolding, type UnprotectedSnapshot
 import type { Environment } from '../shared/types';
 import { api } from './api';
 import { CoinLink } from './CoinLink';
-import { displayNumber } from './format-number';
+import { displayQuantity, displayUsdt } from './format-number';
+import { startVisualPolling } from './visual-polling';
 
 export function UnprotectedSpotHoldings({environment,canProtect,onProtect}:{environment:Environment;canProtect:boolean;onProtect:(holding:UnprotectedHolding)=>void}){
   const [loaded,setLoaded]=useState<{environment:Environment;data:UnprotectedSnapshot}>();
@@ -12,19 +13,17 @@ export function UnprotectedSpotHoldings({environment,canProtect,onProtect}:{envi
   useEffect(()=>{
     let alive=true,reading=false,refresh=true;
     setError('');
-    async function read(){
-      if(reading)return;
+    const stopPolling=startVisualPolling({intervalMs:5000,run:async()=>{
+      if(reading)return true;
       reading=true;
       try{
         const data=await api<UnprotectedSnapshot>('/stop-protection/unprotected?environment='+environment+(refresh?'&refresh=true':''));
         refresh=false;
-        if(alive){setLoaded({environment,data});setError('');}
-      }catch(reason){if(alive)setError((reason as Error).message);}
+        if(alive){setLoaded({environment,data});setError('');}return true;
+      }catch(reason){if(alive)setError((reason as Error).message);return false;}
       finally{reading=false;}
-    }
-    void read();
-    const timer=setInterval(()=>void read(),5000);
-    return()=>{alive=false;clearInterval(timer);};
+    }});
+    return()=>{alive=false;stopPolling();};
   },[environment]);
   return <section className="settings-card unprotected-spot" aria-labelledby="unprotected-spot-title">
     <h2 id="unprotected-spot-title">Saldos Spot sin tramos configurados</h2>
@@ -38,7 +37,7 @@ export function UnprotectedSpotHoldings({environment,canProtect,onProtect}:{envi
       <table className="stop-table unprotected-spot-table"><thead><tr><th scope="col">Moneda</th><th scope="col">Cantidad sin tramos</th><th scope="col">Valor sin tramos</th><th scope="col">Stop en Binance</th><th scope="col">Acción</th></tr></thead>
         <tbody>{data.rows.map(row=><tr key={row.symbol}>
           <th scope="row"><CoinLink environment={environment} symbol={row.symbol}/></th>
-          <td>{displayNumber(row.withoutTiersQuantity)}</td><td>{displayNumber(row.withoutTiersValue)} USDT</td><td>{row.hasStop?'Stop activo':'Sin stop'}</td>
+          <td>{displayQuantity(row.withoutTiersQuantity)}</td><td>{displayUsdt(row.withoutTiersValue)} USDT</td><td>{row.hasStop?'Stop activo':'Sin stop'}</td>
           <td><button type="button" className="button secondary" disabled={!canProtect||!row.canLinkStop&&Number(row.free)<=0} onClick={()=>onProtect(row)}>Agregar tramos</button>{!row.canLinkStop&&Number(row.free)<=0&&<small>{row.hasStop?'Stop no vinculable desde la app':'Saldo bloqueado'}</small>}</td>
         </tr>)}</tbody>
       </table>

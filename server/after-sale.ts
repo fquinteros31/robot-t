@@ -4,22 +4,28 @@ import {isActiveRun} from '../shared/execution-state';
 import type {Store} from './store';
 import type {ActivationQueue} from './activation-queue';
 import type {Bot,Environment,ExternalSaleSource,ManualProtectionResult,RobotPreset} from '../shared/types';
+import { ServiceDrainingError, type ServiceLifecycle } from './service-drain';
 
 // The engine marks COMPLETED only after the SELL and its complete fills are verified.
 const saleConfirmed=(position:Bot)=>position.status==='COMPLETED'&&position.exitOrder?.status==='FILLED'&&!!position.finishedAt&&position.realizedPnl!==undefined;
 interface WaitCommit {activationId:string;write:(positionId:string)=>void;}
 
 export class AfterSaleStarts {
-  constructor(private store:Store,private queue:ActivationQueue,private watchExternal?:(preset:RobotPreset,source:ExternalSaleSource)=>Promise<Bot>){}
+  constructor(private store:Store,private queue:ActivationQueue,private watchExternal?:(preset:RobotPreset,source:ExternalSaleSource)=>Promise<Bot>,private lifecycle?:ServiceLifecycle,private resolveProfile?:(environment:Environment)=>string|undefined){}
+  private get admitting(){return this.lifecycle?.acceptingAdmissions??true;}
   async protectAndArm(environment:Environment,symbol:string,repeatPresetId:string|undefined,protect:()=>Promise<Bot>):Promise<ManualProtectionResult>{
     const preset=repeatPresetId?this.store.preset(repeatPresetId):undefined;
-    if(preset){
+    const canArm=!preset||this.admitting;
+    if(preset&&canArm){
       if(!preset.config.loop||preset.environment!==environment||preset.config.symbol!==symbol)throw new Error('Selecciona un robot de repetición de la misma moneda y cuenta');
       if(preset.afterSale||preset.loopEnabled||this.queue.pending(preset.id)||this.store.liveBots().some(b=>b.presetId===preset.id&&isActiveRun(b)))throw new Error('El robot seleccionado no está disponible; ya está activo o esperando otra venta');
       this.store.event(preset.id,'MANUAL_PROTECTION_REPEAT_REQUESTED');
     }
+    // Protecting a bought position is always allowed, including during maintenance.
     const position=await protect();
     if(!preset)return position;
+    if(!canArm||!this.admitting)
+      return {...position,repeatAfterSaleError:new ServiceDrainingError('La protección quedó activa, pero la espera no se programó porque el servicio está en mantenimiento. Vuelve a intentarlo al terminar.').message};
     if(position.stopProtection?.pending||position.stopProtection?.paused||position.stopProtection?.recovering)
       return {...position,repeatAfterSaleError:'Confirma la protección de la compra antes de activar la espera.'};
     try{
@@ -42,6 +48,7 @@ export class AfterSaleStarts {
     if(!position)throw new Error('La compra vinculada ya no está disponible. Vuelve a seleccionar la compra manual.');
     const open=isActiveRun(position)&&!!position.exitOrder&&['NEW','PARTIALLY_FILLED'].includes(position.exitOrder.status);
     if(!position.manualPosition||!position.buyCost||position.config.sellPercent!==100||!(open||allowSold&&saleConfirmed(position)))throw new Error('Selecciona una compra manual en seguimiento con una venta protectora abierta');
+    if(!this.store.profileVisible(position.id,this.resolveProfile?.(position.environment)))throw new Error('La compra manual pertenece a otro perfil de la cuenta. Vuelve a seleccionar una compra del perfil actual.');
     if(!preset.config.loop||preset.environment!==position.environment||preset.config.symbol!==position.config.symbol)throw new Error('El robot debe ser de repetición, de la misma moneda y cuenta');
     return position;
   }
@@ -60,6 +67,7 @@ export class AfterSaleStarts {
     return {...preset,afterSalePositionId:undefined,config:{...preset.config,scheduledLocal:undefined}};
   }
   async armConfigured(presetId:string,expected?:RobotPreset,receipt?:WaitCommit){
+    if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId);
     if(expected)this.requireUnchanged(expected);
     if(preset.afterSale)return preset;
@@ -68,6 +76,7 @@ export class AfterSaleStarts {
       if(preset.loopEnabled||this.queue.pending(presetId)||this.store.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b)))throw new Error('El robot ya está activo o en cola');
       if(!this.watchExternal)throw new Error('La consulta directa de ventas no está disponible');
       const position=await this.watchExternal(preset,preset.afterSaleExternal);
+      if(!this.admitting)throw new ServiceDrainingError();
       this.requireUnchanged(preset);
       return this.arm(position.id,preset.id,receipt);
     }
@@ -75,6 +84,7 @@ export class AfterSaleStarts {
     return this.arm(preset.afterSalePositionId,presetId,receipt);
   }
   arm(positionId:string,presetId:string,receipt?:WaitCommit){
+    if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId),position=this.source(positionId,preset);
     if(preset.afterSale?.positionId===positionId)return preset;
     if(position.stopProtection?.pending?.initialReplacement||position.stopProtection?.recovering)
@@ -97,6 +107,7 @@ export class AfterSaleStarts {
     return this.store.updatePresetState(presetId,current=>({...current,afterSale:undefined}),'REPEAT_AFTER_SALE_CANCELLED');
   }
   tick(){
+    if(!this.admitting)return;
     for(const preset of this.store.presets().filter(p=>p.afterSale)){
       const link=preset.afterSale!;
       try{

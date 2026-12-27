@@ -18,7 +18,7 @@ test('releasing a reviewed manual exit unlocks the preset without exchange calls
   const blocked=presetStateViews(store)[0];assert.equal(blocked.executing,false);assert.equal(blocked.canPlay,false);
   removeStoppedTracking(store,previous.id);
   const released=presetStateViews(store)[0];assert.equal(released.canPlay,true);assert.equal(released.activeRun,undefined);
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders').get()!.n,1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders_profile').get()!.n,1);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM demo_orders').get()!.n,0);
   assert.equal(store.trackingRemoved(previous.id),true);
   const next=await engine.create(previous.config,randomUUID(),previous.presetId);
@@ -30,7 +30,7 @@ test('removal of stopped orphan tracking keeps audit and exchange records and ca
   const bot=record();store.save(bot);store.order('demo',bot.exitOrder!);const engine=new Engine(store,new Demo(store));
   removeStoppedTracking(store,bot.id);assert.equal(store.bots().length,0);assert.equal(store.trackingRemoved(bot.id),true);
   assert.deepEqual(JSON.parse(String(store.db.prepare('SELECT data FROM removed_bot_tracking WHERE id=?').get(bot.id)!.data)),bot);
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders').get()!.n,1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders_profile').get()!.n,1);
   store.save({...bot,error:'Old network callback'},'LATE_CALLBACK');assert.equal(store.bots().length,0);
   removeStoppedTracking(store,bot.id);await assert.rejects(()=>engine.create(bot.config,bot.id),/seguimiento.*eliminado/);
  }finally{store.close();}

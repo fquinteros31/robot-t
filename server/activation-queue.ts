@@ -6,12 +6,18 @@ import { Store } from './store';
 import { isTransientError, retryDelay } from './transient-error';
 import { chileToUtc } from '../shared/schedule';
 import { ActivationDeadlineError, assertActivationDeadline } from './activation-deadline';
+import { isServiceDrainingError, type ServiceLifecycle } from './service-drain';
 
 interface StoredJob extends ActivationJob {preset:RobotPreset;}
 interface ReceiptCommit {
   ids:ReadonlyMap<string,string>;
   reservation:string;
   write:(accepted:ActivationJob[])=>void;
+}
+interface ActivationEventRef {
+  presetId:string;
+  activationId:string;
+  kind:string;
 }
 export class ActivationQueue {
   private jobs:StoredJob[];
@@ -21,11 +27,13 @@ export class ActivationQueue {
   private reservations=new Map<string,number>();
   private wake?:ReturnType<typeof setTimeout>;
   get faulted(){return this.storageFault;}
-  constructor(private store:Store,private run:(preset:RobotPreset,requestId:string,startDeadlineAt?:string)=>Promise<Bot>){
+  constructor(private store:Store,private run:(preset:RobotPreset,requestId:string,startDeadlineAt?:string)=>Promise<Bot>,private lifecycle?:ServiceLifecycle){
     this.jobs=store.get<StoredJob[]>('activation-queue')??[];
     // The deterministic request ID lets the callback recover a persisted bot, never replay its BUY.
     for(const job of this.jobs)if(job.status==='running')job.status='queued';
   }
+  private get admitting(){return this.lifecycle?.acceptingAdmissions??true;}
+  resume(){if(!this.enabled)return;this.kick();}
   list():ActivationJob[]{return this.jobs.map(({preset,...job})=>job);}
   pending(presetId:string){return this.jobs.find(job=>job.presetId===presetId&&activationPending(job));}
   start(){
@@ -50,19 +58,22 @@ export class ActivationQueue {
     if(requestId&&presets.length!==1)throw new Error('La activación identificada admite un solo robot');
     assertActivationDeadline(startDeadlineAt);
     const next=[...this.jobs];
-    const events:Array<[string,string]>=[];
+    const events:ActivationEventRef[]=[];
     const added=presets.map(preset=>{
       const activationId=receipt?.ids.get(preset.id)??requestId;
       const identified=activationId?next.find(job=>job.id===activationId):undefined;
       if(identified)return identified;
       const existing=next.find(job=>job.presetId===preset.id&&activationPending(job));if(existing)return existing;
       const job:StoredJob={id:activationId??randomUUID(),presetId:preset.id,symbol:preset.config.symbol,environment:preset.environment,status:'queued',createdAt:new Date().toISOString(),startDeadlineAt,preset:structuredClone(preset)};
-      next.push(job);events.push([preset.id,'PRESET_ACTIVATION_QUEUED']);return job;
+      next.push(job);events.push({presetId:preset.id,activationId:job.id,kind:'PRESET_ACTIVATION_QUEUED'});return job;
     });
     this.checkCapacity(next,receipt?.reservation);
     const accepted=added.map(({preset,...job})=>job);
-    this.commit(next,events,receipt?()=>receipt.write(accepted):undefined);
-    if(receipt)this.release(receipt.reservation);
+    try{
+      this.commit(next,events,receipt?()=>receipt.write(accepted):undefined);
+    }finally{
+      if(receipt)this.release(receipt.reservation);
+    }
     this.armWake();
     queueMicrotask(()=>this.kick());
     return accepted;
@@ -76,21 +87,20 @@ export class ActivationQueue {
     const {preset,...result}=updated;
     return result;
   }
-  private commit(jobs:StoredJob[],events:Array<[string,string]>=[],write?:()=>void){
+  private commit(jobs:StoredJob[],events:ActivationEventRef[]=[],write?:()=>void){
     const retained=new Set(jobs.filter(j=>!activationPending(j)).sort((a,b)=>Date.parse(a.finishedAt??a.createdAt)-Date.parse(b.finishedAt??b.createdAt)).slice(-50).map(j=>j.id));
     const next=jobs.filter(j=>activationPending(j)||retained.has(j.id));
     this.store.transaction(()=>{
       this.store.set('activation-queue',next);
-      for(const [presetId,kind] of events){
-        const related=next.find(job=>job.presetId===presetId);
-        this.store.event(presetId,kind,related?{activationId:related.id}:{});
+      for(const event of events){
+        this.store.event(event.presetId,event.kind,{activationId:event.activationId});
       }
       write?.();
     });
     this.jobs=next;
   }
   private update(job:StoredJob,kind?:string){
-    this.commit(this.jobs.map(current=>current.id===job.id?job:current),kind?[[job.presetId,kind]]:[]);
+    this.commit(this.jobs.map(current=>current.id===job.id?job:current),kind?[{presetId:job.presetId,activationId:job.id,kind}]:[]);
   }
   private pauseAfterStorageFailure(error:unknown){
     this.storageFault=true;
@@ -98,7 +108,7 @@ export class ActivationQueue {
     diagnostics.log('error','ACTIVATION_QUEUE_STORAGE_ERROR',{},error);
   }
   private kick(){
-    if(!this.enabled)return;
+    if(!this.enabled||!this.admitting)return;
     try{
       this.processScheduled();
       void this.process();
@@ -107,32 +117,38 @@ export class ActivationQueue {
   }
   private due(job:StoredJob){return job.preset.config.scheduledLocal?Date.parse(chileToUtc(job.preset.config.scheduledLocal)):undefined;}
   private processScheduled(){
-    if(!this.enabled)return;
+    if(!this.enabled||!this.admitting)return;
     this.expireQueued();
     for(const job of this.jobs.filter(j=>j.status==='queued'&&j.preset.config.scheduledLocal&&(!j.retryAt||Date.now()>=Date.parse(j.retryAt)))){
+      if(!this.admitting)break;
       const running:StoredJob={...job,status:'running'};
       this.update(running);
       void this.runJob(running).catch(error=>this.pauseAfterStorageFailure(error));
     }
   }
   private armWake(){
-    if(this.wake)clearTimeout(this.wake);
+    if(this.wake){clearTimeout(this.wake);this.wake=undefined;}
+    if(!this.enabled||!this.admitting)return;
     const next=this.jobs.filter(j=>j.status==='queued').flatMap(j=>[j.retryAt,j.startDeadlineAt].filter((time):time is string=>!!time).map(time=>Date.parse(time)));
-    if(this.enabled&&next.length)this.wake=setTimeout(()=>this.kick(),Math.max(100,Math.min(...next)-Date.now()));
+    if(next.length)this.wake=setTimeout(()=>this.kick(),Math.max(100,Math.min(...next)-Date.now()));
   }
   private expired(job:StoredJob):StoredJob{
     return {...job,status:'expired',finishedAt:new Date().toISOString(),retryAt:undefined,error:new ActivationDeadlineError().message};
   }
   private expireQueued(){
-    const events:Array<[string,string]>=[];
+    const events:ActivationEventRef[]=[];
     const next=this.jobs.map(job=>{
       if(job.status!=='queued'||!job.startDeadlineAt||Date.now()<Date.parse(job.startDeadlineAt)||this.store.hasBot(job.id))return job;
-      events.push([job.presetId,'PRESET_RETRY_DEADLINE_EXPIRED']);
+      events.push({presetId:job.presetId,activationId:job.id,kind:'PRESET_RETRY_DEADLINE_EXPIRED'});
       return this.expired(job);
     });
     if(events.length)this.commit(next,events);
   }
-  private async runJob(running:StoredJob){
+  private runJob(running:StoredJob):Promise<void>{
+    const work=()=>this.runJobWork(running);
+    return this.lifecycle?this.lifecycle.runTracked(work):work();
+  }
+  private async runJobWork(running:StoredJob){
     const job={...running},started=Date.now();
     let due:number|undefined;
     let event:string;
@@ -152,7 +168,16 @@ export class ActivationQueue {
         job.status='completed';job.error=undefined;job.retryAt=undefined;
         event='PRESET_QUEUED_ACTIVATION_COMPLETED';
       }
-    }catch(e){diagnostics.log('error','ACTIVATION_ERROR',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,operationId:undefined,phase:'activation',jobId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,retryCount:job.retryCount,durationMs:Date.now()-started,nextCheckAt:job.retryAt},e);
+    }catch(e){
+      if(isServiceDrainingError(e)){
+        const deferred:StoredJob={...job,status:'queued'};
+        try{
+          if(this.jobs.find(current=>current.id===job.id)?.status==='running')this.update(deferred);
+        }catch(error){this.pauseAfterStorageFailure(error);return;}
+        diagnostics.log('info','ACTIVATION_DEFERRED',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,phase:'activation',status:'queued'});
+        return;
+      }
+      diagnostics.log('error','ACTIVATION_ERROR',{eventAt:new Date().toISOString(),activationId:job.id,executionId:job.id,operationId:undefined,phase:'activation',jobId:job.id,presetId:job.presetId,environment:job.environment,symbol:job.symbol,retryCount:job.retryCount,durationMs:Date.now()-started,nextCheckAt:job.retryAt},e);
       if(!this.store.hasBot(job.id)&&(e instanceof ActivationDeadlineError||job.startDeadlineAt&&Date.now()>=Date.parse(job.startDeadlineAt))){
         Object.assign(job,this.expired(job));
         event='PRESET_RETRY_DEADLINE_EXPIRED';
@@ -173,9 +198,9 @@ export class ActivationQueue {
     this.armWake();
   }
   private async process(){
-    if(!this.enabled||this.processing)return;this.processing=true;
+    if(!this.enabled||this.processing||!this.admitting)return;this.processing=true;
     try{
-      while(this.enabled){
+      while(this.enabled&&this.admitting){
         this.expireQueued();
         const job=this.jobs.find(j=>j.status==='queued'&&!j.preset.config.scheduledLocal&&(!j.retryAt||Date.now()>=Date.parse(j.retryAt)));if(!job)break;
         const running:StoredJob={...job,status:'running'};

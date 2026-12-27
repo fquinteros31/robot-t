@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
+import { chromium } from '@playwright/test';
 
 const MIME={
   '.html':'text/html; charset=utf-8',
@@ -45,6 +46,47 @@ export async function startQaStaticServer(distDir=resolve(process.env.QA_DIST??'
     url,
     close:()=>new Promise(ok=>server.close(()=>ok())),
   };
+}
+
+// B14.2: every isolated script launches the browser the same configurable way.
+export function qaBrowserChannel(){
+  return process.env.SPOT_QA_BROWSER??'chrome';
+}
+
+export async function launchQaBrowser(){
+  return chromium.launch({channel:qaBrowserChannel(),headless:true});
+}
+
+// B14.2: reject every request that leaves the ephemeral loopback origin. Fonts CSS is
+// answered with an empty synthetic stylesheet when listed in allowHosts, never fetched.
+export async function installQaExternalGuard(target,serverUrl,rejected=[],{allowHosts=[]}={}){
+  const origin=new URL(serverUrl).origin;
+  await target.route('**/*',async route=>{
+    const url=new URL(route.request().url());
+    if(url.origin===origin){await route.continue();return;}
+    if(allowHosts.includes(url.hostname)){await route.fulfill({status:200,contentType:'text/css',body:''});return;}
+    rejected.push(`${route.request().method()} ${url.origin}${url.pathname}`);
+    await route.abort();
+  });
+}
+
+// B14.4: on failure keep step, test route and a synthetic screenshot under .logs/qa-failures/.
+// Only the pathname is recorded: no query, account data or page content leaves the QA folder.
+export async function captureQaFailure(page,{script,step='main',error}={}){
+  const directory=resolve('.logs/qa-failures');
+  await mkdir(directory,{recursive:true});
+  const stamp=new Date().toISOString().replace(/[:.]/g,'-');
+  const base=String(script??'qa').replace(/\.mjs$/,'');
+  let screenshot=null,routePath=null;
+  try{routePath=page?new URL(page.url()).pathname:null;}catch{routePath=null;}
+  if(page){
+    screenshot=join(directory,`${base}-${stamp}.png`);
+    try{await page.screenshot({path:screenshot,fullPage:true});}catch{screenshot=null;}
+  }
+  const metadata={script:`scripts/${script}`,step,routePath,error:String(error?.message??error??'').slice(0,500),at:new Date().toISOString(),screenshot};
+  const metadataPath=join(directory,`${base}-${stamp}.json`);
+  await writeFile(metadataPath,JSON.stringify(metadata,null,2),'utf8');
+  return {...metadata,metadataPath};
 }
 
 export function baseDashboard(overrides={}){

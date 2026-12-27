@@ -1,0 +1,50 @@
+import Decimal from 'decimal.js';
+import type { Bot } from '../shared/types';
+import { purchasePnlPercent } from '../shared/manual-stop';
+import { nextProtectionTier, trailingFloor } from '../shared/stop-protection';
+
+const working=(status?:string)=>status==='NEW'||status==='PARTIALLY_FILLED';
+const priceText=(raw:string|number)=>{try{return new Decimal(raw).toString();}catch{return String(raw);}};
+const signedPercent=(raw:string)=>{const value=new Decimal(raw);return `${value.gt(0)?'+':''}${value.toFixed(2)}%`;};
+function safePnlPercent(average:string,level:string){
+  try{return signedPercent(purchasePnlPercent(average,level));}catch{return undefined;}
+}
+
+// B13 follow-up: Telegram alerts include the protection the position currently has
+// (stop loss or trailing stop, with its percentage since the purchase) and the tier
+// state: current tier plus the next tier and the rise needed to reach it.
+export function telegramProtectionLines(bot:Bot):string[]{
+  const lines:string[]=[];
+  const state=bot.stopProtection;
+  const order=bot.exitOrder;
+  const activeOrder=order&&working(order.status)?order:undefined;
+  const stopPrice=activeOrder?.stopPrice??(bot.status==='EXIT_CREATING'?bot.exitParams?.stopPrice:bot.status==='COMPLETED'?order?.stopPrice:undefined);
+  const trailingRaw=activeOrder?.trailingDelta??(bot.status==='EXIT_CREATING'?bot.exitParams?.trailingDelta:bot.status==='COMPLETED'?order?.trailingDelta:undefined);
+  const average=bot.averageBuyPrice;
+  if(average&&Number(average)>0){
+    if(trailingRaw!==undefined&&Number(trailingRaw)>0){
+      const trailing=new Decimal(trailingRaw).div(100);
+      const activeTrailing=(activeOrder?.trailingTime??-1)>=0&&!!state?.high;
+      const high=activeTrailing?state!.high:state?.high??state?.peakPrice??bot.price;
+      const level=high&&Number(high)>0?trailingFloor(high,trailing.toNumber()).toFixed():undefined;
+      const change=level?safePnlPercent(average,level):undefined;
+      lines.push(`Trailing stop: ${trailing.toFixed(2)}%${level?` · nivel ${priceText(level)} USDT${change?` (${change} desde la compra)`:''}${activeTrailing?'':' · estimado'}`:''}`);
+    }else if(stopPrice&&Number(stopPrice)>0){
+      const change=safePnlPercent(average,stopPrice);
+      lines.push(`Stop loss: ${priceText(stopPrice)} USDT${change?` (${change} desde la compra)`:''}`);
+    }
+  }
+  const tiers=bot.config.stopProtection?.tiers;
+  if(tiers?.some(Boolean)){
+    const total=tiers.filter(Boolean).length;
+    const applied=state?.applied??-1,reached=state?.reached??-1;
+    lines.push(`Tramo actual: ${applied>=0?`${applied+1} de ${total}`:`inicial (0 de ${total})`}`);
+    if(reached>applied)lines.push(`Tramo alcanzado: ${reached+1} de ${total} (aplicación pendiente)`);
+    const next=nextProtectionTier(bot);
+    if(next){
+      const detail=next.tier.mode==='stop'?` · stop fijo +${next.tier.gain}%`:next.tier.mode==='trailing'?` · trailing ${next.tier.percent}%`:' · venta a mercado';
+      lines.push(`Próximo tramo: ${next.index+1} de ${total} cuando suba +${next.tier.rise}% desde la compra${detail}`);
+    }
+  }
+  return lines;
+}

@@ -4,6 +4,7 @@ import { api } from './api';
 import { CoinLink } from './CoinLink';
 import { displayNumber } from './format-number';
 import { NumericInput } from './NumericInput';
+import { startVisualPolling } from './visual-polling';
 
 const path='/stop-protection/activity';
 const accountNames={demo:'Prueba local',testnet:'Binance Testnet',real:'Binance Real'};
@@ -11,7 +12,7 @@ const timeFormat=new Intl.DateTimeFormat('es-CL',{dateStyle:'short',timeStyle:'m
 const priceFormat=new Intl.NumberFormat('es-CL',{maximumFractionDigits:12});
 const signed=(value:string,digits=0)=>(Number(value)>0?'+':'')+displayNumber(value,digits);
 
-export function useProtectionActivity(active:boolean,onMovements:(entries:ProtectionActivityEntry[])=>void){
+export function useProtectionActivity(active:boolean,onMovements:(entries:ProtectionActivityEntry[])=>void,keepWhenHidden=false){
   const [snapshot,setSnapshot]=useState<ProtectionActivitySnapshot>();
   const [error,setError]=useState('');
   const cursor=useRef<number|undefined>(undefined);
@@ -26,20 +27,19 @@ export function useProtectionActivity(active:boolean,onMovements:(entries:Protec
   useEffect(()=>{
     if(!active){cursor.current=undefined;return;}
     let alive=true,reading=false;
-    async function read(){
-      if(reading)return;
+    const stopPolling=startVisualPolling({intervalMs:2000,keepWhenHidden,run:async()=>{
+      if(reading)return true;
       reading=true;
       const revision=settingsRevision.current;
       try{
         const next=await api<ProtectionActivitySnapshot>(path);
         if(alive&&revision===settingsRevision.current)receive(next);
-      }catch(error){if(alive)setError((error as Error).message);}
+        return true;
+      }catch(error){if(alive)setError((error as Error).message);return false;}
       finally{reading=false;}
-    }
-    void read();
-    const timer=setInterval(()=>void read(),2000);
-    return()=>{alive=false;clearInterval(timer);};
-  },[active,receive]);
+    }});
+    return()=>{alive=false;stopPolling();};
+  },[active,receive,keepWhenHidden]);
   async function save(stepPercent:number){
     const next=await api<ProtectionActivitySnapshot>(path,{stepPercent},'PUT');
     settingsRevision.current++;

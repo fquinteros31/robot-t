@@ -13,7 +13,8 @@ import { withReadBudget } from './read-budget';
 import type { Vault } from './security';
 import type { Store } from './store';
 import type { UnprotectedSpotReader } from './unprotected-spot';
-import { TELEGRAM_SETTINGS_KEY, telegramTradeText, type TelegramTrades } from './telegram-trades';
+import { TELEGRAM_SETTINGS_KEY, telegramTradeText, type TelegramOutcomeInput, type TelegramTrades } from './telegram-trades';
+import { telegramProtectionLines } from './telegram-protection';
 
 const levelsKey = 'telegram-price-alert-levels';
 const minute = 60_000;
@@ -35,7 +36,7 @@ type Levels = { id: string; account: string; positions: Record<string, Level>;
   monitored?: Record<string, { at: number; tramos: boolean }> };
 type Position = { asset: string; cost: Decimal; value: Decimal; basis: string; tiers?: Record<string, number> };
 type CachedCost = { quantity: string; cost?: string; expires: number };
-type Tranche = { quantity: Decimal; cost: Decimal; tiers: Record<string, number>; price?: string; at: number };
+type Tranche = { quantity: Decimal; cost: Decimal; tiers: Record<string, number>; price?: string; at: number; members: Bot[] };
 
 export function crossedTelegramLevel(percent: Decimal, previous: number, step: number) {
   const units = percent.div(step);
@@ -51,10 +52,11 @@ function tranchePositions(bots: Bot[]) {
     const basis = openPositionBasis(bot);
     if (!basis) continue;
     const symbol = bot.config.symbol;
-    const row = positions.get(symbol) ?? { quantity: new Decimal(0), cost: new Decimal(0), tiers: {}, at: 0 };
+    const row = positions.get(symbol) ?? { quantity: new Decimal(0), cost: new Decimal(0), tiers: {}, at: 0, members: [] };
     row.quantity = row.quantity.add(basis.quantity);
     row.cost = row.cost.add(basis.cost);
     row.tiers[bot.id] = (bot.stopProtection?.applied ?? -1) + 1;
+    if (!row.members.includes(bot)) row.members.push(bot);
     const at = Date.parse(bot.priceUpdatedAt ?? '');
     if (bot.price && !bot.priceError && at >= row.at) {
       row.price = bot.price;
@@ -70,7 +72,7 @@ function signed(value: Decimal, places: number) {
   return value.gt(0) ? '+' + formatted : formatted;
 }
 
-function alertText(position: Position, pnl: Decimal, percent: Decimal, tierChanges: string[], level?: Decimal, rising = false) {
+function alertText(position: Position, pnl: Decimal, percent: Decimal, tierChanges: string[], level?: Decimal, rising = false, protection: string[] = []) {
   return [
     level === undefined ? `${position.asset} · Cambio de tramo confirmado`
       : `${position.asset} · ${rising ? '↑ Subió' : '↓ Bajó'} al nivel ${signed(level, 2)}%`,
@@ -79,11 +81,12 @@ function alertText(position: Position, pnl: Decimal, percent: Decimal, tierChang
     `Invertido: ${position.cost.toFixed(2)} USDT`,
     `Valor actual: ${position.value.toFixed(2)} USDT`,
     `P/L: ${signed(percent, 2)}% (${signed(pnl, 2)} USDT)`,
+    ...protection,
   ].join('\n');
 }
 
 class TelegramDeliveryError extends Error {
-  constructor(readonly uncertain: boolean, readonly retryAfterMs = 60_000) {
+  constructor(readonly uncertain: boolean, readonly retryAfterMs = 60_000, readonly code: 'unconfirmed' | 'rejected' | 'rate-limited' = 'rejected') {
     super(uncertain
       ? 'Telegram no confirmó el envío. Revisa el chat antes de volver a enviar.'
       : 'Telegram rechazó el mensaje. Revisa el token, el Chat ID y el acceso del bot al chat.');
@@ -99,18 +102,18 @@ async function sendTelegram(request: typeof fetch, destination: Destination, tex
       redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
-    if (response.status >= 500) throw new TelegramDeliveryError(true);
-    if (!response.ok && response.status !== 429) throw new TelegramDeliveryError(false);
+    if (response.status >= 500) throw new TelegramDeliveryError(true, 60_000, 'unconfirmed');
+    if (!response.ok && response.status !== 429) throw new TelegramDeliveryError(false, 60_000, 'rejected');
     const result = await response.json() as { ok?: boolean; parameters?: { retry_after?: number } };
     if (response.ok && result?.ok === true) return;
     if (response.status === 429 || result?.ok === false) {
       const seconds = result?.parameters?.retry_after;
-      throw new TelegramDeliveryError(false, typeof seconds === 'number' ? Math.max(60, seconds) * 1_000 : undefined);
+      throw new TelegramDeliveryError(false, typeof seconds === 'number' ? Math.max(60, seconds) * 1_000 : 60_000, response.status === 429 ? 'rate-limited' : 'rejected');
     }
-    throw new TelegramDeliveryError(true);
+    throw new TelegramDeliveryError(true, 60_000, 'unconfirmed');
   } catch (error) {
     // Transport errors can contain the request URL, including the bot token.
-    throw error instanceof TelegramDeliveryError ? error : new TelegramDeliveryError(true);
+    throw error instanceof TelegramDeliveryError ? error : new TelegramDeliveryError(true, 60_000, 'unconfirmed');
   }
 }
 
@@ -120,7 +123,7 @@ export class TelegramAlerts {
   private retryAt = 0;
 
   constructor(
-    private store: Pick<Store, 'get' | 'set' | 'liveBots'> & { telegramTrades: Pick<TelegramTrades, 'pending' | 'finish'> },
+    private store: Pick<Store, 'get' | 'set' | 'liveBots' | 'remove'> & { telegramTrades: Pick<TelegramTrades, 'pending' | 'finish' | 'finishWithOutcome' | 'recordOutcome' | 'report'> },
     private vault: Pick<Vault, 'encryptText' | 'decryptText'>,
     private gateway: () => Gateway | undefined,
     private allowed: () => boolean,
@@ -144,8 +147,13 @@ export class TelegramAlerts {
       try { chatId = this.destination(saved).chatId; }
       catch (failure) { error = (failure as Error).message; }
     }
+    // Delivery outcomes are scoped to the current real-account profile: without a
+    // gateway there is no scope to read, and another profile's results are not exposed.
+    const gateway = this.gateway();
+    const scope = gateway ? gateway.manualPnlScope ?? 'real' : undefined;
     return { stepPercent: saved?.stepPercent ?? DEFAULT_TELEGRAM_STEP,
-      configured: !!chatId, chatId, error };
+      configured: !!chatId, chatId, error,
+      delivery: scope ? this.store.telegramTrades.report(scope) : undefined };
   }
 
   save(input: SettingsInput) {
@@ -169,13 +177,32 @@ export class TelegramAlerts {
     return this.settings();
   }
 
+  // Removes the stored bot token and chat so a new configuration can be entered.
+  remove() {
+    this.store.remove(TELEGRAM_SETTINGS_KEY);
+    this.store.remove(levelsKey);
+    this.error = undefined;
+    this.retryAt = 0;
+    this.costs = new WeakMap();
+    return this.settings();
+  }
+
   async test(input: Partial<Destination> = {}) {
     const saved = this.saved();
     const previous = saved && (!input.token || !input.chatId) ? this.destination(saved) : undefined;
     const token = input.token ?? previous?.token;
     const chatId = input.chatId ?? previous?.chatId;
     if (!token || !chatId) throw new Error('Introduce el token y el Chat ID para enviar la prueba.');
-    await sendTelegram(this.request, { token, chatId }, 'Telegram conectado con robot-t. Este es un mensaje de prueba.');
+    const scope = this.gateway()?.manualPnlScope ?? 'real';
+    try {
+      await sendTelegram(this.request, { token, chatId }, 'Telegram conectado con robot-t. Este es un mensaje de prueba.');
+    } catch (error) {
+      if (error instanceof TelegramDeliveryError) {
+        this.store.telegramTrades.recordOutcome({ scope, kind: 'test', status: error.uncertain ? 'uncertain' : 'temporary-error', reason: error.code, at: this.now(), data: {} });
+      }
+      throw error;
+    }
+    this.store.telegramTrades.recordOutcome({ scope, kind: 'test', status: 'confirmed', reason: 'ok', at: this.now(), data: {} });
     return { ok: true };
   }
 
@@ -219,19 +246,28 @@ export class TelegramAlerts {
       }
       this.store.set(levelsKey, state);
 
-      const deliver = async (text: string, commit: () => void) => {
+      // The outcome is written together with the local transition inside commit (after the
+      // wait, and only if the configuration is still the one that sent the message).
+      // Uncertain deliveries commit their transition so they are never resent, but the
+      // stored outcome stays 'uncertain', distinct from 'confirmed'. Rejected deliveries
+      // record a temporary error and commit nothing, so a later tick retries them.
+      const deliver = async (text: string, commit: (outcome: TelegramOutcomeInput) => void,
+        base: { kind: TelegramOutcomeInput['kind']; data: Record<string, unknown> }) => {
         if (!current()) return false;
+        const outcome = (status: TelegramOutcomeInput['status'], reason: string): TelegramOutcomeInput =>
+          ({ scope: accountId, kind: base.kind, status, reason, at: this.now(), data: base.data });
         try { await sendTelegram(this.request, destination, text); }
         catch (error) {
           if (!sameConfig()) return false;
           if (!(error instanceof TelegramDeliveryError)) throw error;
           this.error = error.message;
           this.retryAt = this.now() + error.retryAfterMs;
-          if (error.uncertain) commit();
+          if (error.uncertain) commit(outcome('uncertain', error.code));
+          else this.store.telegramTrades.recordOutcome(outcome('temporary-error', error.code));
           return false;
         }
         if (!sameConfig()) return false;
-        commit();
+        commit(outcome('confirmed', 'ok'));
         return true;
       };
       // Use the recently watched set for a full sale, even after the asset leaves the wallet.
@@ -241,11 +277,13 @@ export class TelegramAlerts {
         const watched = monitored[trade.symbol];
         const tramosSource = trade.tramos || watched?.tramos;
         if (!watched && !(trade.tramos && new Decimal(trade.amount).gt(MIN_TELEGRAM_POSITION_USDT))) {
-          if (now - trade.at > 15 * minute) this.store.telegramTrades.finish(trade.id);
+          if (now - trade.at > 15 * minute) {
+            this.store.telegramTrades.finishWithOutcome(trade.id, { scope: accountId, kind: 'trade', status: 'skipped', reason: 'not-monitored', at: now, data: { symbol: trade.symbol, side: trade.side, orderId: trade.orderId } });
+          }
           continue;
         }
         const text = await telegramTradeText(gateway, trade, !!tramosSource);
-        if (!await deliver(text, () => this.store.telegramTrades.finish(trade.id))) return;
+        if (!await deliver(text, o => this.store.telegramTrades.finishWithOutcome(trade.id, o), { kind: 'trade', data: { symbol: trade.symbol, side: trade.side, orderId: trade.orderId } })) return;
         delivered++;
       }
       // Give new or stale histories a turn even if several other assets keep failing.
@@ -296,12 +334,14 @@ export class TelegramAlerts {
           }
           continue;
         }
+        const protection = tier ? tier.members.flatMap(member => telegramProtectionLines(member)) : [];
         const text = alertText(position, pnl, percent, tierChanges,
-          moved ? new Decimal(index).mul(saved.stepPercent) : undefined, index > previous);
-        if (!await deliver(text, () => {
+          moved ? new Decimal(index).mul(saved.stepPercent) : undefined, index > previous, protection);
+        if (!await deliver(text, o => {
+          this.store.telegramTrades.recordOutcome(o);
           state.positions[symbol] = checkpoint;
           this.store.set(levelsKey, state);
-        })) return;
+        }, { kind: 'level', data: { symbol, class: moved ? 'level' : 'tier' } })) return;
       }
     } catch {
       if (current()) this.error = 'No se pudieron comprobar las posiciones para las alertas de Telegram.';

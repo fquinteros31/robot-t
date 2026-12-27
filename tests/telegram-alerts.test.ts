@@ -6,8 +6,9 @@ import type { Gateway } from '../server/binance';
 import { crossedTelegramLevel, TelegramAlerts, telegramSettingsSchema } from '../server/telegram-alerts';
 import { localApi } from './helpers/local-api';
 import { Store } from '../server/store';
-import { TELEGRAM_SETTINGS_KEY, telegramTradeText } from '../server/telegram-trades';
+import { TelegramTrades, TELEGRAM_SETTINGS_KEY, telegramTradeText } from '../server/telegram-trades';
 import type { Order } from '../shared/types';
+import type { TelegramAlertOutcomeKind, TelegramAlertOutcomeStatus } from '../shared/telegram-alerts';
 
 const botToken = '123456789:' + 'x'.repeat(35);
 const input = telegramSettingsSchema.parse({ stepPercent: 3, chatId: '-1001234', token: botToken });
@@ -30,15 +31,35 @@ function setup() {
   let wallet = '1';
   let allowed = true;
   let now = 0;
-  let delivery: 'ok' | 'uncertain' | 'rejected' = 'ok';
+  let delivery: 'ok' | 'uncertain' | 'rejected' | 'rate-limited' | 'change-config' = 'ok';
+  let duringRequest: (() => void) | undefined;
+  const outcomes: Array<{ scope: string; kind: string; status: string; reason: string; at: number; data: Record<string, unknown> }> = [];
   const position = structuredClone(tier);
+  const recordOutcome = (outcome: typeof outcomes[number]) => {
+    outcomes.push(outcome);
+    const scoped = outcomes.filter(row => row.scope === outcome.scope);
+    if (scoped.length > 200) outcomes.splice(outcomes.indexOf(scoped[0]), scoped.length - 200);
+  };
   const store = {
     get: <T>(key: string) => structuredClone(rows.get(key)) as T | undefined,
     set: (key: string, value: unknown) => { rows.set(key, structuredClone(value)); },
+    remove: (key: string) => { rows.delete(key); },
     liveBots: () => wallet === '0' ? [] : [{...position,price,priceUpdatedAt:new Date(now).toISOString()}],
     telegramTrades: {
       pending: () => [...pending],
       finish: (id: number) => { pending.splice(pending.findIndex(row => row.id === id), 1); },
+      finishWithOutcome: (id: number, outcome: typeof outcomes[number]) => {
+        pending.splice(pending.findIndex(row => row.id === id), 1);
+        recordOutcome(outcome);
+      },
+      recordOutcome,
+      report: (scope: string) => {
+        const counts = { confirmed: 0, uncertain: 0, skipped: 0, 'temporary-error': 0 } as Record<string, number>;
+        const scoped = outcomes.filter(row => row.scope === scope);
+        for (const row of scoped) counts[row.status] = (counts[row.status] ?? 0) + 1;
+        const last = scoped.at(-1);
+        return { counts, total: scoped.length, oldestAt: scoped[0]?.at, last: last ? { kind: last.kind as TelegramAlertOutcomeKind, status: last.status as TelegramAlertOutcomeStatus, at: last.at, reason: last.reason } : undefined };
+      },
     },
   };
   const vault = {
@@ -63,9 +84,11 @@ function setup() {
     assert.equal(options?.redirect, 'error');
     if (delivery === 'uncertain') throw new Error(`Transport failed: ${url}`);
     if (delivery === 'rejected') return Response.json({ ok: false }, { status: 403 });
+    if (delivery === 'rate-limited') return Response.json({ ok: false, parameters: { retry_after: 120 } }, { status: 429 });
     const body = JSON.parse(String(options?.body));
-    assert.equal(body.chat_id, input.chatId);
+    assert.ok([input.chatId, '-1009999'].includes(body.chat_id), `unexpected chat ${body.chat_id}`);
     messages.push(body.text);
+    if (delivery === 'change-config') { const hook = duringRequest; duringRequest = undefined; hook?.(); }
     return Response.json({ ok: true });
   };
   let includeEth = true;
@@ -77,8 +100,11 @@ function setup() {
   };
   const create = () => new TelegramAlerts(store, vault, () => gateway, () => allowed, request, unprotected, () => now);
   const alerts = create();
-  return { rows, messages, history, pending, alerts, create, removeEth: () => { includeEth = false; },
+  return { rows, messages, history, pending, outcomes, alerts, create, removeEth: () => { includeEth = false; },
+    setDuringRequest: (hook: () => void) => { duringRequest = hook; },
+    setScope: (value: string) => { (gateway as { manualPnlScope: string }).manualPnlScope = value; },
     setPrice: (value: string) => { price = value; },
+    setBot: (changes: Record<string, unknown>) => { Object.assign(position, changes); },
     setWallet: (value: string) => { wallet = value; },
     setTier: (reached: number, applied: number) => { position.stopProtection = { reached, applied, fallback: false }; },
     setAllowed: (value: boolean) => { allowed = value; },
@@ -123,6 +149,71 @@ test('Telegram uses the remainder in Tramos first and falls back to reconciled S
   await f.alerts.tick();
   assert.match(f.messages.at(-1)!, /ETH.*-9\.00%/);
   assert.equal(f.messages.length, 7);
+});
+
+test('Telegram alerts include current stop percentage from purchase and the next tier target', async () => {
+  const f = setup();
+  f.setBot({
+    averageBuyPrice: '100',
+    config: { symbol: 'BTCUSDT', stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 2, mode: 'stop', gain: 1 }, { rise: 5, mode: 'stop', gain: 2 }] } },
+    exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', stopPrice: '99' },
+    stopProtection: { reached: 0, applied: 0, fallback: false },
+  });
+  f.alerts.save(input);
+  f.setPrice('107');
+  await f.alerts.tick();
+  const btc = f.messages.find(message => message.startsWith('BTC'))!;
+  assert.match(btc, /Stop loss: 99 USDT \(-1\.00% desde la compra\)/);
+  assert.match(btc, /Tramo actual: 1 de 2/);
+  assert.match(btc, /Próximo tramo: 2 de 2 cuando suba \+5% desde la compra · stop fijo \+2%/);
+  const eth = f.messages.find(message => message.startsWith('ETH'))!;
+  assert.doesNotMatch(eth, /Stop loss|Trailing stop|Tramo actual|Próximo tramo/);
+});
+
+test('Telegram alerts describe a trailing stop with its level and percentage since the purchase', async () => {
+  const f = setup();
+  f.setBot({
+    averageBuyPrice: '100',
+    config: { symbol: 'BTCUSDT', stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 2, mode: 'stop', gain: 1 }, { rise: 5, mode: 'trailing', percent: 2 }] } },
+    exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', trailingDelta: 100, trailingTime: 0 },
+    stopProtection: { reached: 0, applied: 0, fallback: false, high: '110' },
+  });
+  f.alerts.save(input);
+  f.setPrice('107');
+  await f.alerts.tick();
+  const btc = f.messages.find(message => message.startsWith('BTC'))!;
+  assert.match(btc, /Trailing stop: 1\.00% · nivel 108\.9 USDT \(\+8\.90% desde la compra\)/);
+  assert.match(btc, /Próximo tramo: 2 de 2 cuando suba \+5% desde la compra · trailing 2%/);
+  // Without an active trailing high, the level is shown as an estimate.
+  f.setBot({ stopProtection: { reached: 0, applied: 0, fallback: false, high: '110' }, exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', trailingDelta: 150, trailingTime: -1 } });
+  f.setPrice('110');
+  await f.alerts.tick();
+  const estimated = f.messages.filter(message => message.startsWith('BTC')).at(-1)!;
+  assert.match(estimated, /Trailing stop: 1\.50% · nivel 108\.35 USDT \(\+8\.35% desde la compra\) · estimado/);
+});
+
+test('trade notices carry the stop and tier snapshot captured from the bot', async () => {
+  const store = new Store(':memory:');
+  const now = Date.now();
+  store.set(TELEGRAM_SETTINGS_KEY, {});
+  const order = { symbol: 'ETHUSDT', orderId: 10, side: 'SELL', executedQty: '1', cummulativeQuoteQty: '110', updateTime: now } as Order;
+  const bot = {
+    id: 'b1', environment: 'real', status: 'COMPLETED', averageBuyPrice: '100',
+    config: { symbol: 'ETHUSDT', stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 3, mode: 'stop', gain: 1 }, { rise: 6, mode: 'stop', gain: 2 }] } },
+    exitOrder: { symbol: 'ETHUSDT', orderId: 10, clientOrderId: 'x', side: 'SELL', type: 'STOP_LOSS', status: 'FILLED', origQty: '1', executedQty: '1', cummulativeQuoteQty: '110', stopPrice: '101' },
+    stopProtection: { reached: 1, applied: 1, fallback: false },
+    realizedPnl: '10', realizedPercent: '10', feesComplete: true,
+  } as unknown as Bot;
+  try {
+    store.telegramTrades.record('acct', order, bot);
+    const [notice] = store.telegramTrades.pending('acct', now);
+    const text = await telegramTradeText({ tradeHistory: async () => ({ complete: true, trades: [] }) }, notice, true);
+    assert.match(text, /Venta confirmada/);
+    assert.match(text, /P\/L: \+10\.00% \(\+10\.00 USDT\)/);
+    assert.match(text, /Stop loss: 101 USDT \(\+1\.00% desde la compra\)/);
+    assert.match(text, /Tramo actual: 2 de 2/);
+    assert.doesNotMatch(text, /Próximo tramo/);
+  } finally { store.close(); }
 });
 
 test('an eligible Spot buy and a full sale each produce one notification', async () => {
@@ -216,6 +307,145 @@ test('a confirmed tranche change alerts without a P/L crossing and combines simu
   assert.match(f.messages[2], /^ETH/);
 });
 
+test('delivery report distinguishes confirmed, rate-limited waits and uncertain without resend, scoped by profile', async () => {
+  const f = setup();
+  f.alerts.save(input);
+  f.setPrice('103');
+  await f.alerts.tick();
+  let delivery = f.alerts.settings().delivery!;
+  assert.equal(f.messages.length, 2);
+  assert.equal(delivery.counts.confirmed, 2);
+  assert.equal(delivery.last?.status, 'confirmed');
+  assert.equal(delivery.last?.kind, 'level');
+  assert.equal(delivery.last?.reason, 'ok');
+
+  // 429 with retry_after=120: one attempt, temporary-error, no retry inside the wait.
+  const limited = setup();
+  limited.alerts.save(input);
+  limited.setPrice('103');
+  limited.setDelivery('rate-limited');
+  await limited.alerts.tick();
+  delivery = limited.alerts.settings().delivery!;
+  assert.deepEqual(limited.messages, []);
+  assert.equal(delivery.last?.status, 'temporary-error');
+  assert.equal(delivery.last?.reason, 'rate-limited');
+  assert.equal(delivery.counts['temporary-error'], 1);
+  limited.advance(); // +61 s, still inside the 120 s wait
+  await limited.alerts.tick();
+  assert.equal(limited.alerts.settings().delivery!.counts['temporary-error'], 1);
+  limited.advance(); // +122 s total, wait elapsed
+  limited.setDelivery('ok');
+  await limited.alerts.tick();
+  delivery = limited.alerts.settings().delivery!;
+  assert.equal(limited.messages.length, 2);
+  assert.equal(delivery.counts.confirmed, 2);
+  assert.equal(delivery.counts['temporary-error'], 1);
+  assert.equal(delivery.last?.status, 'confirmed');
+
+  // Uncertain: sent but unconfirmed commits the checkpoint, is never resent, and
+  // stays distinguishable in a fresh instance over the same stored outcomes.
+  const uncertain = setup();
+  uncertain.alerts.save(input);
+  uncertain.setPrice('103');
+  uncertain.setDelivery('uncertain');
+  await uncertain.alerts.tick();
+  delivery = uncertain.alerts.settings().delivery!;
+  assert.deepEqual(uncertain.messages, []);
+  assert.equal(delivery.last?.status, 'uncertain');
+  assert.equal(delivery.last?.reason, 'unconfirmed');
+  uncertain.advance();
+  uncertain.setDelivery('ok');
+  await uncertain.alerts.tick();
+  assert.equal(uncertain.messages.length, 1, 'only the next asset is delivered; the uncertain one is not resent');
+  assert.match(uncertain.messages[0], /^ETH/);
+  delivery = uncertain.create().settings().delivery!;
+  assert.equal(delivery.counts.uncertain, 1);
+  assert.equal(delivery.counts.confirmed, 1);
+
+  // Changing the account profile must not expose the previous profile's results.
+  uncertain.setScope('other-wallet');
+  assert.equal(uncertain.alerts.settings().delivery!.total, 0);
+  uncertain.setScope('test-wallet');
+  assert.equal(uncertain.alerts.settings().delivery!.total, 2);
+});
+
+test('rejected deliveries retry after the wait, unwatched trades are skipped, and a mid-send config change commits nothing', async () => {
+  const rejected = setup();
+  rejected.alerts.save(input);
+  rejected.setPrice('103');
+  rejected.setDelivery('rejected');
+  await rejected.alerts.tick();
+  assert.equal(rejected.alerts.settings().delivery!.last?.reason, 'rejected');
+  await rejected.alerts.tick(); // still inside the 60 s retry wait
+  assert.deepEqual(rejected.messages, []);
+  assert.equal(rejected.alerts.settings().delivery!.counts['temporary-error'], 1);
+  rejected.advance();
+  rejected.setDelivery('ok');
+  await rejected.alerts.tick();
+  assert.equal(rejected.messages.length, 2);
+
+  const skipped = setup();
+  skipped.alerts.save(input);
+  skipped.pending.push({ id: 9, at: 0, symbol: 'XRPUSDT', orderId: 77, side: 'BUY', amount: '5' });
+  for (let i = 0; i < 16; i++) skipped.advance();
+  await skipped.alerts.tick();
+  assert.equal(skipped.pending.length, 0);
+  assert.deepEqual(skipped.messages, []);
+  const skippedDelivery = skipped.alerts.settings().delivery!;
+  assert.equal(skippedDelivery.last?.status, 'skipped');
+  assert.equal(skippedDelivery.last?.reason, 'not-monitored');
+  assert.equal(skippedDelivery.counts.skipped, 1);
+
+  const changed = setup();
+  changed.alerts.save(input);
+  changed.pending.push({ id: 1, at: 0, symbol: 'ETHUSDT', orderId: 10, side: 'BUY', amount: '100' });
+  changed.setDuringRequest(() => changed.alerts.save({ ...input, chatId: '-1009999' }));
+  changed.setDelivery('change-config');
+  await changed.alerts.tick();
+  assert.equal(changed.messages.length, 1, 'the message went to the previous destination');
+  assert.equal(changed.pending.length, 1, 'sameConfig changed during the wait: nothing is committed');
+  assert.equal(changed.alerts.settings().delivery!.total, 0, 'no outcome is written under a stale configuration');
+  changed.setDelivery('ok');
+  await changed.alerts.tick();
+  assert.equal(changed.messages.length, 2);
+  assert.equal(changed.pending.length, 0);
+  assert.equal(changed.alerts.settings().delivery!.last?.status, 'confirmed');
+});
+
+test('stored outcomes survive a restart, legacy finished trades stay unclassified, and retention is bounded per scope', () => {
+  const store = new Store(':memory:');
+  try {
+    store.set(TELEGRAM_SETTINGS_KEY, {});
+    const now = Date.now();
+    const order = { symbol: 'ETHUSDT', orderId: 41, side: 'SELL', executedQty: '1', cummulativeQuoteQty: '110', updateTime: now } as Order;
+    store.telegramTrades.record('scope-a', order);
+    const [legacy] = store.telegramTrades.pending('scope-a', now);
+    store.telegramTrades.finish(legacy.id); // legacy completion without outcome evidence
+    let report = new TelegramTrades(store.db).report('scope-a');
+    assert.equal(report.total, 0, 'legacy finished rows stay unclassified');
+    assert.equal(report.last, undefined);
+
+    const second = { ...order, orderId: 42 };
+    store.telegramTrades.record('scope-a', second);
+    const [uncertain] = store.telegramTrades.pending('scope-a', now);
+    store.telegramTrades.finishWithOutcome(uncertain.id, { scope: 'scope-a', kind: 'trade', status: 'uncertain', reason: 'unconfirmed', at: now, data: { symbol: 'ETHUSDT' } });
+    const restarted = new TelegramTrades(store.db);
+    report = restarted.report('scope-a');
+    assert.equal(report.counts.uncertain, 1);
+    assert.equal(report.last?.status, 'uncertain');
+    assert.equal(store.telegramTrades.pending('scope-a', now).length, 0, 'an uncertain outcome is not resent after restart');
+
+    restarted.recordOutcome({ scope: 'scope-b', kind: 'test', status: 'confirmed', reason: 'ok', at: now, data: {} });
+    assert.equal(restarted.report('scope-a').total, 1, 'another scope must not leak into this report');
+    assert.equal(restarted.report('scope-b').counts.confirmed, 1);
+
+    for (let i = 0; i < 205; i++) restarted.recordOutcome({ scope: 'scope-a', kind: 'test', status: 'confirmed', reason: 'ok', at: now + i, data: {} });
+    report = restarted.report('scope-a');
+    assert.equal(report.total, 200);
+    assert.equal(report.oldestAt, now + 5);
+  } finally { store.close(); }
+});
+
 test('Telegram settings require the local session and only the explicit test sends a message', async () => {
   const http = await localApi({
     telegramVault: {
@@ -244,5 +474,11 @@ test('Telegram settings require the local session and only the explicit test sen
     assert.equal(http.outbound.length, 1);
     assert.equal((await http.call(route + '/test', 'POST', {}, headers)).status, 200);
     assert.equal(http.outbound.length, 2);
+    const removed = await http.call(route, 'DELETE', undefined, headers);
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.configured, false);
+    assert.equal(removed.body.chatId, '');
+    assert.equal((await http.call(route, 'GET', undefined, headers)).body.configured, false);
+    assert.equal((await http.call(route + '/test', 'POST', {}, headers)).status, 422, 'after deleting there is no saved bot to test');
   } finally { await http.close(); }
 });

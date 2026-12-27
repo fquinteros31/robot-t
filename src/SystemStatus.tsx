@@ -18,9 +18,11 @@ type Status={
   server?:{responding:boolean;time:string};
   environments?:EnvironmentHealth[];
   storage:{
-    running:boolean;deferred:boolean;error?:string;count:number;
+    running:boolean;deferred:boolean;deferredAt?:string;deferredReason?:string;error?:string;count:number;
     databaseBytes:number;walBytes:number;freeBytes:number;
     last?:{time:number;auto:boolean};checkpoint?:{log:number;checkpointed:number};
+    verification?:{file:string;at:string;integrityOk:boolean;logicalOk:boolean;problems:Array<{code:string;message:string}>};
+    rehearsal?:{at?:string;ok?:boolean;code?:string;keyStatus?:string};
   };
 };
 const envName={real:'Real',testnet:'Testnet',demo:'Prueba local'};
@@ -115,9 +117,11 @@ export function SystemStatus(){
         <dl>{statusLabels().map((label,index)=>{const key=Object.keys(STATUS_LABELS).find(key=>STATUS_LABELS[key as keyof typeof STATUS_LABELS]===label) as keyof typeof STATUS_LABELS;const detail=OPERATIONAL_STATUS_DETAILS[label as keyof typeof OPERATIONAL_STATUS_DETAILS];return <div key={label}><dt>{index+1}. {label}</dt><dd>{detail.meaning} Acción válida: {detail.action}.</dd></div>;})}</dl>
       </section>
       <p>El servidor guarda una copia cada 24 horas en <code>data/backups</code> y conserva las tres últimas. Las copias manuales se conservan por separado. Para recuperar las credenciales necesitas la clave original del equipo.</p>
-      {storage.last&&<p>Última copia verificada ({storage.last.auto?'automática':'manual'}) · {date(storage.last.time)} (Chile · {ageLabel(storage.last.time)})</p>}
+      {storage.last&&<p>Última copia creada ({storage.last.auto?'automática':'manual'}) · {date(storage.last.time)} (Chile · {ageLabel(storage.last.time)})</p>}
+      {storage.verification?<p>Integridad comprobada: {storage.verification.integrityOk?'Sí':'No'} · Relaciones verificadas: {storage.verification.logicalOk?'Sí':'No'} · {dateValue(storage.verification.at)} (Chile){storage.verification.problems.length>0?` · Problemas: ${storage.verification.problems.map(problem=>problem.code).join(', ')}`:''}</p>:<p>Integridad comprobada: sin registro para la última copia</p>}
+      {storage.rehearsal?<p>Restauración ensayada: {storage.rehearsal.ok?'correcta':'con observaciones'}{storage.rehearsal.at?` · ${dateValue(storage.rehearsal.at)} (Chile)`:''}{storage.rehearsal.code?` · ${storage.rehearsal.code}`:''}{storage.rehearsal.keyStatus?` · Clave: ${storage.rehearsal.keyStatus}`:''}</p>:<p>Restauración ensayada: sin ensayo registrado</p>}
       {storage.error&&<p role="alert">{storage.error}<small>Entorno: {environmentLabel} · Par: sistema · Última comprobación: {date(Date.now())} (Chile) · Acción válida: revisar el respaldo antes de reintentar.</small></p>}
-      {storage.deferred&&<p>Respaldo aplazado por actividad prioritaria. Si era manual, vuelve a solicitarlo.</p>}
+      {storage.deferred&&<p>Respaldo aplazado{storage.deferredAt?` · ${dateValue(storage.deferredAt)} (Chile)`:''}{storage.deferredReason?` · Causa: ${storage.deferredReason}`:''}. Si era manual, vuelve a solicitarlo.</p>}
       <button type="button" className="button secondary" disabled={!!error||sending||storage.running||data.priority.paused} onClick={create}>{storage.running||sending?'Preparando respaldo…':'Crear respaldo ahora'}</button>
     </>}
     <button type="button" className="button secondary" onClick={()=>setRefresh(id=>id+1)}>Actualizar diagnóstico</button>

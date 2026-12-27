@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { demoSymbols } from '../server/demo.ts';
 
-const browser=await chromium.launch({channel:'chrome',headless:true});
+const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
 try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];
   page.setDefaultTimeout(10_000);page.on('pageerror',error=>errors.push(error.message));

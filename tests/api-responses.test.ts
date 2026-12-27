@@ -20,6 +20,23 @@ test('HTML service failures have a useful message instead of a JSON parser error
   try{await assert.rejects(api('/dashboard'),/respuesta inválida.*HTTP 502.*servidor/);assert.equal(requests,1);}finally{globalThis.fetch=original;}
 });
 
+test('API errors preserve the server conflict code, status and request ID after translation',async()=>{
+  const original=globalThis.fetch;let requests=0;
+  globalThis.fetch=async input=>{
+    if(String(input)==='/api/session')return Response.json({csrf:'valid'});
+    requests++;
+    return Response.json({code:'PRESET_CONFLICT',error:'La configuración del robot cambió mientras se editaba. Recarga el robot e inténtalo de nuevo.'},{status:409,headers:{'X-Request-Id':'req-conflict'}});
+  };
+  try{
+    await assert.rejects(api('/presets/x',{revision:0},'PUT'),(error:unknown)=>{
+      if(!(error instanceof Error))return false;
+      const coded=error as Error&{code?:string;status?:number;requestId?:string};
+      return coded.code==='PRESET_CONFLICT'&&coded.status===409&&coded.requestId==='req-conflict'&&/Recarga/.test(error.message);
+    });
+    assert.equal(requests,1,'a conflict is never retried automatically');
+  }finally{globalThis.fetch=original;}
+});
+
 test('lost or malformed mutation replies are never replayed and explain uncertain completion',async()=>{
   const original=globalThis.fetch;
   try{

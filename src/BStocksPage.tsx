@@ -7,6 +7,7 @@ import { MARKET_SESSION_CLOSE } from '../shared/market-session';
 import { classification, historyDistances, visibleRetracement } from '../shared/bstocks';
 import { CoinLink } from './CoinLink';
 import { displayNumber } from './format-number';
+import { startVisualPolling } from './visual-polling';
 
 type Data=BStocksSnapshot&{metrics:Record<string,BStockMetric>;paused:boolean;opening:string};
 type Filters={days:string;day:string;start:string;end:string;now:boolean;peakThreshold:string};
@@ -42,17 +43,16 @@ export function BStocksPage({presets,busy,onEdit,onCreate,onPlay}:{presets:Robot
     const params=new URLSearchParams({days,search});
     // A saved hour can fall in a daylight-saving transition on a different day.
     try{chileToUtc(from);if(to)chileToUtc(to);params.set('from',from);if(to)params.set('to',to);}catch{/* Load the listing without prices for this interval. */}
-    async function load(){
-      if(working)return;
+    const stopPolling=startVisualPolling({intervalMs:3000,initialDelayMs:200,run:async()=>{
+      if(working)return true;
       working=true;
       try{
         const result=await api<Data>('/bstocks?'+params);
-        if(alive){setLoaded({data:result,days,from,to});setError('');}
-      }catch(e){if(alive)setError((e as Error).message);}
+        if(alive){setLoaded({data:result,days,from,to});setError('');}return true;
+      }catch(e){if(alive)setError((e as Error).message);return false;}
       finally{working=false;}
-    }
-    const first=setTimeout(()=>void load(),200),timer=setInterval(()=>void load(),3000);
-    return()=>{alive=false;clearTimeout(first);clearInterval(timer);};
+    }});
+    return()=>{alive=false;stopPolling();};
   },[days,from,to,search]);
   function apply(){
     setFilterError('');

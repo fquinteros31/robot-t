@@ -44,7 +44,7 @@ import { requestErrorMessage } from '../shared/request-errors';
 import { validatePresetMarkets } from './preset-validation';
 import { SymbolReader, marketErrorStatus, type SymbolSnapshot } from './symbol-reader';
 import { BackgroundPausedError, maintenanceSafety, type BackgroundGate } from './trading-priority';
-import type { ServiceLifecycle } from './service-drain';
+import { ServiceDrainingError, type ServiceLifecycle } from './service-drain';
 import type { Backups } from './backups';
 import type { RuntimeHealth } from './runtime-health';
 import { coinProtectionKey, expandProtectionTiers, manualStopChangeSchema, STOP_PROFILES_KEY, stopProtectionProfileSchema, type StopProtectionProfile } from '../shared/stop-protection';
@@ -121,7 +121,7 @@ export function createApp({
   async function presetViews():Promise<RobotPresetView[]> {
     const now=new Date(),day=probabilitySession(now),openingTime=marketOpeningTime(),window=sessionWindow(now,openingTime);
     const probabilities=new Set<string>(),sessions=new Set<string>();
-    const views=presetStateViews(store,activationQueue.list()).map(fresh=>{
+    const views=presetStateViews(store,activationQueue.list(),undefined,environment=>runtime.profileFor(environment)).map(fresh=>{
       const {environment,config}=fresh,symbol=config.symbol;
       if(config.loop)return {...fresh,config:storedConfig(config)};
       const probabilityKey=`${symbol}:${day}`,sessionKey=`${environment}:${symbol}:${window.day}:${openingTime}`;
@@ -178,8 +178,14 @@ export function createApp({
     const recovered=store.findBot(requestId);if(recovered)return recovered;
     store.preset(preset.id); // A removed configuration cannot create an orphan run.
     return playPreset(preset,requestId,true,startDeadlineAt);
+  },lifecycle);
+  const afterSaleStarts=new AfterSaleStarts(store,activationQueue,(preset,source)=>runtime.get(preset.environment).watchManualSale({symbol:preset.config.symbol,buyOrderId:source.buyOrderId,existingExitId:source.exitOrderId,acceptExistingQuantity:source.acceptExistingQuantity}),lifecycle,environment=>runtime.profileFor(environment));
+  const admissionSubscription=lifecycle?.subscribe(state=>{
+    if(state!=='running')return;
+    activationQueue.resume();
+    afterSaleStarts.tick();
+    runtime.resumeAdmissions();
   });
-  const afterSaleStarts=new AfterSaleStarts(store,activationQueue,(preset,source)=>runtime.get(preset.environment).watchManualSale({symbol:preset.config.symbol,buyOrderId:source.buyOrderId,existingExitId:source.exitOrderId,acceptExistingQuantity:source.acceptExistingQuantity}));
   const waitsForSale=(preset:RobotPreset)=>!!(preset.afterSalePositionId||preset.afterSaleExternal);
   const app=express();app.disable('x-powered-by');
   app.use('/api',(req,res,next)=>{
@@ -207,7 +213,15 @@ export function createApp({
     res.setHeader('Cache-Control','no-store');
     if(req.path==='/session'&&req.method==='GET')return next();
     const isControlRoute=req.method==='POST'&&(req.path==='/service/drain'||req.path==='/service/resume'||req.path==='/service/shutdown');
-    if(isControlRoute&&lifecycle?.verifyToken(typeof req.headers['x-spot-control-token']==='string'?req.headers['x-spot-control-token']:undefined))return next();
+    if(isControlRoute){
+      if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
+      const token=typeof req.headers['x-spot-control-token']==='string'?req.headers['x-spot-control-token']:undefined;
+      if(!lifecycle.verifyToken(token)){
+        diagnostics.log('warn','CONTROL_TOKEN_REJECTED',{path:req.path,status:401});
+        return res.status(401).json({code:'INVALID_CONTROL_TOKEN',error:'Token de control local inválido o ausente.'});
+      }
+      return next();
+    }
     const cookie=req.headers.cookie?.split(';').map(v=>v.trim()).includes(`spot_session=${session}`);
     if(!cookie){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'missing-or-expired-cookie',status:401});return res.status(401).json({error:'La sesión local venció. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
     if(req.method!=='GET'&&req.headers['x-csrf-token']!==csrf){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'stale-csrf',status:403});return res.status(403).json({error:'La sesión local cambió. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
@@ -232,13 +246,12 @@ export function createApp({
     res.status(202).json({accepted:true});
   });
   const checkMaintenance=()=>maintenanceSafety(store.liveBots(),Date.now(),{
-    busy:runtime.priority().paused,
     runningJobs:activationQueue.list().filter(job=>job.status==='running').length,
     activeWork:lifecycle?.activeWork??0,
   });
   app.use('/api',(req,res,next)=>{
     if(!lifecycle||lifecycle.acceptingAdmissions)return next();
-    const admission=req.method==='POST'&&(req.path==='/activations'||req.path==='/activations/prepare'||req.path==='/presets/play-many'||req.path==='/bots'||/^\/presets\/[^/]+\/play$/.test(req.path));
+    const admission=req.method==='POST'&&(req.path==='/activations'||req.path==='/activations/prepare'||req.path==='/presets/play-many'||req.path==='/bots'||req.path==='/after-sale/prepare'||/^\/presets\/[^/]+\/play$/.test(req.path)||/^\/presets\/[^/]+\/after-sale$/.test(req.path));
     if(admission)return res.status(503).json({code:'SERVICE_DRAINING',error:'El servicio está en mantenimiento. Inténtalo de nuevo al terminar.'});
     next();
   });
@@ -250,14 +263,19 @@ export function createApp({
   });
   app.post('/api/service/resume',(_req,res)=>{
     if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
-    res.json(lifecycle.resume());
+    const result=lifecycle.resume();
+    res.status(result.accepted?200:409).json(result);
   });
   app.post('/api/service/shutdown',async(req,res)=>{
     if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
     const timeoutMs=z.object({timeoutMs:z.number().int().min(100).max(30_000).optional()}).strict().parse(req.body??{}).timeoutMs??5000;
-    const result=await lifecycle.drain(checkMaintenance,timeoutMs);
+    const drained=await lifecycle.drain(checkMaintenance,timeoutMs);
+    if(!drained.accepted)return res.status(409).json(drained);
+    const result=lifecycle.commitShutdown(checkMaintenance);
     if(!result.accepted)return res.status(409).json(result);
-    res.once('finish',()=>{if(onShutdown)void onShutdown();});
+    if(!result.duplicate){
+      res.once('finish',()=>{if(onShutdown)void onShutdown();});
+    }
     res.status(202).json(result);
   });
   app.get('/api/health',(_req,res)=>res.json({ok:true,environment:runtime.environment,priority:runtime.priority(),...(lifecycle?{instanceId:lifecycle.instanceId,state:lifecycle.state,readyToStop:lifecycle.state==='readyToStop'}:{}),...health.snapshot()}));
@@ -285,6 +303,7 @@ export function createApp({
   if(telegram){
     app.get('/api/settings/telegram',(_req,res)=>res.json(telegram.settings()));
     app.put('/api/settings/telegram',(req,res)=>res.json(telegram.save(telegramSettingsSchema.parse(req.body))));
+    app.delete('/api/settings/telegram',(_req,res)=>res.json(telegram.remove()));
     app.post('/api/settings/telegram/test',async(req,res)=>res.json(await telegram.test(telegramTestSchema.parse(req.body??{}))));
   }
   app.put('/api/settings/market-session',(req,res)=>{
@@ -312,14 +331,20 @@ export function createApp({
     store.set(STOP_PROFILES_KEY,profiles);
     res.json(profile);
   });
+  const currentActivityProfiles=()=>(['demo','testnet','real'] as const).map(environment=>runtime.profileFor(environment)).filter((profile):profile is string=>profile!==undefined);
   app.get('/api/stop-protection/positions',(_req,res)=>{
-    res.json(store.liveBots().filter(bot=>(!!bot.config.stopProtection||bot.manualSaleWatch)&&!!bot.buyCost));
+    res.json(store.liveBots().filter(bot=>(!!bot.config.stopProtection||bot.manualSaleWatch)&&!!bot.buyCost&&store.profileVisible(bot.id,runtime.profileFor(bot.environment))));
   });
-  app.get('/api/stop-protection/activity',(_req,res)=>res.json(store.protectionActivity.snapshot()));
+  app.get('/api/stop-protection/activity',(_req,res)=>res.json(store.protectionActivity.snapshot(currentActivityProfiles())));
   app.put('/api/stop-protection/activity',(req,res)=>{
     const {stepPercent}=z.object({stepPercent:z.number().min(MIN_PROTECTION_ALERT_PERCENT).max(MAX_PROTECTION_ALERT_PERCENT)}).strict().parse(req.body);
     store.protectionActivity.setStep(stepPercent);
-    res.json(store.protectionActivity.snapshot());
+    res.json(store.protectionActivity.snapshot(currentActivityProfiles()));
+  });
+  app.get('/api/stop-protection/history',(req,res)=>{
+    const parsed=z.object({environment:environmentSchema,symbol:protectionSymbol,from:z.iso.date().optional(),to:z.iso.date().optional(),cursor:z.string().max(64).optional(),size:z.coerce.number().int().min(1).max(200).default(50)})
+      .refine(q=>!q.from||!q.to||q.from<=q.to,'Selecciona un intervalo de fechas válido').parse(req.query);
+    res.json(store.protectionActivity.history(currentActivityProfiles(),parsed));
   });
   app.get('/api/stop-protection/unprotected',(req,res)=>{
     res.json(unprotectedSpot.snapshot(runtime.get(selected(req.query.environment)).gateway,req.query.refresh==='true'));
@@ -330,10 +355,11 @@ export function createApp({
   });
   app.get('/api/after-sale/sources',async(req,res)=>{
     const {environment,symbol}=z.object({environment:environmentSchema,symbol:protectionSymbol}).parse(req.query);
-    const positions=store.liveBots().filter(p=>p.environment===environment&&p.config.symbol===symbol&&p.manualPosition&&p.buyCost&&p.exitOrder&&['NEW','PARTIALLY_FILLED'].includes(p.exitOrder.status));
+    const profile=runtime.profileFor(environment);
+    const positions=store.liveBots().filter(p=>p.environment===environment&&p.config.symbol===symbol&&p.manualPosition&&p.buyCost&&p.exitOrder&&['NEW','PARTIALLY_FILLED'].includes(p.exitOrder.status)&&store.profileVisible(p.id,profile));
     const choices=await runtime.get(environment).protectionChoices(symbol);
-    const owned=new Set(store.liveBots().filter(p=>p.environment===environment&&p.config.symbol===symbol).flatMap(p=>p.exitOrder?[p.exitOrder.orderId]:[]));
-    res.json({positions,buys:choices.buys.filter(b=>!store.claimedBuy(environment,symbol,b.orderId)),exits:choices.exits.filter(o=>!owned.has(o.orderId))});
+    const owned=new Set(store.liveBots().filter(p=>p.environment===environment&&p.config.symbol===symbol&&store.profileVisible(p.id,profile)).flatMap(p=>p.exitOrder?[p.exitOrder.orderId]:[]));
+    res.json({positions,buys:choices.buys.filter(b=>!store.claimedBuy(environment,symbol,b.orderId,profile)),exits:choices.exits.filter(o=>!owned.has(o.orderId))});
   });
   app.post('/api/stop-protection/positions',async(req,res)=>{
     const body=positionExitSchema.extend({environment:environmentSchema,symbol:protectionSymbol,buyOrderId:z.number().int().positive(),profileId:z.uuid(),repeatPresetId:z.uuid().optional(),confirmedRepeatVersion:z.string().optional(),proposalId:z.uuid().optional()}).strict().parse(req.body);
@@ -377,11 +403,11 @@ export function createApp({
   app.delete('/api/settings',async(req,res)=>{const environment=externalEnvironmentSchema.parse(req.body.environment);if(operations.environmentBusy(environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');let previousGateway:Gateway|undefined;try{previousGateway=runtime.get(environment).gateway;}catch{}await runtime.remove(environment);if(previousGateway)unprotectedSpot.invalidate(previousGateway);res.json({ok:true});});
   app.post('/api/environment',async(req,res)=>{runtime.select(environmentSchema.parse(req.body.environment));res.json({ok:true});});
   const dashboardEpoch=randomUUID();
-  const readHistory=createHistoryReader(store);
+  const readHistory=createHistoryReader(store,environment=>runtime.profileFor(environment));
   app.get('/api/dashboard',(req,res)=>{
     const compact=req.query.view==='active';
     const botsVersion=dashboardEpoch+'-'+(compact?'active-':'')+store.botRevision();
-    const active=store.activeBots();
+    const active=store.activeBots().filter(bot=>store.profileVisible(bot.id,runtime.profileFor(bot.environment)));
     const dashboard=runtime.get(selected(req.query.environment)).dashboardSnapshot([...active,...store.dashboardPositions()]);
     const priority=runtime.priority();
     const unchanged=req.query.since===botsVersion||req.query.summary==='1';
@@ -391,7 +417,7 @@ export function createApp({
     const terminalBots=historyRevision!==undefined&&priorEpoch===dashboardEpoch&&/^\d+$/.test(priorRevision??'')&&Number(priorRevision)<historyRevision
       ?store.terminalChanges(Number(priorRevision)):undefined;
     res.json({...dashboard,backgroundPaused:priority.paused,backgroundPauseReason:priority.reason,
-      deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:compact?active:store.viewSnapshot().bots,
+      deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:compact?active:store.viewSnapshot().bots.filter(bot=>store.profileVisible(bot.id,runtime.profileFor(bot.environment))),
       historyVersion,historyRevision,historyCount:historyRevision===undefined?undefined:store.historyCount(historyRevision),terminalBots});
   });
   app.get('/api/history', (req,res)=>{
@@ -404,7 +430,7 @@ export function createApp({
   app.get('/api/coin-symbols',(req,res)=>{
     const environment=environmentSchema.parse(req.query.environment);
     const capture=runtime.manualCapture(environment);
-    const symbols=new Set([...store.historySymbols(environment),...(capture?store.manualPnl.symbols(capture.scope):[])]);
+    const symbols=new Set([...store.historySymbols(environment,runtime.profileFor(environment)),...(capture?store.manualPnl.symbols(capture.scope):[])]);
     res.json([...symbols].filter(symbol=>/^[A-Z0-9]+USDT$/.test(symbol)).sort());
   });
   app.get('/api/coin-stats',(req,res)=>{
@@ -413,11 +439,11 @@ export function createApp({
       from:z.iso.date(),to:z.iso.date(),
       origin:z.enum(['both','robot','manual']).default('both'),page:z.coerce.number().int().positive().default(1),
     }).refine(q=>q.from<=q.to&&q.from>='0100-01-01'&&q.to<'9999-12-31','Selecciona un intervalo de fechas válido').parse(req.query);
-    res.json(readCoinStats(store,query,runtime.manualCapture(query.environment)));
+    res.json(readCoinStats(store,query,runtime.manualCapture(query.environment),runtime.profileFor(query.environment)));
   });
   app.get('/api/daily-pnl/robots',(req,res)=>{
     const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
-    res.json(readDailyRobotPnl(store,environment,day));
+    res.json(readDailyRobotPnl(store,environment,day,runtime.profileFor(environment)));
   });
   app.get('/api/daily-pnl/manual',(req,res)=>{
     const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
@@ -680,7 +706,7 @@ export function createApp({
       dashboardEpoch,store.botRevision(),store.presetRevision(),jobs.filter(activationPending).map(job=>job.presetId)
     ])).digest('hex');
     if(req.query.since===version)return res.json({version});
-    res.json({version,presets:presetStateViews(store,jobs)});
+    res.json({version,presets:presetStateViews(store,jobs,undefined,environment=>runtime.profileFor(environment))});
   });
   app.get('/api/presets',async(_req,res)=>res.json(await presetViews()));
   app.post('/api/presets/play-many',async(req,res)=>{const ids=z.object({ids:z.array(z.uuid()).min(1).max(500)}).strict().parse(req.body).ids;for(const id of ids){assertPresetAvailable(id);requireLegacyActivationAllowed(store.preset(id));}const results=[];for(const id of ids){try{const preset=afterSaleStarts.prepareStart(store.preset(id));if(waitsForSale(preset))await afterSaleStarts.armConfigured(id);else await playPreset(preset);results.push({id,ok:true});}catch(e){results.push({id,ok:false,error:e instanceof Error?e.message:'No se pudo activar'});}}res.json({activated:results.filter(r=>r.ok).length,failed:results.filter(r=>!r.ok).length,results});});
@@ -725,7 +751,54 @@ export function createApp({
     res.json(saved);
   });
   app.post('/api/presets',async(req,res)=>{const body=z.object({id:z.uuid(),preset:presetSchema}).strict().parse(req.body);const {revision:_revision,...rest}=body.preset;const normalized={...rest,config:storedConfig(rest.config)};const identity=presetIdentity(normalized.config);if(store.presets().some(p=>p.id===body.id||presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);const now=new Date().toISOString();const preset:RobotPreset={id:body.id,identity,revision:0,...normalized,createdAt:now,updatedAt:now};afterSaleStarts.validateSelection(preset);const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);const saved=store.createPreset(preset);res.status(201).json({...saved,validationDeferred:deferred.length>0});});
-  app.put('/api/presets/:id',async(req,res)=>{const id=z.uuid().parse(req.params.id);const parsed=presetSchema.parse(req.body);const {revision:requestedRevision,...rest}=parsed;const body={...rest,config:storedConfig(rest.config)};assertPresetAvailable(id);const current=store.preset(id);const expectedRevision=requestedRevision??(current.revision??0);if(body.config.symbol!==current.config.symbol)throw new Error('La moneda no se puede cambiar después de crear el robot');if(Boolean(body.config.loop)!==Boolean(current.config.loop))throw new Error('El tipo de robot queda fijo; crea otro robot para cambiar de tipo');const identity=presetIdentity(body.config);if(store.presets().some(p=>p.id!==id&&presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);const hasAfterSalePositionId=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSalePositionId');const hasAfterSaleExternal=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSaleExternal');const preset:RobotPreset={...current,...body,identity,updatedAt:new Date().toISOString()};if((hasAfterSalePositionId&&preset.afterSalePositionId!==current.afterSalePositionId)||(hasAfterSaleExternal&&JSON.stringify(preset.afterSaleExternal)!==JSON.stringify(current.afterSaleExternal))||preset.environment!==current.environment)afterSaleStarts.validateSelection(preset);const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);assertPresetAvailable(id);if(current.environment!==body.environment&&activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de cambiar su entorno');const waitingActivationId=z.uuid().optional().parse(req.query.waitingActivationId);const proposalId=z.uuid().optional().parse(req.query.proposalId);if(waitingActivationId){const fresh=store.preset(id);requirePresetConfirmation(fresh,z.string().optional().parse(req.query.confirmedVersion));if(fresh.environment==='real'||proposalId){proposals.consume(proposalId,{kind:'updateWaiting',presetId:fresh.id,waitingActivationId,environment:fresh.environment,revision:fresh.revision??0,updatedAt:fresh.updatedAt,config:body.config});}}if(waitingActivationId&&activationQueue.list().some(job=>job.id===waitingActivationId))throw new Error('La venta ya activó la repetición. Revisa la activación en la cola.');const saved=savePresetConfiguration(store,preset,waitingActivationId?'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED':undefined,waitingActivationId,{expectedRevision,hasAfterSalePositionId,hasAfterSaleExternal});res.json({...saved,validationDeferred:deferred.length>0});});
+  app.put('/api/presets/:id',async(req,res)=>{
+    const id=z.uuid().parse(req.params.id);
+    const rawRevision=typeof req.body==='object'&&req.body!==null?(req.body as {revision?:unknown}).revision:undefined;
+    if(rawRevision===undefined){
+      res.status(400).json({code:'PRESET_REVISION_REQUIRED',error:'Falta la revisión de la configuración del robot. Recarga el robot e inténtalo de nuevo.'});
+      return;
+    }
+    const revision=z.number().int().nonnegative().safeParse(rawRevision);
+    if(!revision.success){
+      res.status(400).json({code:'VALIDATION_ERROR',error:'La revisión de la configuración debe ser un entero no negativo. Recarga el robot e inténtalo de nuevo.'});
+      return;
+    }
+    const expectedRevision=revision.data;
+    const parsed=presetSchema.parse(req.body);
+    const {revision:_revision,...rest}=parsed;
+    const body={...rest,config:storedConfig(rest.config)};
+    assertPresetAvailable(id);
+    const current=store.preset(id);
+    const assertRevision=(fresh:RobotPreset)=>{
+      if(expectedRevision!==(fresh.revision??0))throw new PresetConflictError('La configuración del robot cambió mientras se editaba. Recarga el robot e inténtalo de nuevo.');
+    };
+    assertRevision(current);
+    if(body.config.symbol!==current.config.symbol)throw new Error('La moneda no se puede cambiar después de crear el robot');
+    if(Boolean(body.config.loop)!==Boolean(current.config.loop))throw new Error('El tipo de robot queda fijo; crea otro robot para cambiar de tipo');
+    const identity=presetIdentity(body.config);
+    if(store.presets().some(p=>p.id!==id&&presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);
+    const hasAfterSalePositionId=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSalePositionId');
+    const hasAfterSaleExternal=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSaleExternal');
+    const preset:RobotPreset={...current,...body,identity,updatedAt:new Date().toISOString()};
+    if((hasAfterSalePositionId&&preset.afterSalePositionId!==current.afterSalePositionId)||(hasAfterSaleExternal&&JSON.stringify(preset.afterSaleExternal)!==JSON.stringify(current.afterSaleExternal))||preset.environment!==current.environment)afterSaleStarts.validateSelection(preset);
+    const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);
+    assertPresetAvailable(id);
+    const latest=store.preset(id);
+    assertRevision(latest);
+    if(latest.environment!==body.environment&&activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de cambiar su entorno');
+    const waitingActivationId=z.uuid().optional().parse(req.query.waitingActivationId);
+    const proposalId=z.uuid().optional().parse(req.query.proposalId);
+    if(waitingActivationId){
+      const fresh=store.preset(id);
+      requirePresetConfirmation(fresh,z.string().optional().parse(req.query.confirmedVersion));
+      if(fresh.environment==='real'||proposalId){
+        proposals.consume(proposalId,{kind:'updateWaiting',presetId:fresh.id,waitingActivationId,environment:fresh.environment,revision:fresh.revision??0,updatedAt:fresh.updatedAt,config:body.config});
+      }
+    }
+    if(waitingActivationId&&activationQueue.list().some(job=>job.id===waitingActivationId))throw new Error('La venta ya activó la repetición. Revisa la activación en la cola.');
+    const saved=savePresetConfiguration(store,preset,waitingActivationId?'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED':undefined,waitingActivationId,{expectedRevision,hasAfterSalePositionId,hasAfterSaleExternal});
+    res.json({...saved,validationDeferred:deferred.length>0});
+  });
   app.delete('/api/presets/:id',async(req,res)=>{const id=z.uuid().parse(req.params.id);assertPresetAvailable(id);if(activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de eliminar este robot');if(store.preset(id).afterSale||store.preset(id).loopEnabled||store.liveBots().some(b=>b.presetId===id&&blocksPresetDeletion(b)))throw new Error('Detén la ejecución antes de eliminar esta configuración');store.deletePreset(id);res.json({ok:true});});
   app.post('/api/bots/preview',async(req,res)=>{const body=z.object({config:configSchema,environment:environmentSchema}).strict().parse(req.body);res.json(await runtime.get(body.environment).preview(executionConfig(body.config)));});
   app.post('/api/bots',async(req,res)=>{const body=z.object({requestId:z.uuid(),config:configSchema,environment:environmentSchema}).strict().parse(req.body);if(body.environment==='real')throw new ExecutionConfirmationError('Para crear y activar un robot real, guarda primero su configuración y confirma desde la tabla de robots.');res.status(201).json(await runtime.exclusive(()=>runtime.get(body.environment).create(executionConfig(body.config),body.requestId)));});
@@ -763,13 +836,13 @@ export function createApp({
   }
   app.use((error:unknown,req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     diagnostics.log('error','API_ERROR',{method:req.method,path:req.path,environment:req.query.environment??req.body?.environment,botId:req.params.id,config:req.body?.config??req.body?.preset?.config},error);
-    const status=error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
-    const code=error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
+    const status=error instanceof ServiceDrainingError?503:error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
+    const code=error instanceof ServiceDrainingError?'SERVICE_DRAINING':error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
     res.status(status).json({
       code,
       requestId:res.getHeader('X-Request-Id'),
       error:error instanceof z.ZodError?error.issues.map(i=>i.path[0]==='presets'&&typeof i.path[1]==='number'?`Fila ${i.path[1]+1} · ${i.path.slice(2).join('.')}: ${i.message}`:i.message).join('\n'):error instanceof Error?error.message:'Error interno',
     });
   });
-  return { app, activationQueue, afterSaleStarts };
+  return { app, activationQueue, afterSaleStarts, dispose:()=>{admissionSubscription?.();} };
 }

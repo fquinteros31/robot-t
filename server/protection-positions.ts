@@ -56,7 +56,12 @@ export async function confirmPositionExits(store:Store,gateway:Gateway,bot:Bot,i
   if(!Number.isFinite(firstId))throw new Error('Las ejecuciones de la compra están incompletas');
   const [open,history,account]=await Promise.all([gateway.openOrders(symbol),gateway.tradeHistorySince?gateway.tradeHistorySince(symbol,firstId):gateway.tradeHistory(symbol),gateway.account()]);
   if(!history.complete)throw new Error('El historial de la moneda está incompleto. No se puede verificar la cantidad pendiente');
-  const others=store.liveBots().filter(run=>run.environment===bot.environment&&run.config.symbol===symbol&&run.id!==bot.id);
+  const botProfile=store.profileOfBot(bot.id);
+  const others=store.liveBots().filter(run=>{
+    if(run.environment!==bot.environment||run.config.symbol!==symbol||run.id===bot.id)return false;
+    const otherProfile=store.profileOfBot(run.id);
+    return otherProfile===undefined||botProfile===undefined||otherProfile===botProfile;
+  });
   const ownedOrders=new Set(others.flatMap(run=>run.exitOrder?[run.exitOrder.orderId]:[]));
   const allSales=open.filter(order=>order.side==='SELL');
   const unassigned=allSales.filter(order=>!ownedOrders.has(order.orderId));

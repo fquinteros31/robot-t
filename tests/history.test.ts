@@ -80,7 +80,7 @@ test('delete all cancelled respects environment and Chile day while retaining co
     assert.deepEqual(deleteCancelledHistory(store,{environment:'real',day:'2026-10-09'}),{deleted:2,retained:0});
     assert.deepEqual(new Set(store.bots().map(b=>b.id)),new Set([nextDay,demo,completed,active,restart].map(b=>b.id)));
     assert.equal(store.events().filter(e=>e.bot_id===selected.id||e.bot_id===otherDay.id).length,0);
-    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders').get()!.n,1);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM orders_profile').get()!.n,1);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM trades').get()!.n,1);
     assert.deepEqual(deleteCancelledHistory(store,{environment:'all'}),{deleted:2,retained:0});
     assert.deepEqual(deleteCancelledHistory(store,{environment:'all'}),{deleted:0,retained:0});
@@ -107,6 +107,7 @@ test('history cursor keeps tie order and whole-filter totals without resending t
     for(const run of [...rows,unrelated,bot({entryCancelReason:'loop-timeout'}),bot({status:'ERROR'})])store.save(run);
     const read=createHistoryReader(store),filter={environment:'real',result:'completed',symbol:'BTC',day:'2026-10-09'} as const;
     const first=read(filter,2);
+    assert.equal(first.cursorReset,undefined,'an absent cursor is a normal first page');
     assert.equal(first.count,3);
     assert.deepEqual(first.groups[0].bots.map(run=>run.id),[rows[2].id,rows[0].id]);
     assert.deepEqual(first.overview?.total,realizedSummary(rows));
@@ -114,14 +115,22 @@ test('history cursor keeps tie order and whole-filter totals without resending t
     assert.equal(first.overview?.accounts.real,3);
     assert.equal(first.groups[0].count,3);
     const second=read(filter,2,first.next,first.revision);
+    assert.equal(second.cursorReset,undefined,'an existing cursor keeps its page');
     assert.deepEqual(second.groups[0].bots.map(run=>run.id),[rows[1].id]);
     assert.equal(second.previous,first.groups[0].bots[0].id);
     assert.equal(second.overview,undefined);
+    const missingCursor=read(filter,2,'missing-record-id',first.revision);
+    assert.equal(missingCursor.cursorReset,true,'a requested cursor that no longer exists is explicit');
+    assert.equal(missingCursor.start,0);
+    assert.deepEqual(missingCursor.groups[0].bots.map(run=>run.id),[rows[2].id,rows[0].id],'a missing cursor falls back to the first page');
     store.deleteHistory(rows[1].id);
     const afterDelete=read(filter,2,first.next,first.revision);
+    assert.equal(afterDelete.cursorReset,true);
     assert.equal(afterDelete.count,2);
     assert.equal(afterDelete.start,0);
     assert.equal(afterDelete.overview?.total.net,6);
+    const restarted=read(filter,2,undefined,afterDelete.overview?undefined:afterDelete.revision);
+    assert.equal(restarted.cursorReset,undefined,'after clearing the cursor, the first page is normal again');
   }finally{store.close();}
 });
 

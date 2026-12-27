@@ -1,8 +1,8 @@
-import { chromium, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { startQaStaticServer, baseDashboard } from './qa-server.mjs';
+import { captureQaFailure, installQaExternalGuard, launchQaBrowser, startQaStaticServer, baseDashboard } from './qa-server.mjs';
 import { demoSymbols } from '../server/demo.ts';
 import { dailyRobotPnl } from '../shared/history-stats.ts';
 
@@ -68,10 +68,13 @@ const positionManual=bot('pos-manual','ETHUSDT',{
   exitOrder:order('ETHUSDT',{orderId:202,clientOrderId:'sell-manual',side:'SELL',status:'NEW',stopPrice:'2400'}),
 });
 const positions=[positionRobot,positionManual];
-const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
+const browser=await launchQaBrowser();
 const errors=[];
+let pageForFailure;
 try{
   const context=await browser.newContext({viewport:{width:1440,height:1000}});
+  const rejected=[],unmocked=[];
+  await installQaExternalGuard(context,staticServer.url,rejected,{allowHosts:['fonts.googleapis.com','fonts.gstatic.com']});
   await context.route('**/api/**',async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname,method=request.method();
     let data=[];
@@ -97,11 +100,12 @@ try{
     else if(path==='/api/stop-protection/unprotected')data={at:Date.now(),rows:[],pending:false,paused:false};
     else if(path==='/api/stop-protection/activity')data={stepPercent:2,entries:[]};
     else if(path==='/api/events')data=[];
+    else if(path==='/api/public-ip')data={ip:'203.0.113.1',checkedAt:Date.now()};
     else if(path==='/api/portfolio'||path==='/api/portfolio/prices'){await route.fulfill({status:410,json:{error:'retirada'}});return;}
-    else data=[];
+    else{unmocked.push(`${method} ${path}`);await route.fulfill({status:404,json:{code:'QA_UNMOCKED_API',error:`Unmocked API route ${path}`}});return;}
     await route.fulfill({json:data});
   });
-  const page=await context.newPage();page.setDefaultTimeout(15_000);page.on('pageerror',error=>{errors.push(error.message);console.error('PAGEERROR',error.message);});page.on('console',message=>{if(message.type()==='error')console.error('CONSOLE',message.text());});
+  const page=await context.newPage();pageForFailure=page;page.setDefaultTimeout(15_000);page.on('pageerror',error=>{errors.push(error.message);console.error('PAGEERROR',error.message);});page.on('console',message=>{if(message.type()==='error')console.error('CONSOLE',message.text());});
   await mkdir('.logs/qa',{recursive:true});
   await page.goto(staticServer.url,{waitUntil:'domcontentloaded'});
   await page.getByRole('button',{name:'Robots',exact:true}).click();
@@ -183,8 +187,10 @@ try{
   await table.locator('tbody tr').filter({hasText:'SOLUSDT'}).getByRole('button',{name:'Detener',exact:true}).click();
   await expect(page.getByText(/Detención solicitada\. Binance confirmará/)).toBeVisible();assert.equal(cancelCalls,1);
   assert.deepEqual(errors,[]);
+  assert.deepEqual(rejected,[],'external requests must be rejected');
+  assert.deepEqual(unmocked,[],'unmocked API routes must fail explicitly');
   console.log('PASS: canonical statuses, alert context, safe retries, explicit environment context, grouped form, linked field error/focus, sticky table/tramos controls and 360/720/768/1440 layouts; all APIs synthetic.');
-}finally{
+}catch(error){await captureQaFailure(pageForFailure,{script:'status-accessibility-qa.mjs',error}).catch(()=>{});throw error;}finally{
   await browser.close();
   await staticServer.close();
 }

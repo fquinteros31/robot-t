@@ -29,7 +29,10 @@ test('backup restores WAL data, waits for priority and rotates only verified aut
   try{
     db.set('sample','original');
     await backups.run(false);
-    assert.equal((await backups.status()).deferred,true);
+    const deferredStatus=await backups.status();
+    assert.equal(deferredStatus.deferred,true);
+    assert.match(deferredStatus.deferredReason??'',/prioritaria/);
+    assert.ok(Number.isFinite(Date.parse(deferredStatus.deferredAt??'')), 'last deferral carries its date');
     allowed=true;
     const task=backups.run(true);
     assert.equal(backups.run(true),task);
@@ -37,7 +40,11 @@ test('backup restores WAL data, waits for priority and rotates only verified aut
     const result=await backups.status();
     assert.equal(result.error,undefined);
     assert.equal(result.count,1);
+    assert.equal(result.deferred,false);
     assert.ok(result.checkpoint);
+    assert.equal(result.verification?.file,result.last!.name);
+    assert.equal(result.verification?.integrityOk,true);
+    assert.equal(result.verification?.logicalOk,true);
     const folder=join(dir,'backups');
     const manual=join(folder,result.last!.name);
     await writeFile(join(folder,'user.sqlite'),'keep');
@@ -49,9 +56,11 @@ test('backup restores WAL data, waits for priority and rotates only verified aut
     const restarted=new Backups(dir,()=>true,()=>time+60_000);
     await restarted.run(false);
     const files=await readdir(folder);
-    assert.equal(files.length,5);
+    assert.equal(files.filter(f=>f.endsWith('.sqlite')).length,5,'three automatic copies plus the manual copy and the untracked user file');
     assert.ok(files.includes('user.sqlite'));
+    assert.ok(files.includes('last-verification.json'),'the last logical verification is recorded beside the copies');
     assert.equal(files.filter(f=>f.startsWith('spot-auto-')).length,3);
+    assert.equal((await restarted.status()).verification?.logicalOk,true);
     assert.equal((await restarted.status()).last?.time,time);
     const path=join(dir,'restored.sqlite');
     await copyFile(manual,path);

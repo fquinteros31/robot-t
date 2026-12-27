@@ -334,7 +334,7 @@ test('manual real after-sale, protect-and-arm, and waiting edit require a single
     },auth)).status,409);
     assert.equal((await api.call(
       `/presets/${real.id}?waitingActivationId=${waitingActivationId}&confirmedVersion=${encodeURIComponent(real.updatedAt)}`,
-      'PUT',{sortOrder:1,environment:'real',config:{...real.config,capital:70}},auth,
+      'PUT',{revision:real.revision??0,sortOrder:1,environment:'real',config:{...real.config,capital:70}},auth,
     )).status,409);
 
     // Prepare + consume once on after-sale: mismatched position fails and consumes the proposal.
@@ -356,7 +356,7 @@ test('manual real after-sale, protect-and-arm, and waiting edit require a single
     assert.equal(prop3.status,200);
     assert.equal((await api.call(
       `/presets/${real.id}?waitingActivationId=${waitingActivationId}&confirmedVersion=${encodeURIComponent(real.updatedAt)}&proposalId=${prop3.body.id}`,
-      'PUT',{sortOrder:1,environment:'real',config:{...real.config,capital:80}},auth,
+      'PUT',{revision:real.revision??0,sortOrder:1,environment:'real',config:{...real.config,capital:80}},auth,
     )).status,409);
     assert.equal(api.realOrders(),0);
   }finally{await api.close();}

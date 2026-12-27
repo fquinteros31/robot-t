@@ -4,6 +4,7 @@ import { START_GRACE_MS } from '../shared/schedule';
 
 export const PRIORITY_LEAD_MS=30_000;
 export interface TradingPriority {paused:boolean;reason?:string;}
+export interface MaintenanceSafety extends TradingPriority {waitable?:boolean;}
 export class BackgroundPausedError extends Error {
   constructor(){super('Consulta secundaria pausada para priorizar el inicio y la protección de los robots. Se reanudará automáticamente.');}
 }
@@ -26,18 +27,41 @@ export interface MaintenanceContext {
   pendingCancellations?:number;
   activeWork?:number;
 }
-export function maintenanceSafety(bots:Bot[],now:number,context:MaintenanceContext={}):TradingPriority{
-  if((context.activeWork??0)>0)return {paused:true,reason:'Hay operaciones del motor en curso'};
-  if((context.runningJobs??0)>0)return {paused:true,reason:'Hay activaciones de la cola en ejecución'};
-  if((context.pendingCancellations??0)>0)return {paused:true,reason:'Hay cancelaciones pendientes de confirmar'};
+export function maintenanceSafety(bots:Bot[],now:number,context:MaintenanceContext={}):MaintenanceSafety{
+  const active=(context.activeWork??0)>0||(context.runningJobs??0)>0||(context.pendingCancellations??0)>0;
+  const terminalStatus=['COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED'];
+  let waitableReason:string|undefined;
   for(const bot of bots){
-    if(bot.stopProtection?.pending)return {paused:true,reason:'Confirmando un cambio de protección en '+bot.config.symbol};
-    if(bot.stopProtection?.recovering)return {paused:true,reason:'Recuperando la protección de '+bot.config.symbol};
-    const terminal=['COMPLETED','CANCELLED','SCHEDULE_MISSED','ATTEMPT_RESTARTED'].includes(bot.status);
-    if(!terminal&&bot.userStopRequested&&!bot.tradingDisabled)return {paused:true,reason:'Detención pendiente de confirmar en '+bot.config.symbol};
-    if(!terminal&&bot.entrySubmitted&&!bot.entryOrder&&!bot.buyCost)return {paused:true,reason:'Verificando una entrada sin confirmación de '+bot.config.symbol};
+    if(bot.stopProtection?.pending){
+      const sentAt=Date.parse(bot.stopProtection.pending.sentAt);
+      const stale=!Number.isFinite(sentAt)||now-sentAt>60_000;
+      if(stale||!active)return {paused:true,reason:'Confirmando un cambio de protección en '+bot.config.symbol,waitable:false};
+      waitableReason??='Confirmando un cambio de protección en '+bot.config.symbol;
+    }
+    if(bot.stopProtection?.recovering)return {paused:true,reason:'Recuperando la protección de '+bot.config.symbol,waitable:false};
+    const terminal=terminalStatus.includes(bot.status);
+    if(!terminal&&bot.userStopRequested&&!bot.tradingDisabled){
+      if(!active)return {paused:true,reason:'Detención pendiente de confirmar en '+bot.config.symbol,waitable:false};
+      waitableReason??='Detención pendiente de confirmar en '+bot.config.symbol;
+    }
+    if(!terminal&&bot.entrySubmitted&&!bot.entryOrder&&!bot.buyCost){
+      if(!active)return {paused:true,reason:'Verificando una entrada sin confirmación de '+bot.config.symbol,waitable:false};
+      waitableReason??='Verificando una entrada sin confirmación de '+bot.config.symbol;
+    }
+    if(!terminal&&['CREATING','ENTRY_FILLED','EXIT_CREATING'].includes(bot.status)){
+      if(!active)return {paused:true,reason:`Confirmando la entrada o la protección de ${bot.config.symbol}`,waitable:false};
+      waitableReason??=`Confirmando la entrada o la protección de ${bot.config.symbol}`;
+    }
+    if(!terminal&&!bot.tradingDisabled&&(!!bot.buyCost||bot.entryOrder?.status==='FILLED')){
+      if(!active)return {paused:true,reason:`Protegiendo la compra confirmada de ${bot.config.symbol}`,waitable:false};
+      waitableReason??=`Protegiendo la compra confirmada de ${bot.config.symbol}`;
+    }
   }
-  return tradingPriority(bots,now,context.busy);
+  if((context.activeWork??0)>0)return {paused:true,reason:waitableReason??'Hay operaciones del motor en curso',waitable:true};
+  if((context.runningJobs??0)>0)return {paused:true,reason:waitableReason??'Hay activaciones de la cola en ejecución',waitable:true};
+  if((context.pendingCancellations??0)>0)return {paused:true,reason:waitableReason??'Hay cancelaciones pendientes de confirmar',waitable:true};
+  if(context.busy)return {paused:true,reason:'Validando o enviando una entrada de robot',waitable:false};
+  return {paused:false};
 }
 export class BackgroundGate {
   private shutdown=new AbortController();

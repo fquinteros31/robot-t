@@ -67,11 +67,13 @@ export async function startService(options:ServiceOptions){
   let started=false;
   try{
     const db=store=options.openStore();
+    const lifecycle=options.lifecycle??new ServiceLifecycle({controlToken:process.env.SPOT_CONTROL_TOKEN});
     const engine=runtime=options.createRuntime(db);
+    runtime.attachLifecycle(lifecycle);
     const health=new RuntimeHealth();
     let stopping=false;
     const backgroundGate=new BackgroundGate(()=>engine.priority(),100,state=>diagnostics.log('info','TRADING_PRIORITY_CHANGED',{...state}));
-    const unprotectedSpot=new UnprotectedSpotReader(()=>!stopping&&backgroundGate.allowed(),Date.now,()=>db.liveBots());
+    const unprotectedSpot=new UnprotectedSpotReader(()=>!stopping&&backgroundGate.allowed(),Date.now,()=>db.liveBots().filter(bot=>db.profileVisible(bot.id,engine.profileFor(bot.environment))));
     const telegram=options.openTelegramVault&&new TelegramAlerts(db,options.openTelegramVault(),
       ()=>db.get('credentials-real')?engine.get('real').gateway:undefined,()=>!stopping&&backgroundGate.allowed(),options.request,unprotectedSpot);
     const backups=new Backups(options.backupDirectory,backgroundGate.allowed);
@@ -84,22 +86,32 @@ export async function startService(options:ServiceOptions){
     const allowedOrigins=[
       `http://127.0.0.1:${port}`,`http://localhost:${port}`,...(options.frontendOrigins??[]),
     ];
-    const lifecycle=options.lifecycle??new ServiceLifecycle({controlToken:process.env.SPOT_CONTROL_TOKEN});
     let closing:Promise<void>|undefined;
+    let shutdownNoticeSent=false;
     const shutdown=()=>closing??=(async()=>{
       options.onCoordinatedShutdown?.();
-      try{await Promise.all([closeListener(server),cleanup()]);}
-      finally{db.close();}
+      try{
+        await cleanup();
+        await closeListener(server);
+        db.close();
+      }catch(error){
+        diagnostics.log('error','SERVICE_SHUTDOWN_BLOCKED',{instanceId:lifecycle.instanceId,activeWork:lifecycle.activeWork},error);
+        throw error;
+      }
     })();
-    const {app,activationQueue,afterSaleStarts}=createApp({
+    const createdApp=createApp({
       store:db,runtime:engine,health,backups,backgroundGate,bstocksReader,probabilityReader,historyCache,
       optimizationJobs,backtestQueue,request:options.request,credentialGateway:options.credentialGateway,
       allowedOrigins,staticDirectory:options.staticDirectory,lifecycle,telegram,unprotectedSpot,
       onShutdown:async()=>{
-        if(typeof process.send==='function')process.send({type:'coordinated-shutdown',instanceId:lifecycle.instanceId});
+        if(!shutdownNoticeSent){
+          shutdownNoticeSent=true;
+          if(typeof process.send==='function')process.send({type:'coordinated-shutdown',instanceId:lifecycle.instanceId});
+        }
         await shutdown();
       },
     });
+    const {app,activationQueue,afterSaleStarts}=createdApp;
 
     const timers:ReturnType<typeof setInterval>[]=[];
     const refreshes=new Set<Promise<void>>();
@@ -117,6 +129,7 @@ export async function startService(options:ServiceOptions){
     };
     cleanup=async()=>{
       stopping=true;
+      createdApp.dispose?.();
       const stoppingOptimizations=optimizationJobs.stop();
       for(const timer of timers)clearInterval(timer);
       health.stop();
@@ -124,8 +137,9 @@ export async function startService(options:ServiceOptions){
       backtestQueue.stop();
       activationQueue.stop();
       engine.stop();
-      await lifecycle.waitIdle(5000);
+      const idle=await lifecycle.waitIdle(5000);
       await Promise.allSettled([...refreshes,stoppingOptimizations,backups.stop()]);
+      if(!idle)throw new Error('El cierre coordinado agotó la espera con operaciones críticas en curso; no se cerró SQLite.');
     };
 
     if(options.backgroundTasks!==false){

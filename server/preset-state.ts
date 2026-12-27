@@ -3,18 +3,21 @@ import { activationPending } from '../shared/activations';
 import { isActiveRun, presetExecuting } from '../shared/execution-state';
 import { newestRunFirst } from '../shared/robot-kind';
 import { presetIdentity } from '../shared/robot-kind';
-import type { RobotPresetView } from '../shared/types';
+import type { Environment, RobotPresetView } from '../shared/types';
 import { Store } from './store';
 
-export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=store.presets()):RobotPresetView[]{
+export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=store.presets(),resolveProfile?:(environment:Environment)=>string|undefined):RobotPresetView[]{
   const active=new Map<string,ReturnType<Store['activeBots']>[number]>();
   for(const bot of store.activeBots().filter(isActiveRun).sort(newestRunFirst)){
-    if(bot.presetId&&!active.has(bot.presetId))active.set(bot.presetId,bot);
+    if(!bot.presetId||active.has(bot.presetId))continue;
+    if(!store.profileVisible(bot.id,resolveProfile?.(bot.environment)))continue;
+    active.set(bot.presetId,bot);
   }
   const pending=new Set(jobs.filter(activationPending).map(job=>job.presetId));
   return presets.map(preset=>{
+    const profile=resolveProfile?.(preset.environment);
     const activeRun=active.get(preset.id),activationPending=pending.has(preset.id);
-    const view:RobotPresetView={...preset,latestRun:store.latestPresetRun(preset.id),...store.presetRunHistory(preset.id,preset.environment),activeRun,activationPending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!activationPending,changes:{}};
+    const view:RobotPresetView={...preset,latestRun:store.latestPresetRun(preset.id,preset.environment,profile),...store.presetRunHistory(preset.id,preset.environment,profile),activeRun,activationPending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!activationPending,changes:{}};
     view.executing=presetExecuting(view);return view;
   });
 }

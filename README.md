@@ -30,7 +30,7 @@ Las entradas y el monitoreo se coordinan por robot: una solicitud lenta de otra 
 
 **Nueva función:** en **Probar robot → Buscar combinaciones** puedes probar listas manuales o generar valores iniciales, comparar hasta 5.000 alternativas, combinar Activation Price porcentual, separar días de validación y filtrar, ordenar y exportar el ranking. BUY, salida y activación porcentual proponen valores de 0,1% a 1%, incluyendo 0 (sin activación) en Activation Price. Consulta [cómo usar el buscador](OPTIMIZADOR.md).
 
-El historial de estas pruebas se conserva comprimido en `data/backtest-history/`, con un límite de 256 MiB. Repetir moneda, fecha y horario utiliza la caché local, incluso tras reiniciar. Ejecutar una prueba con otro horario limpia la caché anterior; cambiar solo parámetros o fechas conserva los días reutilizables. La caché no contiene credenciales ni órdenes.
+El historial de estas pruebas se conserva comprimido en `data/backtest-history/`, con un límite de 256 MiB. Repetir moneda, fecha y horario utiliza la caché local, incluso tras reiniciar. Las velas descargadas se conservan entre horarios de sesión bajo un límite global de 256 MiB (se expulsan las entradas menos usadas); cambiar solo parámetros o fechas conserva los días reutilizables. La caché no contiene credenciales ni órdenes.
 
 Requiere Node.js 22.19 o posterior compatible con `node:sqlite`.
 
@@ -423,8 +423,15 @@ ajenas. Se mantiene el bloqueo de reinicios durante fases críticas de ejecució
 
 1. Detén el servicio de forma coordinada con `.\scripts\stop.ps1` (espera que no haya operaciones críticas ni cierres pendientes).
 2. Conserva una copia completa de la carpeta `data/` actual (`spot.sqlite`, `-wal`, `-shm` y `master.dpapi`/`master.key`) en un lugar aparte. Nunca mezcles archivos `-wal`/`-shm` de generaciones distintas ni borres la clave original si existen perfiles cifrados.
-3. Verifica la copia elegida en modo solo lectura con `verifyBackupCopy(ruta)` (`server/backup-verifier.ts`): revisa `quick_check`, versión de esquema, JSON, recuentos y esperas huérfanas sin tocar la base viva ni exponer credenciales.
-4. Restaura en una carpeta de trabajo limpia con su clave correspondiente y revisa en el panel cualquier orden que haya podido cambiar en Binance después de la fecha del respaldo antes de habilitar nuevas entradas. Una reversión de código no revierte órdenes externas.
+3. Verifica la copia elegida en modo solo lectura con `verifyBackupCopy(ruta)` (`server/backup-verifier.ts`): el informe separa integridad física (`quickCheck`/`integrity`), versiones (`versions`: futuras son problema; anteriores se avisan como heredadas) y coherencia lógica (`logical` con `problems` por código —esperas huérfanas, JSON inválido, identificadores que no coinciden, trabajos duplicados, tablas faltantes— y `warnings` para datos heredados, recibos vencidos o trabajos retirados de la retención), además de recuentos. No toca la base viva ni expone credenciales.
+4. Antes de restaurar, ensaya la copia fuera de línea en un destino nuevo y vacío (nunca sobre la instalación):
+
+   ```powershell
+   node --import tsx scripts/restore-rehearsal.mjs <copia.sqlite> <destino.sqlite> [--key-dir <carpeta-de-la-clave>] [--record <ruta-json>]
+   ```
+
+   El ensayo abre primero la copia en solo lectura, la copia con creación exclusiva (rechaza origen igual a destino y destino ocupado, sin sobrescribir nada), verifica la copia de ensayo y compara recuentos y versiones; si algo falla después de copiar, retira el destino parcial. No inicia motores, no crea claves y no modifica la fuente. Sin `--key-dir` la clave queda pendiente (`pending-key`); con `--key-dir` comprueba que esa clave abre los perfiles cifrados de la copia sin crear una nueva. Códigos de salida: `0` copia ensayada y verificada (con clave comprobada cuando se pidió), `2` copia verificada con clave pendiente, `3` origen ausente, origen igual a destino o destino ocupado, `4` la copia no superó la verificación, los recuentos no coinciden o falló la copia, `5` clave incompatible. El panel **Estado del sistema y respaldos** muestra por separado la última copia creada, la integridad y las relaciones verificadas (registradas tras cada respaldo correcto), el último ensayo de restauración si se guardó con `--record` y el último aplazamiento con su fecha y causa.
+5. Restaura en una carpeta de trabajo limpia con su clave correspondiente y revisa en el panel cualquier orden que haya podido cambiar en Binance después de la fecha del respaldo antes de habilitar nuevas entradas. Una reversión de código no revierte órdenes externas.
 
 ## Límite de confianza local
 

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -39,32 +40,67 @@ test('different symbols, dates and resolutions cannot reuse each other’s price
   await session.read({...query,interval:'1m'},load);assert.equal(calls,4);
 });
 
-test('a new execution time purges owned historical files and keeps unrelated files',async()=>{
+test('changing the execution time reuses exact-query candles and keeps unrelated files',async()=>{
   const dir=await directory();let downloads=0;
   const loader=async()=>{downloads++;return rows();};
   try{
     await writeFile(join(dir.path,'keep.txt'),'unrelated');
     const cache=new BacktestHistoryCache(dir.path),first=await cache.session('10:30:00','10:30:04');
-    await first.read(query,loader);assert.equal(owned(await readdir(dir.path)).length,1);
-    await cache.session('10:31:00','10:31:04');assert.equal(owned(await readdir(dir.path)).length,0);
+    assert.deepEqual(await first.read(query,loader),rows());assert.equal(owned(await readdir(dir.path)).length,1);
+    const other=await cache.session('10:31:00','10:35:04');
+    assert.equal(owned(await readdir(dir.path)).length,1,'a new time window must not purge reusable candles');
     assert.equal(await readFile(join(dir.path,'keep.txt'),'utf8'),'unrelated');
-    const previous=await cache.session('10:30:00','10:30:04');await previous.read(query,loader);assert.equal(downloads,2);
-    const manifest=JSON.parse(await readFile(join(dir.path,'window.json'),'utf8'));assert.equal(manifest.scope,'10:30:00|10:30:04');
+    assert.deepEqual(await other.read(query,loader),rows());
+    const again=await cache.session('10:30:00','10:30:04');assert.deepEqual(await again.read(query,loader),rows());
+    assert.equal(downloads,1,'A-B-A with the same exact query downloads once');
+    const manifest=JSON.parse(await readFile(join(dir.path,'window.json'),'utf8'));assert.equal(manifest.version,2);
   }finally{await dir.close();}
 });
 
-test('old in-flight downloads cannot restore files after the time window changes',async()=>{
+test('A-B-A across symbols and resolutions downloads each exact key only once',async()=>{
+  const cache=new BacktestHistoryCache();
+  let downloads=0;
+  const load=async()=>{downloads++;return rows();};
+  const a=await cache.session('10:00:00','11:00:00');
+  const b=await cache.session('11:00:00','12:00:00');
+  assert.deepEqual(await a.read(query,load),rows());
+  assert.deepEqual(await b.read(query,load),rows(),'same exact query under another window must hit cache');
+  assert.deepEqual(await b.read({...query,symbol:'ETHUSDT'},load),rows());
+  assert.deepEqual(await a.read({...query,symbol:'ETHUSDT'},load),rows());
+  await a.read({...query,interval:'1m'},async()=>{downloads++;return rows().map(row=>({...row,closeTime:row.closeTime+59_000}));});
+  assert.equal(downloads,3,'one download per distinct symbol/resolution/start/end key');
+});
+
+test('legacy version 1 single-window files are migrated to version 2 keys and reused',async()=>{
+  const dir=await directory();
+  try{
+    const {gzip}=await import('node:zlib');
+    const {promisify}=await import('node:util');
+    const keyOf=(version:number,scope:string|null)=>createHash('sha256').update(JSON.stringify(version===1?[1,scope,query.symbol,query.interval,query.start,query.end]:[2,query.symbol,query.interval,query.start,query.end])).digest('hex');
+    const legacyKey=keyOf(1,'10:30:00|10:30:04'),migratedKey=keyOf(2,null);
+    await writeFile(join(dir.path,`${legacyKey}.json.gz`),await promisify(gzip)(JSON.stringify({version:1,scope:'10:30:00|10:30:04',query,rows:rows()})));
+    await writeFile(join(dir.path,'window.json'),JSON.stringify({version:1,scope:'10:30:00|10:30:04'}));
+    const session=await new BacktestHistoryCache(dir.path).session('11:00:00','12:00:00');
+    assert.deepEqual(await session.read(query,async()=>{assert.fail('Migrated legacy candles must be reused');}),rows());
+    assert.deepEqual(owned(await readdir(dir.path)),[`${migratedKey}.json.gz`]);
+    assert.equal(JSON.parse(await readFile(join(dir.path,'window.json'),'utf8')).version,2);
+  }finally{await dir.close();}
+});
+
+test('an in-flight download completes only its own key after the time window changes',async()=>{
   const dir=await directory();let release!:()=>void,entered!:()=>void;
   const gate=new Promise<void>(resolve=>{release=resolve;}),downloading=new Promise<void>(resolve=>{entered=resolve;});
   try{
     const cache=new BacktestHistoryCache(dir.path),old=await cache.session('10:30:00','10:30:04');
     const pending=old.read(query,async()=>{entered();await gate;return rows();});await downloading;
-    const current=await cache.session('10:31:00','10:31:04');release();await pending;
-    assert.equal(owned(await readdir(dir.path)).length,0);
+    const current=await cache.session('10:31:00','10:31:04');release();assert.deepEqual(await pending,rows());
+    assert.equal(owned(await readdir(dir.path)).length,1,'the finished download persists under its own exact key');
+    assert.deepEqual(await current.read(query,async()=>{assert.fail('Finished download must be reusable under the new window');}),rows());
     const next={...query,start:start+60_000,end:query.end+60_000};await current.read(next,async()=>rows(60_000));
-    assert.equal(owned(await readdir(dir.path)).length,1);
+    assert.equal(owned(await readdir(dir.path)).length,2);
     const restarted=await new BacktestHistoryCache(dir.path).session('10:31:00','10:31:04');
-    assert.deepEqual(await restarted.read(next,async()=>{assert.fail('Should have kept the current window');}),rows(60_000));
+    assert.deepEqual(await restarted.read(next,async()=>{assert.fail('Should have kept the downloaded candles');}),rows(60_000));
+    assert.deepEqual(await restarted.read(query,async()=>{assert.fail('Should have kept the migrated-window candles');}),rows());
   }finally{release();await dir.close();}
 });
 
@@ -131,6 +167,26 @@ test('memory eviction can reread disk and disk capacity removes older owned entr
     const limited=await new BacktestHistoryCache(dir.path,bytes+100,0).session('10:30:00','10:30:04');
     await limited.read({...query,symbol:'SECONDUSDT'},async()=>rows());
     const files=owned(await readdir(dir.path));assert.equal(files.length,1);assert.notEqual(files[0],name);
+  }finally{await dir.close();}
+});
+
+test('budgets are global across windows: a new window evicts the least recently used entry',async()=>{
+  const dir=await directory();
+  try{
+    const first=await new BacktestHistoryCache(dir.path,undefined,0).session('10:00:00','11:00:00');
+    await first.read(query,async()=>rows());
+    const [name]=owned(await readdir(dir.path)),bytes=(await stat(join(dir.path,name))).size;
+    const limited=new BacktestHistoryCache(dir.path,bytes+100,0);
+    const a=await limited.session('10:00:00','11:00:00');
+    assert.deepEqual(await a.read(query,async()=>{assert.fail('First entry should come from disk');}),rows());
+    const b=await limited.session('11:00:00','12:00:00');
+    await b.read({...query,symbol:'SECONDUSDT'},async()=>rows());
+    const files=owned(await readdir(dir.path));
+    assert.equal(files.length,1,'global disk budget must evict across windows, not per window');
+    assert.notEqual(files[0],name);
+    let downloads=0;
+    assert.deepEqual(await a.read(query,async()=>{downloads++;return rows();}),rows());
+    assert.equal(downloads,1,'evicted entry downloads again on demand');
   }finally{await dir.close();}
 });
 

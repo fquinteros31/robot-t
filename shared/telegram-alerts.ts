@@ -8,4 +8,19 @@ export interface TelegramAlertSettings {
   configured: boolean;
   chatId: string;
   error?: string;
+  delivery?: TelegramAlertDeliveryReport;
+}
+
+// B12: verifiable outcome of alert deliveries, kept apart from the retry decision.
+// 'confirmed' = Telegram accepted it; 'uncertain' = sent but not confirmed (never resent,
+// never presented as confirmed); 'skipped' = deliberately not sent; 'temporary-error' =
+// rejected for now and eligible for a later retry once the wait elapses.
+export type TelegramAlertOutcomeStatus = 'confirmed' | 'uncertain' | 'skipped' | 'temporary-error';
+export type TelegramAlertOutcomeKind = 'trade' | 'level' | 'test';
+
+export interface TelegramAlertDeliveryReport {
+  counts: Record<TelegramAlertOutcomeStatus, number>;
+  total: number;
+  last?: { kind: TelegramAlertOutcomeKind; status: TelegramAlertOutcomeStatus; at: number; reason: string };
+  oldestAt?: number;
 }

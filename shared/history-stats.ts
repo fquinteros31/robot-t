@@ -1,4 +1,5 @@
 import Decimal from 'decimal.js';
+import { coinSource } from './coin-stats';
 import type { HistoryFilter, HistoryResult } from './history';
 import { chileLocal } from './schedule';
 import type {Bot} from './types';
@@ -129,13 +130,18 @@ export interface HistoryRead {
   end:number;
   previous?:string;
   next?:string;
+  /** True when a requested cursor no longer exists and the read fell back to the first page. */
+  cursorReset?:boolean;
   groups:{day:string;count:number;total:ReturnType<typeof realizedSummary>;bots:Bot[]}[];
 }
 
 export function dailyRobotPnl(rows:Bot[]){
+  // Same origin classification as Por moneda (coinSource), so the header buckets
+  // always reconcile with the per-coin sources: Manual + Tramos there equals
+  // direct + observed + tiers here.
   return {
-    robot:realizedSummary(rows.filter(bot=>!bot.manualPosition)),
-    tramos:realizedSummary(rows.filter(bot=>bot.manualPosition&&!bot.manualSaleWatch)),
-    observed:realizedSummary(rows.filter(bot=>bot.manualPosition&&bot.manualSaleWatch)),
+    robot:realizedSummary(rows.filter(bot=>coinSource(bot)==='robot')),
+    tramos:realizedSummary(rows.filter(bot=>coinSource(bot)==='tiers')),
+    observed:realizedSummary(rows.filter(bot=>coinSource(bot)==='observed')),
   };
 }

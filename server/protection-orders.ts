@@ -8,6 +8,7 @@ import { BinanceError, type Gateway } from './binance';
 import { bips, D, filter, floorStep, price, quantity } from './rules';
 import type { Store } from './store';
 import { confirmedFills, confirmPositionExits, existingExitParams } from './protection-positions';
+import { protectionReachedEvent } from './protection-activity';
 import { purchaseTime } from './protection-peaks';
 
 type State = NonNullable<Bot['stopProtection']>;
@@ -44,7 +45,8 @@ export function autoProtectionPaused(bot:Bot){
 }
 
 export class ProtectionOrders {
-  constructor(private store:Store, private gateway:()=>Gateway, private now:()=>number) {}
+  constructor(private store:Store, private gateway:()=>Gateway, private now:()=>number, private profileForBot?:(bot:Bot)=>string) {}
+  private profileKey(bot:Bot){return this.profileForBot?.(bot)??this.store.botProfileKey(bot.id);}
 
   recordPeak(bot:Bot,high:string,at:number,source:'live'|'history'){
     const profile=bot.config.stopProtection;
@@ -74,7 +76,7 @@ export class ProtectionOrders {
     const existing = bot.exitOrderHistory.findIndex(previous => previous.orderId === order.orderId);
     if (existing >= 0) bot.exitOrderHistory[existing] = order;
     else bot.exitOrderHistory.push(order);
-    this.store.order(bot.environment, order);
+    this.store.order(bot.environment,order,this.profileKey(bot));
   }
 
   attach(bot:Bot, order:Order, params:Record<string,string>, external:boolean, high?:string, manualStopTier?:number) {
@@ -100,7 +102,7 @@ export class ProtectionOrders {
     state.recoveryAttempts = undefined;
     state.paused = undefined;
     state.userPaused = false;
-    this.store.order(bot.environment, order);
+    this.store.order(bot.environment,order,this.profileKey(bot));
     this.store.save(bot,'STOP_PROTECTION_EXIT_CONFIRMED');
   }
 
@@ -112,7 +114,7 @@ export class ProtectionOrders {
       !D(order.stopPrice || 0).eq(bot.exitOrder.stopPrice || 0) ||
       (order.trailingDelta ?? 0) !== (bot.exitOrder.trailingDelta ?? 0) || !D(order.origQty).eq(bot.exitOrder.origQty)
     )) state.paused = 'La protección cambió fuera del robot.';
-    if (state.paused) this.store.save(bot,'STOP_PROTECTION_PAUSED');
+    if (state.paused) this.store.save(bot,'STOP_PROTECTION_PAUSED',undefined,[],undefined,[{kind:'paused',at:this.now(),data:{kind:'paused',reason:'auto'}}]);
   }
 
   startRecovery(bot:Bot) {
@@ -135,7 +137,7 @@ export class ProtectionOrders {
     const gateway=this.gateway();
     const previous=bot.exitOrder!;
     const buy=bot.entryOrder!;
-    const buys=await confirmedFills(gateway,buy,this.store.orderFills(bot.environment,buy.symbol,buy.orderId));
+    const buys=await confirmedFills(gateway,buy,this.store.orderFills(bot.environment,buy.symbol,buy.orderId,this.profileKey(bot)));
     const verified=await confirmPositionExits(this.store,gateway,bot,info,current,buys,'auto');
     if(this.store.trackingRemoved(bot.id)||autoProtectionPaused(this.store.bot(bot.id)))return;
     if(verified.selected){
@@ -352,7 +354,7 @@ export class ProtectionOrders {
     if ((!profile&&!bot.stopProtection?.recovering&&!bot.stopProtection?.pending) || !bot.averageBuyPrice || !bot.tradingDisabled) return;
     const state = bot.stopProtection ??= protectionState();
     const advanced=this.recordPeak(bot,high,highAt,'live');
-    if(advanced)this.store.save(bot,'STOP_TIER_REACHED');
+    if(advanced){const event=protectionReachedEvent(bot,'live');this.store.save(bot,'STOP_TIER_REACHED',undefined,[],undefined,event?[event]:[]);}
     if (state.pending) {
       if ((state.retryAt ?? 0) > this.now()) return;
       state.retryAt = this.now() + 4000;
@@ -392,8 +394,9 @@ export class ProtectionOrders {
     if (active && !this.gateway().replaceExit) return;
     if (active && !['STOP_LOSS','STOP_LOSS_LIMIT'].includes(bot.exitOrder!.type)) return;
     if (active && (bot.exitOrder?.orderListId??-1)>=0) {
+      const wasPaused=!!state.paused;
       state.paused='La venta pertenece a una lista de órdenes. Selecciona una protección individual para retomar.';
-      this.store.save(bot,'STOP_PROTECTION_ORDER_LIST_PAUSED');
+      this.store.save(bot,'STOP_PROTECTION_ORDER_LIST_PAUSED',undefined,[],undefined,wasPaused?[]:[{kind:'paused',at:this.now(),data:{kind:'paused',reason:'auto'}}]);
       return;
     }
     const threshold = gainPrice(bot.averageBuyPrice,tier.rise);

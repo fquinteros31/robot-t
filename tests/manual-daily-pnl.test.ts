@@ -21,9 +21,11 @@ test('manual P/L uses Chilean sale day, known FIFO costs and one record per fill
     const sell=report(3,'SELL','2.45','300',firstDay+3_600_000,'1');
     ledger.record('account','live',sell);ledger.record('account','retry',sell);
     assert.equal(ledger.summary('account','real','2026-12-09').net,'0');
-    assert.deepEqual(ledger.summary('account','real','2026-12-10'),{
+    const summary=ledger.summary('account','real','2026-12-10');
+    assert.deepEqual({day:summary.day,since:summary.since,net:summary.net,cost:summary.cost,sales:summary.sales,pending:summary.pending,estimated:summary.estimated,interrupted:summary.interrupted},{
       day:'2026-12-10',since:firstDay,net:'37',cost:'262',sales:1,pending:0,estimated:0,interrupted:0,
     });
+    assert.equal(summary.coverage?.status,'unknown','fill-only legacy segments do not prove continuous coverage');
     assert.equal(ledger.summary('other-account','real','2026-12-10').sales,0);
   }finally{store.close();}
 });
@@ -41,9 +43,11 @@ test('managed orders never add to the manual summary and ambiguous live costs re
     ledger.record('account','first',report(4,'SELL','0.5','55',firstDay+3000));
     ledger.record('account','after-reconnect',report(5,'SELL','0.5','60',firstDay+4000));
     ledger.record('account','after-reconnect',report(6,'SELL','1','0.01',firstDay+5000,'0','BTC','SOLBTC'));
-    assert.deepEqual(ledger.summary('account','real','2026-12-09'),{
+    const summary=ledger.summary('account','real','2026-12-09');
+    assert.deepEqual({day:summary.day,since:summary.since,net:summary.net,cost:summary.cost,sales:summary.sales,pending:summary.pending,estimated:summary.estimated,interrupted:summary.interrupted},{
       day:'2026-12-09',since:undefined,net:'15',cost:'100',sales:2,pending:1,estimated:2,interrupted:1,
     });
+    assert.equal(summary.coverage?.status,'partial');
     ledger.releaseSale('real',sell.order,firstDay);
     assert.equal(ledger.summary('account','real','2026-12-09').pending,2);
   }finally{store.close();}

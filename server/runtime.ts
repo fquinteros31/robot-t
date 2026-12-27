@@ -10,17 +10,28 @@ import { checkSpotAccess } from './spot-access';
 import { activationPending, type ActivationJob } from '../shared/activations';
 import { tradingPriority } from './trading-priority';
 import type { EnvironmentHealth } from './runtime-health';
+import type { ServiceLifecycle } from './service-drain';
+import { createHash } from 'node:crypto';
 
 export class Runtime {
   private engines=new Map<Environment,Engine>();
   activationPreparing:(environment:Environment)=>boolean=()=>false;
   private tail:Promise<unknown>=Promise.resolve();
-  constructor(readonly store:Store,private vault:Pick<Vault,'encrypt'|'decrypt'>,private factory:(c:Credentials)=>Gateway=c=>new Binance(c)){
+  private lifecycle?:ServiceLifecycle;
+  constructor(readonly store:Store,private vault:Pick<Vault,'encrypt'|'decrypt'>,private factory:(c:Credentials)=>Gateway=c=>new Binance(c),lifecycle?:ServiceLifecycle){
+    this.lifecycle=lifecycle;
     // Preserve existing installations' encrypted credentials in their own profile.
     const legacy=store.get<string>('credentials');
     if(legacy){const c=vault.decrypt(legacy);if(!store.get(`credentials-${c.environment}`))store.set(`credentials-${c.environment}`,legacy);store.remove('credentials');}
-    this.engines.set('demo',new Engine(store,new Demo(store),Date.now,()=>!this.priority().paused));
-    for(const env of ['testnet','real'] as const){const c=this.credentials(env);if(c)this.engines.set(env,new Engine(store,factory(c),Date.now,()=>!this.priority().paused));}
+    this.engines.set('demo',new Engine(store,new Demo(store),Date.now,()=>!this.priority().paused,lifecycle));
+    for(const env of ['testnet','real'] as const){const c=this.credentials(env);if(c)this.engines.set(env,new Engine(store,factory(c),Date.now,()=>!this.priority().paused,lifecycle));}
+  }
+  attachLifecycle(lifecycle:ServiceLifecycle){
+    this.lifecycle=lifecycle;
+    for(const engine of this.engines.values())engine.attachLifecycle(lifecycle);
+  }
+  resumeAdmissions(){
+    for(const engine of this.engines.values())engine.resumeAdmissions();
   }
   exclusive<T>(fn:()=>Promise<T>){const result=this.tail.then(fn,fn);this.tail=result.catch(()=>{});return result;}
   get environment():Environment {const selected=this.store.get<Environment>('environment')??'demo';return this.engines.has(selected)?selected:'demo';}
@@ -29,6 +40,9 @@ export class Runtime {
   botEngine(id:string){return this.get(this.store.bot(id).environment);}
   manualCapture(env:Environment){
     return this.engines.get(env)?.manualCapture();
+  }
+  profileFor(env:Environment):string|undefined{
+    return this.engines.get(env)?.profileKey();
   }
   deniedEnvironments(){return [...this.engines].filter(([,engine])=>engine.gateway.accessRejected).map(([env])=>env);}
   start(){for(const engine of this.engines.values())engine.start();}
@@ -47,7 +61,8 @@ export class Runtime {
       ||this.store.liveBots().some(b=>b.environment===environment&&isActiveRun(b))
       ||(this.store.get<ActivationJob[]>('activation-queue')??[]).some(job=>job.environment===environment&&activationPending(job));
   }
-  profiles(){return (['testnet','real'] as const).map(environment=>{const c=this.credentials(environment);return {environment,configured:!!c,apiKey:c?`${c.apiKey.slice(0,4)}••••••••${c.apiKey.slice(-4)}`:null,activeBots:this.hasPendingWork(environment)};});}
+  // The browser only learns whether credentials exist; no part of the key is returned.
+  profiles(){return (['testnet','real'] as const).map(environment=>{const c=this.credentials(environment);return {environment,configured:!!c,apiKey:c?'••••••••':null,selectionVersion:c?createHash('sha256').update(`${c.environment}:${c.apiKey}:selection`).digest('hex').slice(0,12):null,activeBots:this.hasPendingWork(environment)};});}
   settings(){const profiles=this.profiles();return {environment:this.environment,configured:profiles.some(p=>p.configured),profiles,availableModes:{demo:true,testnet:profiles[0].configured,real:profiles[1].configured}};}
   async save(c:Credentials){return this.exclusive(async()=>{
     const old=this.engines.get(c.environment);
@@ -65,7 +80,7 @@ export class Runtime {
       });
       if(old)old.stop();
       // Create a fresh Engine per gateway so cached balances and in-flight reads never cross profiles.
-      const engine=new Engine(this.store,gateway,Date.now,()=>!this.priority().paused);
+      const engine=new Engine(this.store,gateway,Date.now,()=>!this.priority().paused,this.lifecycle);
       this.engines.set(c.environment,engine);
       engine.start();
     };

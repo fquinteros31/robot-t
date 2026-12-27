@@ -9,6 +9,19 @@ function aborted(signal:AbortSignal):Error{
   const error=new Error(typeof reason==='string'?reason:'La operación fue cancelada.');
   error.name='AbortError';return error;
 }
+type ApiError=Error & {code?:string;requestId?:string;status?:number};
+function withApiMetadata(error:unknown,message:string):ApiError{
+  const result=new Error(message) as ApiError;
+  if(error instanceof Error){
+    result.name=error.name;
+    const source=error as Error & {code?:unknown;requestId?:unknown;status?:unknown};
+    if(typeof source.code==='string')result.code=source.code;
+    if(typeof source.requestId==='string')result.requestId=source.requestId;
+    if(typeof source.status==='number')result.status=source.status;
+    result.cause=error;
+  }
+  return result;
+}
 function wait(ms:number,signal?:AbortSignal){
   return new Promise<void>((resolve,reject)=>{
     if(signal?.aborted){reject(aborted(signal));return;}
@@ -68,7 +81,7 @@ export async function api<T>(path:string,body?:unknown,method=body===undefined?'
       }
       reportDiagnostic('API_CLIENT_ERROR',{path,method,status,requestId,attempt,durationMs:Math.round(performance.now()-started),retry:method==='GET'&&attempt===0&&isNetworkFailure(error)},error);
       if(method==='GET'&&attempt===0&&isNetworkFailure(error)){await wait(250,signal);continue;}
-      throw new Error(requestErrorMessage(error,method==='GET'));
+      throw withApiMetadata(error,requestErrorMessage(error,method==='GET'));
     }
   }
 }

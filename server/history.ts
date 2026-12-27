@@ -1,7 +1,7 @@
 import { cancelledHistory, isHistoryRun, type CancelledHistoryFilter, type HistoryFilter } from '../shared/history';
 import { canRemovePositionTracking, isActiveRun } from '../shared/execution-state';
 import { activationPending, type ActivationJob } from '../shared/activations';
-import { chileToUtc } from '../shared/schedule';
+import { chileLocal, chileToUtc } from '../shared/schedule';
 import { dailyRobotPnl, groupHistory, realizedSummary, type HistoryOverview, type HistoryRead } from '../shared/history-stats';
 import type { Bot, Environment } from '../shared/types';
 import type { Store } from './store';
@@ -30,19 +30,32 @@ export function deleteFinishedHistory(store:Store,id:string){
   store.deleteHistory(id);
 }
 
-export function createHistoryReader(store:Store){
-  let cache:{key:string;overview:HistoryOverview;rows:{id:string;day:string}[];offsets:Map<string,number>;groups:Map<string,{count:number;total:ReturnType<typeof realizedSummary>}>}|undefined;
+type HistoryCacheEntry={overview:HistoryOverview;rows:{id:string;day:string}[];offsets:Map<string,number>;groups:Map<string,{count:number;total:ReturnType<typeof realizedSummary>}>};
+const HISTORY_CACHE_MAX_ENTRIES=4;
+export function createHistoryReader(store:Store,resolveProfile?:(environment:Environment)=>string|undefined){
+  const cache=new Map<string,HistoryCacheEntry>();
   return (filter:HistoryFilter,size:number,cursor?:string,overviewRevision?:number):HistoryRead=>{
     const revision=store.historyRevision();
-    const key=JSON.stringify([revision,filter]);
-    if(cache?.key!==key){
-      const {byDay,overview}=groupHistory(store.historyCandidates().filter(isHistoryRun),filter);
+    const profiles={demo:resolveProfile?.('demo'),testnet:resolveProfile?.('testnet'),real:resolveProfile?.('real')};
+    const key=JSON.stringify([revision,filter,profiles,store.attributionRevision()]);
+    let entry=cache.get(key);
+    if(entry){cache.delete(key);cache.set(key,entry);}
+    else{
+      const dayRange=filter.day?chileDayRange(filter.day,filter.day):undefined;
+      const visibleBots=store.historyFilteredRows({environment:filter.environment,symbol:filter.symbol,result:filter.result,dayRange},profiles).filter(isHistoryRun);
+      const {byDay,overview:grouped}=groupHistory(visibleBots,{environment:'all',result:'all',symbol:''});
+      const counts=store.historyCounts({environment:filter.environment,symbol:filter.symbol},profiles);
+      const days=[...new Set(store.historyDayTimestamps({environment:filter.environment,symbol:filter.symbol,result:filter.result},profiles).map(closed=>chileLocal(new Date(closed)).slice(0,10)))];
+      const overview:HistoryOverview={...grouped,accounts:counts.accounts,results:counts.results,days};
       const rows=[...byDay].flatMap(([day,bots])=>bots.map(bot=>({id:bot.id,day})));
       const groups=new Map([...byDay].map(([day,bots])=>[day,{count:bots.length,total:realizedSummary(overview.mixed?[]:bots)}]));
-      cache={key,rows,groups,offsets:new Map(rows.map((row,index)=>[row.id,index])),overview};
+      entry={overview,rows,groups,offsets:new Map(rows.map((row,index)=>[row.id,index]))};
+      cache.set(key,entry);
+      while(cache.size>HISTORY_CACHE_MAX_ENTRIES){const oldest=cache.keys().next().value;if(oldest===undefined)break;cache.delete(oldest);}
     }
-    const {rows,groups,overview}=cache;
-    const start=cursor?cache.offsets.get(cursor)??0:0;
+    const {rows,groups,overview}=entry;
+    const cursorReset=cursor!==undefined&&!entry.offsets.has(cursor);
+    const start=cursorReset?0:cursor?entry.offsets.get(cursor)!:0;
     const end=Math.min(start+size,rows.length),page=new Map<string,Bot[]>();
     for(const row of rows.slice(start,end)){
       const bots=page.get(row.day),bot=store.bot(row.id);
@@ -50,7 +63,7 @@ export function createHistoryReader(store:Store){
     }
     const presetRevision=filter.result==='cancelled'?store.presetRevision():undefined;
     const protectedIds=presetRevision===undefined?undefined:protectedHistory(store);
-    return {revision,presetRevision,count:rows.length,start,end,previous:start>0?rows[Math.max(0,start-size)].id:undefined,next:rows[end]?.id,
+    return {revision,presetRevision,count:rows.length,start,end,cursorReset:cursorReset||undefined,previous:start>0?rows[Math.max(0,start-size)].id:undefined,next:rows[end]?.id,
       overview:overviewRevision===revision&&!protectedIds?undefined:{...overview,protectedCount:protectedIds?rows.reduce((count,row)=>count+Number(protectedIds.has(row.id)),0):0},
       groups:[...page].map(([day,bots])=>({day,bots,...groups.get(day)!}))};
   };
@@ -67,8 +80,8 @@ export function chileDayRange(from:string,to:string){
   return [startOfChileDay(from),startOfChileDay(next.toISOString().slice(0,10))] as const;
 }
 
-export function readDailyRobotPnl(store:Store,environment:Environment,day:string){
-  return dailyRobotPnl(store.dailyCompleted(environment,...chileDayRange(day,day)));
+export function readDailyRobotPnl(store:Store,environment:Environment,day:string,profileId?:string){
+  return dailyRobotPnl(store.dailyCompleted(environment,...chileDayRange(day,day),profileId));
 }
 export function removeStoppedTracking(store:Store,id:string,jobs:ActivationJob[]=[]){
   if(store.trackingRemoved(id))return;

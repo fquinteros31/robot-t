@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { activationPending, type ActivationJob } from '../shared/activations';
 import { coinSource,type CoinOrigin,type CoinStats } from '../shared/coin-stats';
 import { isActiveRun } from '../shared/execution-state';
@@ -12,7 +12,7 @@ import { CoinLink } from './CoinLink';
 import { CoinMovements,CoinResults,precise } from './CoinResults';
 import { LivePnl } from './LivePnl';
 import { activityLabel,activityPrice } from './ProtectionActivity';
-import { PROTECTION_ACTIVITY_LIMIT } from '../shared/protection-activity';
+import { PROTECTION_ACTIVITY_LIMIT, type ProtectionHistoryRead } from '../shared/protection-activity';
 import { Alert,date,environmentName,Icon,money } from './ui-common';
 import './coin-stats.css';
 
@@ -28,20 +28,39 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
   const [symbol,setSymbol]=useState(initial?.symbol??'');
   const [input,setInput]=useState(symbol);
   const [range,setRange]=useState(()=>thisMonth());
+  const [autoRange,setAutoRange]=useState(true);
   const [origin,setOrigin]=useState<CoinOrigin>('both');
+  const [chartDay,setChartDay]=useState<string>();
   const [page,setPage]=useState(1);
   const [reload,setReload]=useState(0);
   const [symbols,setSymbols]=useState<{environment:Environment;list:string[];failed?:boolean}>();
   const [read,setRead]=useState<{key:string;data?:CoinStats;error?:string}>();
+  const [historyRead,setHistoryRead]=useState<{key:string;data?:ProtectionHistoryRead}>();
   const {from,to}=range;
   const valid=!!from&&!!to&&from<=to;
   const paused=dashboard?.backgroundPaused;
   const key=symbol&&valid?new URLSearchParams({environment,symbol,from,to,origin,page:String(page)}).toString():'';
   const response=read?.key===key?read:undefined;
+  const historyKey=symbol&&valid?new URLSearchParams({environment,symbol,from,to,size:'200'}).toString():'';
+  const history=historyRead?.key===historyKey?historyRead.data:undefined;
+  useEffect(()=>{
+    if(!historyKey||paused)return;
+    const controller=new AbortController();
+    api<ProtectionHistoryRead>('/stop-protection/history?'+historyKey,undefined,'GET',undefined,controller.signal)
+      .then(data=>{if(!controller.signal.aborted)setHistoryRead({key:historyKey,data});})
+      .catch(()=>{/* The brief activity section remains available; history retries on the next refresh. */});
+    return ()=>controller.abort();
+  },[historyKey,paused,reload,dashboard?.historyVersion]);
+  const serverPage=response?.data?.page;
+  useEffect(()=>{
+    if(serverPage!==undefined&&serverPage!==page)setPage(serverPage);
+  },[serverPage,page]);
   const normalized=normalizeSymbol(input.replaceAll('/','').replace(/\s/g,''));
   const validSymbol=/^[A-Z0-9]+USDT$/.test(normalized)&&normalized.length<=40;
   const select=(pair:string)=>{setSymbol(pair);setInput(pair);setPage(1);};
-  const updateRange=(value:typeof range)=>{setRange(value);setPage(1);};
+  const applyRange=(value:typeof range,automatic:boolean)=>{setAutoRange(automatic);setRange(value);setPage(1);};
+  const updateRange=(value:typeof range)=>applyRange(value,false);
+  const activateAutoRange=()=>applyRange(thisMonth(),true);
   const shiftMonth=(delta:number)=>{
     const month=new Date((from||today()).slice(0,7)+'-01T12:00Z');
     month.setUTCMonth(month.getUTCMonth()+delta);
@@ -49,6 +68,22 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
     month.setUTCMonth(month.getUTCMonth()+1,0);
     updateRange({from:start,to:start.slice(0,7)===today().slice(0,7)?today():month.toISOString().slice(0,10)});
   };
+  const lastCheckedDay=useRef(today());
+  useEffect(()=>{
+    if(!autoRange)return;
+    const checkDay=()=>{
+      const currentDay=today();
+      if(currentDay===lastCheckedDay.current)return;
+      lastCheckedDay.current=currentDay;
+      setRange(thisMonth(currentDay));
+      setPage(1);
+    };
+    const onVisibility=()=>{if(!document.hidden)checkDay();};
+    document.addEventListener('visibilitychange',onVisibility);
+    const timer=setInterval(onVisibility,15_000);
+    checkDay();
+    return ()=>{document.removeEventListener('visibilitychange',onVisibility);clearInterval(timer);};
+  },[autoRange]);
 
   useEffect(()=>{
     if(paused)return;
@@ -57,7 +92,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
       .then(list=>{if(!controller.signal.aborted)setSymbols({environment,list});})
       .catch(()=>{if(!controller.signal.aborted)setSymbols({environment,list:[],failed:true});});
     return ()=>controller.abort();
-  },[environment,paused,reload]);
+  },[environment,paused,reload,dashboard?.historyVersion]);
 
   useEffect(()=>{
     if(!key||paused)return;
@@ -107,7 +142,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
         <label className="field">Hasta<input type="date" value={to} onChange={e=>updateRange({...range,to:e.target.value})}/></label>
         <div className="coin-month">
           <button aria-label="Mes anterior" disabled={!from||from<='0100-01-01'} onClick={()=>shiftMonth(-1)}>‹</button>
-          <button onClick={()=>updateRange(thisMonth())}>Mes actual</button>
+          <button onClick={activateAutoRange}>Mes actual</button>
           <button aria-label="Mes siguiente" disabled={!from||from.slice(0,7)>=today().slice(0,7)} onClick={()=>shiftMonth(1)}>›</button>
         </div>
       </div>
@@ -127,7 +162,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
     </section>:<>
       {key&&!response&&!paused&&<p role="status">Consultando movimientos…</p>}
       {response?.error&&<Alert>{response.error}</Alert>}
-      {response?.data&&<CoinResults data={response.data} origin={origin} environment={environment} from={from}/>}
+      {response?.data&&<CoinResults data={response.data} origin={origin} environment={environment} from={from} selectedDay={chartDay} onSelectedDayChange={setChartDay} history={history}/>}
       <section className="coin-box" aria-label="Seguimiento actual"><h2>Robots y tramos actuales · {symbol}</h2>
         <p>Todos los orígenes en {environmentName[environment]}, independientemente de las fechas. El P/L abierto se muestra aparte.</p>
         {!dashboard?<p>Consultando estado…</p>:!live.length&&!queued.length&&<p>Sin ejecuciones activas ni activaciones pendientes.</p>}

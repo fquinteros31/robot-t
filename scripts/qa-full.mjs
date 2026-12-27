@@ -45,10 +45,19 @@ try{
   for(const step of qaFullSteps()){
     process.stdout.write(`[qa:full] ${step.name}... `);
     const result=await runStep(step);
-    report.steps.push({name:step.name,ok:result.ok,durationMs:result.durationMs,code:result.code??null,signal:result.signal??null,stdoutTail:tail(result.stdout),stderrTail:tail(result.stderr)});
+    // B14.4: keep the step, its test route and the first useful failure visible, plus a synthetic
+    // failure note (no account data) in the QA-only failures folder.
+    const firstFailure=((result.stderr.trim()||result.stdout.trim()).split(/\r?\n/).map(line=>line.trim()).find(Boolean)??'').slice(0,500);
+    const testRoute=step.name.endsWith('-qa.mjs')?`scripts/${step.name}`:null;
+    report.steps.push({name:step.name,testRoute,ok:result.ok,durationMs:result.durationMs,code:result.code??null,signal:result.signal??null,firstFailure:result.ok?undefined:firstFailure,stdoutTail:tail(result.stdout),stderrTail:tail(result.stderr)});
     process.stdout.write(`${result.ok?'ok':'FALLÓ'} (${(result.durationMs/1000).toFixed(1)} s)\n`);
     if(!result.ok){
       failed=true;
+      const failureDirectory=resolve(logDirectory,'qa-failures');
+      await mkdir(failureDirectory,{recursive:true});
+      const stamp=new Date().toISOString().replace(/[:.]/g,'-');
+      await writeFile(resolve(failureDirectory,`qa-full-${step.name.replace(/[^\w.-]/g,'-')}-${stamp}.json`),JSON.stringify({step:step.name,testRoute,firstFailure,at:new Date().toISOString()},null,2),'utf8');
+      console.error(`[qa:full] primer fallo: ${firstFailure||'(sin salida)'}`);
       if(result.stdout.trim())console.error(tail(result.stdout));
       if(result.stderr.trim())console.error(tail(result.stderr));
       break;

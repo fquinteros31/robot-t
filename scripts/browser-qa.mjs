@@ -2,7 +2,7 @@ import { chromium } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import assert from 'node:assert/strict';
 mkdirSync('.logs/qa',{recursive:true});
-const browser=await chromium.launch({channel:'chrome',headless:true});
+const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
 try {
   const page=await browser.newPage({viewport:{width:1440,height:1080}});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));

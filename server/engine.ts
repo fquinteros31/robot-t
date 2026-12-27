@@ -27,6 +27,7 @@ import { BackgroundRead } from './background-read';
 import { tradingPriority } from './trading-priority';
 import { withReadBudget, ReadBudgetError } from './read-budget';
 import { ActivationDeadlineError, assertActivationDeadline } from './activation-deadline';
+import { isServiceDrainingError, ServiceDrainingError, type ServiceLifecycle } from './service-drain';
 import { canRemovePositionTracking, hasUnsentEntryIntent, isActiveRun } from '../shared/execution-state';
 import { isRepeatAttemptRestart } from '../shared/history';
 import { isTransientError, retryDelay } from './transient-error';
@@ -44,6 +45,7 @@ import { configMarketErrors, protectionMarketErrors } from '../shared/market-lim
 import { canSetManualStop, coinProtectionKey, expandProtectionTiers, lockedProtectionTier, protectionTierSchema, STOP_PROFILES_KEY, type ManualStopChange, type ProtectionAction, type StopProtectionProfile } from '../shared/stop-protection';
 import { ProtectionPrices } from './protection-prices';
 import { hasWorkingExit, ProtectionOrders, protectionState, recoveryTrailingPercent } from './protection-orders';
+import { protectionReachedEvent } from './protection-activity';
 import { confirmedBuy, confirmedFills, confirmPositionExits, existingExitParams, positionChoices } from './protection-positions';
 import type { ExecutionReport } from './execution-report';
 import { purchaseTime, readProtectionPeak } from './protection-peaks';
@@ -88,8 +90,11 @@ export class Engine {
   private protectionReads = false;
   private urgentExits = new Map<string,{next:number;attempts:number;working:boolean}>();
   private awaitingBuyReports = new Map<string,(order:Order)=>void>();
-  constructor(readonly store:Store,public gateway:Gateway,private now:()=>number=Date.now,private allowBackground?:()=>boolean){
-    this.protectionOrders=new ProtectionOrders(store,()=>this.gateway,now);
+  private lifecycle?:ServiceLifecycle;
+  private stopped=false;
+  constructor(readonly store:Store,public gateway:Gateway,private now:()=>number=Date.now,private allowBackground?:()=>boolean,lifecycle?:ServiceLifecycle){
+    this.lifecycle=lifecycle;
+    this.protectionOrders=new ProtectionOrders(store,()=>this.gateway,now,bot=>this.botProfileKey(bot));
     const cached=(step:number,interval:'1s'|'1m'|'1h')=>new LowHistory((symbol,start,end)=>{
       if(!this.gateway.lowPrices)throw new Error('Historial de mínimos no disponible');
       return this.gateway.lowPrices(symbol,start,end,interval);
@@ -102,6 +107,25 @@ export class Engine {
     );
   }
   get criticalWorkActive(){return this.activating>0||this.scheduleRunning;}
+  attachLifecycle(lifecycle?:ServiceLifecycle){this.lifecycle=lifecycle;}
+  private get admitting(){return this.lifecycle?.acceptingAdmissions??true;}
+  private trackWork<T>(work:Promise<T>):Promise<T>{return this.lifecycle?this.lifecycle.track(work):work;}
+  private runTracked<T>(fn:()=>Promise<T>):Promise<T>{return this.lifecycle?this.lifecycle.runTracked(fn):fn();}
+  resumeAdmissions(){
+    this.prepareScheduled();
+    void this.runScheduled().catch(error=>diagnostics.log('warn','SCHEDULE_RESUME_FAILED',{environment:this.gateway.environment},error));
+    void this.runLoopRestarts().catch(error=>diagnostics.log('warn','LOOP_RESUME_FAILED',{environment:this.gateway.environment},error));
+    this.runUrgentProtection();
+    void this.runPursuits().catch(error=>diagnostics.log('warn','PURSUIT_RESUME_FAILED',{environment:this.gateway.environment},error));
+  }
+  private async exclusiveBotOperation<T>(id:string,fn:()=>Promise<T>):Promise<T>{
+    // Honor global maintenance already queued; network I/O then locks only this robot.
+    await this.exclusive(async()=>{});
+    const result=(this.botTails.get(id)??Promise.resolve()).then(fn,fn);
+    const tail=result.then(()=>{},()=>{});this.botTails.set(id,tail);
+    void tail.then(()=>{if(this.botTails.get(id)===tail)this.botTails.delete(id);});
+    return result;
+  }
   historicalMinimum(symbol:string,days:number){
     const end=Math.floor(this.now()/1000)*1000;
     return withReadBudget(15_000,()=>this.fixedLowHistory.read(symbol,end-days*86_400_000,end));
@@ -136,17 +160,12 @@ export class Engine {
     };
   }
   exclusive<T>(fn:()=>Promise<T>):Promise<T>{const result=this.tail.then(fn,fn);this.tail=result.catch(()=>{});return result;}
-  async exclusiveBot<T>(id:string,fn:()=>Promise<T>):Promise<T>{
-    // Honor global maintenance already queued; network I/O then locks only this robot.
-    await this.exclusive(async()=>{});
-    const result=(this.botTails.get(id)??Promise.resolve()).then(fn,fn);
-    const tail=result.then(()=>{},()=>{});this.botTails.set(id,tail);
-    void tail.then(()=>{if(this.botTails.get(id)===tail)this.botTails.delete(id);});
-    return result;
+  exclusiveBot<T>(id:string,fn:()=>Promise<T>):Promise<T>{
+    return this.trackWork(this.exclusiveBotOperation(id,fn));
   }
   private manualPnlSegment?:string;
   start(){
-    this.running=true;
+    this.running=true;this.stopped=false;
     const gateway=this.gateway;
     const scope=gateway.manualPnlScope;
     if(scope)for(const bot of this.liveBots())this.store.markManagedOrders(bot);
@@ -162,11 +181,19 @@ export class Engine {
       void this.reconcile(clientId);
     },connected=>{
       if(!scope||this.gateway!==gateway)return;
-      if(!connected){this.manualPnlSegment=undefined;return;}
+      if(!connected){
+        if(this.manualPnlSegment){
+          try{this.store.manualPnl.disconnect(scope,this.manualPnlSegment,this.now(),'disconnected');}
+          catch(error){diagnostics.log('warn','MANUAL_PNL_DISCONNECT_FAILED',{environment:gateway.environment},error);}
+          this.manualPnlSegment=undefined;
+        }
+        return;
+      }
       if(this.manualPnlSegment)return;
       try{
-        this.store.manualPnl.start(scope,this.now());
-        this.manualPnlSegment=randomUUID();
+        const segment=randomUUID();
+        this.store.manualPnl.connect(scope,segment,this.now());
+        this.manualPnlSegment=segment;
       }catch(error){diagnostics.log('warn','MANUAL_PNL_START_FAILED',{environment:gateway.environment},error);}
     });
     this.timer=setInterval(()=>{void this.reconcile();},15_000);this.scheduleTimer=setInterval(()=>{this.prepareScheduled();void this.runScheduled();},1000);this.pursuitTimer=setInterval(()=>{this.runUrgentProtection();void this.runPursuits();},1000);this.prepareScheduled();void this.runScheduled();void this.reconcile();this.loopTimer=setInterval(()=>{void this.runLoopRestarts();},1000);queueMicrotask(()=>{void this.runLoopRestarts();});
@@ -179,18 +206,32 @@ export class Engine {
     try{this.store.telegramTrades.record(scope,order,bot);}
     catch(error){diagnostics.log('warn','TELEGRAM_TRADE_RECORD_FAILED',{symbol:order.symbol},error);}
   }
-  stop(){this.running=false;if(this.loopTimer)clearInterval(this.loopTimer);if(this.timer)clearInterval(this.timer);if(this.scheduleTimer)clearInterval(this.scheduleTimer);if(this.pursuitTimer)clearInterval(this.pursuitTimer);if(this.protectionTimer)clearInterval(this.protectionTimer);this.protectionPrices?.close();this.protectionPrices=undefined;this.protectionSymbols.clear();this.entryPriceSymbols.clear();this.protectionQuotes.clear();this.protectionVersions.clear();this.urgentExits.clear();this.manualPnlSegment=undefined;this.gateway.stop();}
+  stop(){
+    this.running=false;this.stopped=true;
+    const scope=this.gateway.manualPnlScope;
+    if(scope&&this.manualPnlSegment){
+      try{this.store.manualPnl.disconnect(scope,this.manualPnlSegment,this.now(),'engine-stop');}
+      catch(error){diagnostics.log('warn','MANUAL_PNL_DISCONNECT_FAILED',{environment:this.gateway.environment},error);}
+    }
+    if(this.loopTimer)clearInterval(this.loopTimer);if(this.timer)clearInterval(this.timer);if(this.scheduleTimer)clearInterval(this.scheduleTimer);if(this.pursuitTimer)clearInterval(this.pursuitTimer);if(this.protectionTimer)clearInterval(this.protectionTimer);this.protectionPrices?.close();this.protectionPrices=undefined;this.protectionSymbols.clear();this.entryPriceSymbols.clear();this.protectionQuotes.clear();this.protectionVersions.clear();this.urgentExits.clear();this.manualPnlSegment=undefined;this.gateway.stop();
+  }
   manualCapture(){
     const scope=this.gateway.manualPnlScope;
-    if(scope)return {scope,capturing:!!this.manualPnlSegment};
+    if(scope)return {scope,capturing:!!this.manualPnlSegment,segment:this.manualPnlSegment,degraded:this.store.manualPnl.degraded(scope)};
+  }
+  profileKey():string{return this.gateway.manualPnlScope??this.gateway.environment;}
+  botProfileKey(bot:Bot):string{return this.store.profileOfBot(bot.id)??'';}
+  visibleBot(bot:Bot):boolean{
+    const attributed=this.store.profileOfBot(bot.id);
+    return attributed===undefined||attributed===this.profileKey();
   }
   manualDailyPnl(day:string){
     const capture=this.manualCapture();
-    if(capture)return {...this.store.manualPnl.summary(capture.scope,this.gateway.environment,day),capturing:capture.capturing};
+    if(capture)return {...this.store.manualPnl.summary(capture.scope,this.gateway.environment,day,{capturing:capture.capturing,currentSegment:capture.segment}),capturing:capture.capturing,degraded:capture.degraded};
   }
   hasActive(){return this.store.presets().some(p=>p.environment===this.gateway.environment&&p.loopEnabled)||this.liveBots().some(b=>isActiveRun(b));}
-  private currentBots(){return this.store.bots().filter(b=>b.environment===this.gateway.environment);}
-  private liveBots(){return this.store.liveBots().filter(b=>b.environment===this.gateway.environment);}
+  private currentBots(){return this.store.bots().filter(b=>b.environment===this.gateway.environment&&this.visibleBot(b));}
+  private liveBots(){return this.store.liveBots().filter(b=>b.environment===this.gateway.environment&&this.visibleBot(b));}
   recordExecutionReport(report:ExecutionReport){
     const {order,fill}=report;
     if(order.side!=='BUY'||!['FILLED','PARTIALLY_FILLED'].includes(order.status))return;
@@ -199,9 +240,9 @@ export class Engine {
     if(bot.entryOrder&&bot.entryOrder.orderId!==order.orderId||bot.entryParams?.quantity&&!D(bot.entryParams.quantity).eq(order.origQty))return;
     if(D(order.executedQty).lte(0)||D(order.executedQty).gt(order.origQty)||D(fill.qty).gt(order.executedQty))return;
     if(order.status==='FILLED'&&!D(order.executedQty).eq(order.origQty))return;
-    this.store.fills(bot.environment,order.symbol,[fill]);
+    this.store.fills(bot.environment,order.symbol,[fill],this.botProfileKey(bot));
     if(order.status==='FILLED'){
-      this.store.confirmBuyReport(bot.environment,order);
+      this.store.confirmBuyReport(bot.environment,order,this.botProfileKey(bot));
       this.awaitingBuyReports.get(order.clientOrderId)?.(order);
     }
   }
@@ -243,8 +284,8 @@ export class Engine {
     ]);
     const environment=this.gateway.environment;
     const buys=choices.buys.map(buy=>{
-      const tracked=this.store.buyTracking(environment,symbol,buy.orderId);
-      const archived=!tracked&&this.store.buyTracking(environment,symbol,buy.orderId,true);
+      const tracked=this.store.buyTracking(environment,symbol,buy.orderId,false,this.profileKey());
+      const archived=!tracked&&this.store.buyTracking(environment,symbol,buy.orderId,true,this.profileKey());
       const tracking=tracked?(isActiveRun(tracked)?'active':'finished'):archived?'archived':undefined;
       const archivedExitId=archived&&choices.exits.some(exit=>exit.orderId===archived.exitOrder?.orderId)?archived.exitOrder?.orderId:undefined;
       if(!archived)return {...buy,tracking,archivedExitId};
@@ -273,16 +314,16 @@ export class Engine {
     return this.addManualProtection({...input,watchOnly:true});
   }
   async addManualProtection(input:ManualStopInput&{symbol:string;buyOrderId:number;profile?:StopProtectionProfile;watchOnly?:boolean}) {
-    return this.exclusive(async()=>{
+    return this.runTracked(()=>this.exclusive(async()=>{
       if(input.watchOnly?(!input.existingExitId||!!input.profile||input.initialStop!==undefined||input.initialStopPercent!==undefined):!input.profile)throw new Error('El seguimiento de venta requiere una venta existente; la protección por tramos requiere un perfil');
       const {order,fills}=await withReadBudget(25_000,()=>confirmedBuy(this.gateway,input.symbol,input.buyOrderId));
       const environment=this.gateway.environment;
-      const tracked=this.store.buyTracking(environment,input.symbol,order.orderId);
+      const tracked=this.store.buyTracking(environment,input.symbol,order.orderId,false,this.profileKey());
       if(tracked){
         if(!isActiveRun(tracked))throw new Error('La compra ya pertenece a una ejecución finalizada. Selecciona otra compra.');
         throw new Error('La compra ya está en seguimiento. Revisa la posición o el robot que la gestiona.');
       }
-      const archived=this.store.buyTracking(environment,input.symbol,order.orderId,true);
+      const archived=this.store.buyTracking(environment,input.symbol,order.orderId,true,this.profileKey());
       if(archived&&input.watchOnly)throw new Error('El seguimiento de esta compra está archivado. Usa Agregar compra manual en Asegurar tramos.');
       const archivedExits=archived?await this.archivedProtectionExits(archived):undefined;
       if(archivedExits?.open&&input.existingExitId!==archivedExits.open.orderId)
@@ -298,6 +339,7 @@ export class Engine {
         buyQty:order.executedQty,buyCost:cost.toFixed(),sellableQty:netQty.toFixed(),averageBuyPrice:D(order.cummulativeQuoteQty).div(order.executedQty).toFixed(),
         createdAt:now,updatedAt:now,startedAt:now,stopProtection:protectionState(),
       };
+      this.store.attributeBot(bot.id,this.profileKey());
       if(archived){
         // Keep the archived ID retired. A fresh ID prevents old callbacks from updating this position.
         bot.restoredTrackingFrom=archived.id;
@@ -314,7 +356,7 @@ export class Engine {
       }
       await this.activateProtection(bot,input,info,fills);
       return this.store.bot(bot.id);
-    });
+    }));
   }
 
   private async archivedProtectionExits(archived:Bot):Promise<{history:Order[];open?:Order}>{
@@ -361,6 +403,8 @@ export class Engine {
       bot.stopProtection.peakHistoryThrough=Math.ceil((this.gateway.marketNow?.()??this.now())/1000)*1000;
       bot.stopProtection.resumedAfterStop=true;
       await this.activateProtection(bot,input,info,fills);
+      const resumed=this.store.bot(id);
+      this.store.save(resumed,undefined,undefined,[],this.botProfileKey(resumed),[{kind:'resumed',at:this.now(),data:{kind:'resumed'}}]);
       return this.store.bot(id);
     });
   }
@@ -371,10 +415,11 @@ export class Engine {
       if(!bot.config.stopProtection||bot.environment!==this.gateway.environment||finalBot.has(bot.status))throw new Error('La posición ya no está disponible');
       const state=bot.stopProtection??=protectionState();
       if(state.pending)throw new Error('Espera a que Binance confirme el cambio de protección');
+      const wasPaused=!!state.userPaused;
       state.recovering=false;
       state.userPaused=true;
       state.paused='Seguimiento pausado. Se conserva la última orden de venta.';
-      this.store.save(bot,'STOP_PROTECTION_PAUSED_BY_USER');
+      this.store.save(bot,'STOP_PROTECTION_PAUSED_BY_USER',undefined,[],undefined,wasPaused?[]:[{kind:'paused',at:this.now(),data:{kind:'paused',reason:'user'}}]);
       return bot;
     });
   }
@@ -535,7 +580,7 @@ export class Engine {
           .filter(point=>point.time>=afterBuy);
         const peak=peaks.reduce((best,point)=>!best||D(point.price).gte(best.price)?point:best,undefined as {price:string;time:number}|undefined);
         if(this.now()-latest.at>5000){
-          if(peak&&this.protectionOrders.recordPeak(bot,peak.price,peak.time,'live'))this.store.save(bot,'STOP_TIER_REACHED');
+          if(peak&&this.protectionOrders.recordPeak(bot,peak.price,peak.time,'live')){const event=protectionReachedEvent(bot,'live');this.store.save(bot,'STOP_TIER_REACHED',undefined,[],undefined,event?[event]:[]);}
           return;
         }
         const oldOrder=bot.exitOrder?.orderId;
@@ -601,7 +646,8 @@ export class Engine {
           if(!peak)return;
           const advanced=this.protectionOrders.recordPeak(bot,peak.high,peak.time,'history');
           state.peakHistoryThrough=end;
-          this.store.save(bot,advanced?'STOP_TIER_RECOVERED_FROM_HISTORY':undefined);
+          const reachedEvent=advanced?protectionReachedEvent(bot,'history'):undefined;
+          this.store.save(bot,advanced?'STOP_TIER_RECOVERED_FROM_HISTORY':undefined,undefined,[],undefined,reachedEvent?[reachedEvent]:[]);
           if(advanced)this.protectionVersions.delete(bot.id);
         });
       }).catch(error=>diagnostics.log('warn','STOP_PEAK_HISTORY_ERROR',{symbol,environment:gateway.environment},error))
@@ -655,7 +701,7 @@ export class Engine {
     return {...this.dashboardFor(balance.value?.account,rows),connected:!!balance.value&&!balance.error,balanceError:balance.error,balancePending:balance.pending,balanceUpdatedAt:balance.value?.updatedAt};
   }
   private dashboardFor(account?:Account,rows?:Bot[]):Dashboard{
-    const usdt=account?.balances.find(b=>b.asset==='USDT')??{free:'0',locked:'0'};const bots=rows?rows.filter(b=>b.environment===this.gateway.environment):this.currentBots();
+    const usdt=account?.balances.find(b=>b.asset==='USDT')??{free:'0',locked:'0'};const bots=rows?rows.filter(b=>b.environment===this.gateway.environment&&this.visibleBot(b)):this.currentBots();
     const reserved=bots.reduce((s,b)=>s.add(this.remainingReserve(b)),D(0));
     let invested=D(0),valuedInvested=D(0),pnl=D(0),openPositionsCount=0,openPositionsUnpriced=0,openPositionsStale=0;
     for(const bot of bots){
@@ -688,17 +734,23 @@ export class Engine {
   private registerFixedSchedule(config:BotConfig,requestId:string,presetId?:string):Bot{
     const existing=this.store.findBot(requestId);
     if(existing){if(existing.environment!==this.gateway.environment||JSON.stringify({...existing.config,reservePercent:0})!==JSON.stringify(config))throw new Error('La solicitud ya existe con otra configuración');return existing;}
+    if(!this.admitting)throw new ServiceDrainingError();
     const scheduledAt=chileToUtc(config.scheduledLocal!);
     if(Date.parse(scheduledAt)<=this.now())throw new Error('El inicio programado debe ser una fecha y hora futuras de Chile');
     if(config.loop&&presetId){if(!this.store.preset(presetId).loopEnabled)throw new Error('El loop fue detenido; no se iniciará otra compra');if(this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b)))throw new Error('La repetición ya tiene una entrada o posición activa');}
     const token=requestId.replaceAll('-',''),now=new Date(this.now()).toISOString();
     const reserved=D(config.capital).toFixed();
     const bot:Bot={id:requestId,presetId,environment:this.gateway.environment,config,status:'SCHEDULED',scheduledAt,capitalReserved:reserved,entryClientId:`rb${token}`,exitClientId:`rs${token}`,entrySubmitted:false,exitSubmitted:false,tradingDisabled:false,createdAt:now,updatedAt:now};
+    this.store.attributeBot(bot.id,this.profileKey());
     if(config.loop){bot.loopCumulativePnlPercent='0';bot.loopSessionId=requestId;bot.loopIteration=1;bot.loopBuyCount=0;}
     // A scheduled BUY is validated against fresh permissions, balance and market data at its due time.
     this.store.save(bot,'ROBOT_SCHEDULED');return bot;
   }
   async create(config:BotConfig,requestId:string,presetId?:string,generalStartedAt?:string,repeatSession?:{id:string;buys:number;cycle?:number;startPrice?:string;pnlPercent?:string;pnlUsdt?:string},startDeadlineAt?:string,secondOpportunityOf?:string):Promise<Bot>{
+    if(!this.store.findBot(requestId)&&!this.admitting)throw new ServiceDrainingError();
+    return this.trackWork(this.createOperation(config,requestId,presetId,generalStartedAt,repeatSession,startDeadlineAt,secondOpportunityOf));
+  }
+  private async createOperation(config:BotConfig,requestId:string,presetId?:string,generalStartedAt?:string,repeatSession?:{id:string;buys:number;cycle?:number;startPrice?:string;pnlPercent?:string;pnlUsdt?:string},startDeadlineAt?:string,secondOpportunityOf?:string):Promise<Bot>{
     this.activating++;
     try{return await this.createRun(config,requestId,presetId,generalStartedAt,repeatSession,startDeadlineAt,secondOpportunityOf);}
     finally{this.activating--;}
@@ -730,7 +782,9 @@ export class Engine {
     assertActivationDeadline(startDeadlineAt,this.now());
     if(generalStartedAt&&config.cancelAfterMinutes&&this.now()>=Date.parse(generalStartedAt)+config.cancelAfterMinutes*60_000)throw new Error('Plazo general agotado; no se iniciará otro ciclo');
     if(config.loop&&presetId&&!this.store.preset(presetId).loopEnabled)throw new Error('El loop fue detenido durante la validación; no se enviará otra compra');
+    if(!this.admitting)throw new ServiceDrainingError();
     const token=requestId.replaceAll('-','');const now=new Date(this.now()).toISOString();const bot:Bot={id:requestId,presetId,environment:this.gateway.environment,config,status:preview.scheduledAt?'SCHEDULED':'CREATING',scheduledAt:preview.scheduledAt,capitalReserved:preview.reserved,entryClientId:`rb${token}`,exitClientId:`rs${token}`,entrySubmitted:false,exitSubmitted:false,tradingDisabled:false,createdAt:now,updatedAt:now};
+    this.store.attributeBot(bot.id,this.profileKey());
     if(config.loop){bot.loopCumulativePnlUsdt=repeatSession?.pnlUsdt;bot.loopCumulativePnlPercent=repeatSession?.pnlPercent??'0';bot.loopSessionId=repeatSession?.id??requestId;bot.loopIteration=(repeatSession?.cycle??0)+1;bot.loopBuyCount=repeatSession?.buys??0;if(!preview.scheduledAt)bot.loopSessionStartPrice=repeatSession?.startPrice??preview.price;}
     bot.secondOpportunityOf=secondOpportunityOf;bot.startDeadlineAt=startDeadlineAt;bot.strategyOpenPrice=preview.price;bot.entryStrategy='main';bot.entryReferencePrice=preview.price;bot.entryCurrentPrice=preview.price;bot.entryPriceUpdatedAt=now;
     if(preview.scheduledAt){this.store.save(bot,'ROBOT_SCHEDULED');return bot;}
@@ -745,7 +799,7 @@ export class Engine {
     try{
       // Durable intent BEFORE network I/O. Never blindly replay after a timeout/crash.
       bot.startedAt=new Date(this.now()).toISOString();bot.generalStartedAt=generalStartedAt??bot.startedAt;bot.cancellationReferencePrice=preview.price;bot.entryAttemptStartedAt=bot.startedAt;bot.entrySubmitted=true;this.seedWeakness(bot);this.store.save(bot,'ENTRY_SENT');
-      bot.entryOrder=await this.gateway.place({...preview.params,newClientOrderId:bot.entryClientId});this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);bot.status='ENTRY_PENDING';this.store.save(bot,'ENTRY_ACCEPTED');
+      bot.entryOrder=await this.gateway.place({...preview.params,newClientOrderId:bot.entryClientId});this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));bot.status='ENTRY_PENDING';this.store.save(bot,'ENTRY_ACCEPTED');
       const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});
       await this.reconcileBot(bot);
       this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});
@@ -790,6 +844,7 @@ export class Engine {
       const readAt=Math.min(this.scheduleAccess.lastReadAt('permissions'),this.scheduleWarmup.lastReadAt(symbol));
       const preparation={status,message,...(Number.isFinite(readAt)?{checkedAt:new Date(readAt).toISOString()}:{})};
       if(JSON.stringify(preparation)!==JSON.stringify(bot.preparation)){
+        if(this.stopped)continue;
         // No await between rechecking the state and writing: a cancelled run stays cancelled.
         const fresh=this.store.bot(bot.id);if(fresh.status!=='SCHEDULED'||fresh.userStopRequested)continue;
         fresh.preparation=preparation;this.store.save(fresh);diagnostics.log('info','SCHEDULE_PREFLIGHT',{botId:bot.id,symbol,...preparation});
@@ -797,6 +852,10 @@ export class Engine {
     }
   }
   async runScheduled(){
+    if(this.scheduleRunning||!this.admitting)return;
+    return this.runTracked(()=>this.runScheduledWork());
+  }
+  private async runScheduledWork(){
     if(this.scheduleRunning)return;
     const ready=(bot:Bot)=>bot.status==='SCHEDULED'&&Date.parse(bot.scheduledAt!)<=this.now()&&(!bot.scheduledRetryAt||Date.parse(bot.scheduledRetryAt)<=this.now()||this.now()-Date.parse(bot.scheduledAt!)>START_GRACE_MS);
     const candidates=this.liveBots().filter(ready).sort((a,b)=>Date.parse(a.scheduledAt!)-Date.parse(b.scheduledAt!));
@@ -825,6 +884,7 @@ export class Engine {
       const due=candidates;
       diagnostics.log('info','SCHEDULE_DISPATCH',{environment:this.gateway.environment,count:due.length,queueWaitMs:this.now()-queuedAt});
       const start=async(candidate:Bot)=>{
+        if(!this.admitting)return;
         let bot=this.store.bot(candidate.id);if(!ready(bot))return;
         let stage='espera del motor';
         const validatingAt=this.now();
@@ -856,9 +916,11 @@ export class Engine {
             opening=await withReadBudget(remainingValidation(),()=>pending!);
           }
           const quotedAt=this.now();
+          if(!this.admitting)return;
           await this.exclusiveBot(bot.id,async()=>{
           if(this.store.trackingRemoved(bot.id))return;
           bot=this.store.bot(bot.id);if(!ready(bot))return;if(this.retireLegacyNearLow(bot))return;
+          if(!this.admitting)return;
           if(hasCapitalFallback(bot.config))stage='saldo disponible antes del envío';
           const freshAccount=hasCapitalFallback(bot.config)
             ?await withReadBudget(remainingValidation(),()=>this.gateway.account()):account;
@@ -874,6 +936,8 @@ export class Engine {
           if(this.store.bot(bot.id).userStopRequested){this.requestStop(bot.id);return;}
           bot.error=undefined;bot.scheduledRetryAt=undefined;bot.scheduledRetryCount=undefined;
           if(bot.config.loop){bot.loopSessionStartPrice??=opening??current;if(this.checkLoopRise(bot,current)){this.stopBeforeBuy(bot,'SCHEDULED_LOOP_SESSION_RISE_STOPPED',loopRiseMessage(bot));return;}}
+          if(!this.admitting)return;
+          if(bot.config.loop&&bot.presetId&&!this.store.presets().some(p=>p.id===bot.presetId&&p.environment===bot.environment&&p.loopEnabled))throw new Error('El loop fue detenido durante la validación programada; no se enviará otra compra');
           if(!bot.config.loop&&!bot.config.pursuitOnly&&bot.config.startDelaySeconds!==undefined&&opening!==undefined){this.beginDelayedStart(bot,opening,bot.scheduledAt!);await this.waitForStart(bot);return;}
           if(bot.config.pursuitOnly||bot.config.loopActivationDropPercent!==undefined||bot.config.loop&&bot.config.nearLow){bot.cancellationReferencePrice=current;bot.status='WAITING_DROP';bot.startedAt=new Date(this.now()).toISOString();bot.generalStartedAt=bot.startedAt;bot.entryAttemptStartedAt=bot.startedAt;bot.dropReferencePrice=current;if(bot.config.loop&&bot.config.nearLow)bot.nearLowState={startedAt:bot.scheduledAt!};this.store.save(bot,bot.config.pursuitOnly?'SCHEDULED_PURSUIT_ONLY_WAITING_DROP':'SCHEDULED_LOOP_WAITING_ACTIVATION_DROP');if(bot.config.loop&&bot.config.nearLow)await this.waitForDrop(bot);return;}
           // Persist each distinct BUY intent before sending. Lost replies are reconciled, never replayed.
@@ -883,7 +947,7 @@ export class Engine {
           stage='envío de la entrada';
           const sendStarted=this.now();
           try{
-            bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);this.recordLoopPurchase(bot,bot.entryOrder);bot.entryConfirmedAt=new Date(this.now()).toISOString();bot.status='ENTRY_PENDING';this.store.save(bot,'ENTRY_ACCEPTED');
+            bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));this.recordLoopPurchase(bot,bot.entryOrder);bot.entryConfirmedAt=new Date(this.now()).toISOString();bot.status='ENTRY_PENDING';this.store.save(bot,'ENTRY_ACCEPTED');
             const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});
             if(bot.entryOrder.status==='FILLED'||bot.userStopRequested){try{await this.reconcileBot(bot);this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});}catch(error){this.reconciliationFailure(bot,error);}}
           }catch(error){this.failEntry(bot,error,'SCHEDULE_START_ERROR','Inicio programado: ');return;}
@@ -926,7 +990,7 @@ export class Engine {
     // FILLED is final. Re-reading a confirmed purchase must not delay its pending protection.
     if(bot.entryOrder?.status==='FILLED'&&bot.entryConfirmedAt)return bot.entryOrder;
     const id=bot.entryClientId;
-    const reported=()=>bot.entrySubmitted?this.store.buyReport(bot.environment,id):undefined;
+    const reported=()=>bot.entrySubmitted?this.store.buyReport(bot.environment,id,this.botProfileKey(bot)):undefined;
     try{
       let order=reported();
       if(!order){
@@ -1101,12 +1165,13 @@ export class Engine {
         }
         // Recheck durable state after the last read, then persist intent before sending.
         if(!this.recoverableEntry(bot))return;
+        if(!this.admitting)return;
         bot.startedAt??=new Date(this.now()).toISOString();bot.entryAttemptStartedAt??=bot.startedAt;bot.entrySubmitted=true;this.seedWeakness(bot);this.store.save(bot,'ENTRY_SENT_AFTER_RESTART');
         bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');bot.status='ENTRY_PENDING';this.store.save(bot,'ENTRY_ACCEPTED');
       }
       return;
     }
-    this.verify(bot,entry,'BUY');bot.entryOrder=entry;this.store.order(bot.environment,entry);this.recordLoopPurchase(bot,entry);
+    this.verify(bot,entry,'BUY');bot.entryOrder=entry;this.store.order(bot.environment,entry,this.botProfileKey(bot));this.recordLoopPurchase(bot,entry);
     if(this.store.bot(bot.id).userStopRequested)bot.userStopRequested=true;
     if(bot.userStopRequested||bot.generalCancelRequested||bot.loopRiseStopped){await this.settleUserStop(bot,entry);return;}
     // Resolve the native order before consulting market data for optional entry guards.
@@ -1125,7 +1190,7 @@ export class Engine {
         try{await this.gateway.cancel(bot.config.symbol,bot.entryClientId);}catch{/* Query the exchange to resolve cancellation/fill races and lost replies. */}
         entry=await this.gateway.order(bot.config.symbol,bot.entryClientId,bot.entryOrder?.orderId,bot.entryAttemptStartedAt);
         if(!entry)throw new Error('Persecución: cancelación sin confirmar; no se enviará la segunda entrada');
-        this.verify(bot,entry,'BUY');bot.entryOrder=entry;this.store.order(bot.environment,entry);this.recordLoopPurchase(bot,entry);
+        this.verify(bot,entry,'BUY');bot.entryOrder=entry;this.store.order(bot.environment,entry,this.botProfileKey(bot));this.recordLoopPurchase(bot,entry);
       }
       if(entry.status==='CANCELED'&&D(entry.executedQty).isZero()){
         if(bot.config.pursuit&&!bot.pursuitUsed&&bot.entryCancelReason==='drop'&&!this.generalDeadlineDue(bot)){await this.startPursuit(bot);return;}
@@ -1244,7 +1309,7 @@ export class Engine {
       this.verify(bot,order,'BUY');
       if(!terminal.has(order.status)){try{await this.gateway.cancel(bot.config.symbol,bot.entryClientId);}catch{/* Resolve accepted cancellation or simultaneous fills by querying. */}order=await this.gateway.order(bot.config.symbol,bot.entryClientId,order.orderId,bot.entryAttemptStartedAt);}
       if(!order||!terminal.has(order.status)){bot.status='ERROR';bot.error='Cancelación de BUY sin confirmar; no se enviará otra entrada.';this.store.save(bot,'ENTRY_TRANSITION_UNCONFIRMED');return;}
-      this.verify(bot,order,'BUY');bot.entryOrder=order;this.store.order(bot.environment,order);
+      this.verify(bot,order,'BUY');bot.entryOrder=order;this.store.order(bot.environment,order,this.botProfileKey(bot));
       if(D(order.executedQty).gt(0)){bot.routeTransition=undefined;this.disableLoop(bot);bot.status='ENTRY_FILLED';this.store.save(bot,'ENTRY_TRANSITION_PURCHASE_CONFIRMED');await this.protect(bot);return;}
       bot.entryOrderHistory=[...(bot.entryOrderHistory??[]),order];bot.firstEntryOrder??=order;
       bot.entryOrder=undefined;bot.entrySubmitted=false;bot.entryParams=undefined;bot.entryConfirmedAt=undefined;
@@ -1255,6 +1320,7 @@ export class Engine {
     bot.entryTrackingAt=undefined;bot.entryTrackingPrice=undefined;bot.entryTrackingPriceSource=undefined;bot.entryObservedLow=undefined;bot.entryObservedHigh=undefined;
     bot.status='WAITING_SIGNAL';this.store.save(bot,'ENTRY_PREVIOUS_ROUTE_CONFIRMED_CLOSED');
     if(!transition.target){bot.routeTransition=undefined;const remaining=!!bot.config.pursuit&&!bot.pursuitUsed&&!bot.pursuitFailed||!!bot.config.pullback&&!bot.pullbackState?.invalidated&&!bot.pullbackState?.attempted;if(!remaining){this.stopBeforeBuy(bot,'ENTRY_ROUTES_EXHAUSTED',transition.reason);return;}this.store.save(bot,'ENTRY_ROUTE_RETIRED');return;}
+    if(!this.admitting)return;
     if(transition.target==='pursuit'){
       bot.routeTransition=undefined;this.store.save(bot,'PURSUIT_ROUTE_SELECTED');await this.startPursuit(bot);return;
     }
@@ -1267,13 +1333,14 @@ export class Engine {
     const fresh=this.store.bot(bot.id);
     if(fresh.userStopRequested||fresh.generalCancelRequested||this.generalDeadlineDue(bot)){bot.routeTransition=undefined;bot.userStopRequested=fresh.userStopRequested;this.stopBeforeBuy(bot,'PULLBACK_STOPPED_BEFORE_SEND');return;}
     if(bot.pullbackState!.invalidated){bot.routeTransition=undefined;this.store.save(bot,'PULLBACK_INVALIDATED_BEFORE_SEND');return;}
+    if(!this.admitting){bot.routeTransition=transition;bot.status='WAITING_SIGNAL';this.store.save(bot);return;}
     bot.entryStrategy='pullback';bot.entryClientId=`rk${bot.id.replaceAll('-','')}`;bot.entryReferencePrice=current;bot.entryCurrentPrice=current;
     const target=pendingEntryBudget(bot,account);
     try{bot.entryParams={...entryParams(effectiveEntryConfig(bot.config,false,true),info,current,target.toFixed()),newClientOrderId:bot.entryClientId};}
     catch(error){bot.pullbackState!.invalidated=true;bot.pullbackState!.reason=`Pullback no enviado: ${this.message(error)}`;bot.error=bot.pullbackState!.reason;this.store.save(bot,'PULLBACK_INVALID_PARAMETERS');return;}
     if(hasCapitalFallback(bot.config))bot.capitalReserved=target.toFixed();
     bot.pullbackState!.attempted=true;bot.routeTransition=undefined;bot.entrySubmitted=true;this.seedWeakness(bot);bot.entryAttemptStartedAt=new Date(this.now()).toISOString();bot.status='CREATING';bot.error=undefined;this.store.save(bot,'PULLBACK_ENTRY_SENT');
-    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);bot.status='ENTRY_PENDING';this.store.save(bot,'PULLBACK_ENTRY_ACCEPTED');await this.reconcileBot(bot);}catch(error){this.failEntry(bot,error,'PULLBACK_ENTRY_ERROR');}
+    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));bot.status='ENTRY_PENDING';this.store.save(bot,'PULLBACK_ENTRY_ACCEPTED');await this.reconcileBot(bot);}catch(error){this.failEntry(bot,error,'PULLBACK_ENTRY_ERROR');}
     }finally{this.activating--;}
   }
 
@@ -1365,6 +1432,7 @@ export class Engine {
   private async waitForStart(bot:Bot,observedQuote?:string){
     if(this.retireLegacyNearLow(bot))return;
     if(bot.userStopRequested||bot.generalCancelRequested||this.generalDeadlineDue(bot)){this.startStopped(bot,bot.entryCurrentPrice??bot.openingPrice!);return;}
+    if(!this.admitting)return;
     const current=observedQuote??await withReadBudget(8_000,()=>this.gateway.ticker(bot.config.symbol));
     if(this.startStopped(bot,current))return;
     if(isPursuitDropDue(bot,current)){await this.startPursuit(bot);return;}
@@ -1377,6 +1445,7 @@ export class Engine {
       if(this.startStopped(bot,quote))return;
       if(isPursuitDropDue(bot,quote)){await this.startPursuit(bot);return;}
       const guard=openCancellationReason(bot,'touch')??openCancellationReason(bot,'at-start');if(guard){this.cancelMainEntry(bot,guard);return;}
+      if(!this.admitting)return;
       const rawActivation=bot.config.activationMode==='percent'?D(bot.openingPrice!).mul(D(1).add(D(bot.config.activationValue).div(100))):D(bot.config.activationValue);
       const activation=bot.config.activationMode==='none'?D(0):D(price(rawActivation,info,bot.config.activationMode==='percent'?'up':'down'));
       const config=bot.config.activationMode==='none'||activation.lte(quote)?{...bot.config,activationMode:'none' as const,activationValue:0}:{...bot.config,activationMode:'price' as const,activationValue:activation.toNumber()};
@@ -1386,13 +1455,14 @@ export class Engine {
       this.entryTiming(bot,'wait',{durationMs:Math.max(0,this.now()-Date.parse(bot.startedAt??new Date(this.now()).toISOString())),nextCheckAt:new Date(this.now()).toISOString()});
       bot.entryAttemptStartedAt=new Date(this.now()).toISOString();bot.entrySubmitted=true;this.seedWeakness(bot);bot.status='CREATING';bot.error=undefined;this.store.save(bot,'DELAYED_ENTRY_SENT');
       const sendStarted=this.now();
-      try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);bot.status='ENTRY_PENDING';this.store.save(bot,'DELAYED_ENTRY_ACCEPTED');const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});await this.reconcileBot(bot);this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});}catch(error){this.failEntry(bot,error,'DELAYED_ENTRY_ERROR');}
+      try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));bot.status='ENTRY_PENDING';this.store.save(bot,'DELAYED_ENTRY_ACCEPTED');const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});await this.reconcileBot(bot);this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});}catch(error){this.failEntry(bot,error,'DELAYED_ENTRY_ERROR');}
     }finally{this.activating--;}
   }
   private async waitForDrop(bot:Bot){
     if(bot.loopRiseStopped){this.stopBeforeBuy(bot,'RESTORED_LOOP_SESSION_RISE_STOPPED',loopRiseMessage(bot));return;}
     const stopUnsent=()=>{bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=undefined;this.disableLoop(bot);this.store.save(bot,'UNSENT_DROP_WAIT_STOPPED');};
     if(bot.userStopRequested||bot.generalCancelRequested||this.generalDeadlineDue(bot)){if(this.generalDeadlineDue(bot))bot.generalCancelRequested=true;stopUnsent();return;}
+    if(!this.admitting)return;
     if(!bot.config.loop&&(bot.config.pursuitOnly||bot.mainEntryCancelled)){
       const current=await withReadBudget(8_000,()=>this.gateway.ticker(bot.config.symbol));bot.entryCurrentPrice=current;bot.entryPriceUpdatedAt=new Date(this.now()).toISOString();bot.entryMarketError=undefined;this.store.save(bot);
       const latest=this.store.bot(bot.id);if(latest.userStopRequested||latest.generalCancelRequested||this.generalDeadlineDue(bot)){bot.userStopRequested=latest.userStopRequested;bot.generalCancelRequested=latest.generalCancelRequested||this.generalDeadlineDue(bot);stopUnsent();return;}
@@ -1425,13 +1495,14 @@ export class Engine {
     if(expired()){restart();return;}
     if(!bot.config.nearLow){const confirmedTrigger=reference(activationPrice);this.store.save(bot);if(D(activationPrice).gt(confirmedTrigger))return;}
     if(bot.config.nearLow){if(!await this.checkNearLow(bot,activationPrice,true))return;activationPrice=bot.entryCurrentPrice!;if(this.store.bot(bot.id).userStopRequested||this.generalDeadlineDue(bot)){stopUnsent();return;}if(this.checkLoopRise(bot,activationPrice)){this.stopBeforeBuy(bot,'NEAR_LOW_RISE_STOPPED',loopRiseMessage(bot));return;}if(D(activationPrice).gt(reference(activationPrice)))return;}
+    if(!this.admitting)return;
     const target=pendingEntryBudget(bot,account);
     bot.entryParams={...entryParams(bot.config,info,activationPrice,target.toFixed()),newClientOrderId:bot.entryClientId};bot.cancellationReferencePrice=activationPrice;bot.entryReferencePrice=activationPrice;bot.entryCurrentPrice=activationPrice;bot.dropActivatedAt=new Date(this.now()).toISOString();
     if(hasCapitalFallback(bot.config))bot.capitalReserved=target.toFixed();
     this.entryTiming(bot,'wait',{durationMs:Math.max(0,this.now()-Date.parse(bot.startedAt??bot.dropActivatedAt)),nextCheckAt:new Date(this.now()).toISOString()});
     bot.dropWindow=undefined;bot.entryAttemptStartedAt=bot.dropActivatedAt;bot.entrySubmitted=true;this.seedWeakness(bot);bot.status='CREATING';bot.error=undefined;this.store.save(bot,'DROP_ACTIVATION_ENTRY_SENT');
     const sendStarted=this.now();
-    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);bot.status='ENTRY_PENDING';this.store.save(bot,'DROP_ACTIVATION_ENTRY_ACCEPTED');const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});await this.reconcileBot(bot);this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});}catch(error){this.failEntry(bot,error,'DROP_ACTIVATION_ENTRY_ERROR');}
+    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));bot.status='ENTRY_PENDING';this.store.save(bot,'DROP_ACTIVATION_ENTRY_ACCEPTED');const sentAt=this.now();this.entryTiming(bot,'send',{durationMs:Math.max(0,sentAt-sendStarted),orderId:bot.entryOrder.orderId,nextCheckAt:nextCheckAt(sentAt)});await this.reconcileBot(bot);this.entryTiming(bot,'confirmation',{durationMs:Math.max(0,this.now()-sentAt),status:bot.status,nextCheckAt:nextCheckAt(this.now())});}catch(error){this.failEntry(bot,error,'DROP_ACTIVATION_ENTRY_ERROR');}
     }finally{if(prioritized)this.activating--;}
   }
   private checkLoopRise(bot:Bot,current:string){
@@ -1487,6 +1558,7 @@ export class Engine {
     try{await Promise.all(Array.from({length:Math.min(8,candidates.length)},async()=>{while(next<candidates.length)await poll(candidates[next++]);}));}finally{this.pursuitRunning=false;}
   }
   private async startPursuit(bot:Bot){
+    if(!this.admitting)return;
     this.activating++;try{await this.startPursuitRun(bot);}finally{this.activating--;}
   }
   private async startPursuitRun(bot:Bot){
@@ -1508,6 +1580,7 @@ export class Engine {
     const params=entryParams(effectiveEntryConfig(bot.config,true),info,current,target.toFixed());
     if(this.store.bot(bot.id).userStopRequested){bot.userStopRequested=true;if(!bot.entrySubmitted){this.stopBeforeBuy(bot,'UNSENT_PURSUIT_STOPPED');return;}await this.settleUserStop(bot,bot.entryOrder!);return;}
     if(this.generalDeadlineDue(bot)){bot.generalCancelRequested=true;this.disableLoop(bot);this.store.save(bot,'GENERAL_CANCELLATION_REQUESTED');if(!bot.entrySubmitted){this.stopBeforeBuy(bot,'UNSENT_PURSUIT_DEADLINE');return;}await this.settleUserStop(bot,bot.entryOrder!);return;}
+    if(!this.admitting)return;
     bot.entryStrategy='pursuit';bot.weaknessActivationPrice=undefined;bot.weaknessActivatedAt=undefined;bot.firstEntryOrder??=bot.entryOrder;bot.pursuitUsed=true;bot.pursuitCancelRequested=false;bot.entryCancelReason=undefined;bot.entryClientId=`rp${bot.id.replaceAll('-','')}`;
     bot.entryOrder=undefined;bot.entrySubmitted=false;bot.entryParams={...params,newClientOrderId:bot.entryClientId};
     if(hasCapitalFallback(bot.config))bot.capitalReserved=target.toFixed();
@@ -1515,7 +1588,7 @@ export class Engine {
     bot.entryTrackingAt=undefined;bot.entryTrackingPrice=undefined;bot.entryTrackingPriceSource=undefined;bot.entryObservedLow=undefined;bot.entryObservedHigh=undefined;
     bot.status='CREATING';bot.error=undefined;this.store.save(bot,'PURSUIT_ENTRY_PREPARED');
     bot.entryAttemptStartedAt=new Date(this.now()).toISOString();bot.entrySubmitted=true;this.seedWeakness(bot);this.store.save(bot,'PURSUIT_ENTRY_SENT');
-    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder);
+    try{bot.entryOrder=await this.gateway.place(bot.entryParams);this.verify(bot,bot.entryOrder,'BUY');this.store.order(bot.environment,bot.entryOrder,this.botProfileKey(bot));
       bot.status='ENTRY_PENDING';this.store.save(bot,'PURSUIT_ENTRY_ACCEPTED');await this.reconcileBot(bot);
     }catch(e){this.failEntry(bot,e,'PURSUIT_ENTRY_ERROR','Segunda entrada: ');}
   }
@@ -1540,14 +1613,14 @@ export class Engine {
     }
     const exitConfig=effectiveEntryConfig(bot.config,bot.pursuitUsed,bot.entryStrategy==='pullback');
     const entry=bot.entryOrder!;
-    const cached=this.store.orderFills(bot.environment,bot.config.symbol,entry.orderId);
+    const cached=this.store.orderFills(bot.environment,bot.config.symbol,entry.orderId,this.botProfileKey(bot));
     const [info,fills,account]=await Promise.all([
       this.symbolInfo(bot.config.symbol),
       confirmedFills(this.gateway,entry,cached),
       this.gateway.account(),
     ]);
     if(!info)throw new Error('Símbolo no disponible: posición sin protección');
-    this.store.fills(bot.environment,info.symbol,fills);
+    this.store.fills(bot.environment,info.symbol,fills,this.botProfileKey(bot));
     const baseFee=fills.filter(f=>f.commissionAsset===info.baseAsset).reduce((s,f)=>s.add(f.commission),D(0));
     const quoteFee=fills.filter(f=>f.commissionAsset==='USDT').reduce((s,f)=>s.add(f.commission),D(0));
     bot.buyQty=entry.executedQty;bot.sellableQty=D(entry.executedQty).sub(baseFee).toFixed();bot.buyCost=D(entry.cummulativeQuoteQty).add(quoteFee).toFixed();bot.averageBuyPrice=D(entry.cummulativeQuoteQty).div(entry.executedQty).toFixed();
@@ -1566,7 +1639,7 @@ export class Engine {
         bot.exitParams={symbol:info.symbol,side:'SELL',type:'STOP_LOSS',quantity:tradable,newClientOrderId:bot.exitClientId,...(stop?{stopPrice:stop}:{trailingDelta:bips(exitConfig.exitPercent,info,'SELL')})};
         bot.exitClientId=external.clientOrderId;bot.exitOrder=external;bot.exitQty=external.origQty;bot.remainingQty=D(bot.sellableQty).sub(external.origQty).toFixed();bot.exitSubmitted=true;bot.exitSubmittedAt=new Date(external.time).toISOString();bot.exitConfirmedAt=new Date(this.now()).toISOString();bot.externalExit=true;bot.tradingDisabled=true;bot.status='MONITORING_ONLY';
         bot.error=external.type==='STOP_LOSS_LIMIT'?`Venta externa ${external.orderId} protege ${external.origQty} ${info.baseAsset}, pero es STOP_LOSS_LIMIT a ${external.stopPrice}: no es el Stop Loss Market de ${exitConfig.exitPercent}% configurado. El robot la vigila sin crear otra venta.`:`Venta externa ${external.orderId} detectada para ${external.origQty} ${info.baseAsset}. El robot la vigila sin crear otra venta.`;
-        this.store.save(bot,'EXTERNAL_SELL_DETECTED');this.store.order(bot.environment,external);return;
+        this.store.save(bot,'EXTERNAL_SELL_DETECTED');this.store.order(bot.environment,external,this.botProfileKey(bot));return;
       }
       throw new Error(sells.length?`POSICIÓN SIN PROTECCIÓN DEL ROBOT: hay ${sells.length} venta(s) externa(s) abierta(s) en ${info.symbol} que bloquean el saldo. No se enviará otra SELL.`:'POSICIÓN SIN PROTECCIÓN: saldo libre inferior a la cantidad comprada asignada y no hay una SELL abierta que la cubra. Revisa movimientos externos.');
     }
@@ -1611,7 +1684,7 @@ export class Engine {
       bot.stopProtection.recoverySince=undefined;
     }
     // Atomic persistence of accepted order + disabled flag: no further automatic trading.
-    this.store.save(bot,'EXIT_ACCEPTED_ROBOT_DISABLED');this.store.order(bot.environment,order);
+    this.store.save(bot,'EXIT_ACCEPTED_ROBOT_DISABLED');this.store.order(bot.environment,order,this.botProfileKey(bot));
   }
   private recordLoopPurchase(bot:Bot,entry:Order){
     if(!bot.config.loop||bot.loopPurchaseCounted||!D(entry.executedQty).gt(0))return;
@@ -1641,13 +1714,14 @@ export class Engine {
     try{await this.restartLoopOnce(presetId);}finally{this.restartingLoops.delete(presetId);}
   }
   private async restartLoopOnce(presetId:string){
+    if(!this.admitting)return;
     if(this.preparingPresets.has(presetId))return;
     const preset=this.store.presets().find(preset=>preset.id===presetId);
     if(!preset)return;
     if(!preset.loopEnabled||!preset.config.loop||preset.environment!==this.gateway.environment)return;
     const active=this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b));
     if(active)return;
-    const previous=this.store.latestPresetRun(preset.id,this.gateway.environment);
+    const previous=this.store.latestPresetRun(preset.id,this.gateway.environment,this.profileKey());
     // An old cancellation of an already submitted BUY must not launch another BUY on upgrade.
     if(previous?.loopLossStopped){this.disableLoop(previous);return;}
     if(previous&&this.checkLoopLoss(previous,preset.config.loopMaxLossPercent))return;
@@ -1659,7 +1733,7 @@ export class Engine {
     if(previous?.loopSessionStartPrice&&preset.config.loopStopRisePercent){
       try{
         const current=await withReadBudget(8_000,()=>this.gateway.ticker(preset.config.symbol));
-        const fresh=this.store.preset(preset.id),latest=this.store.latestPresetRun(preset.id,this.gateway.environment);
+        const fresh=this.store.preset(preset.id),latest=this.store.latestPresetRun(preset.id,this.gateway.environment,this.profileKey());
         if(!fresh.loopEnabled||latest?.id!==previous.id)return;
         if(this.checkLoopRise({...latest,config:{...latest.config,loopStopRisePercent:preset.config.loopStopRisePercent}},current))return;
         if(fresh.loopError?.startsWith('Validación de subida de sesión:')){fresh.loopError=undefined;fresh.loopRetryAt=undefined;fresh.loopRetryCount=undefined;this.store.savePreset(fresh);}
@@ -1672,20 +1746,29 @@ export class Engine {
       const resumeAt=previous.loopRestartAt??(previous.finishedAt&&previous.config.loopBuyWaitMinutes?new Date(Date.parse(previous.finishedAt)+previous.config.loopBuyWaitMinutes*60_000).toISOString():undefined);
       if(resumeAt&&this.now()<Date.parse(resumeAt))return;
     }
+    if(!this.admitting)return;
     try{await this.create({...preset.config,scheduledLocal:undefined,stopProtection:previous?previous.config.stopProtection:preset.config.stopProtection},randomUUID(),preset.id,previous?.generalStartedAt??previous?.startedAt,previous?{id:previous.loopSessionId??previous.id,buys:previous.loopBuyCount??0,cycle:previous.loopIteration??1,startPrice:previous.loopSessionStartPrice,pnlPercent:previous.loopCumulativePnlPercent,pnlUsdt:previous.loopCumulativePnlUsdt}:undefined);const fresh=this.store.preset(presetId);if(fresh.loopRetryAt||fresh.loopError){fresh.loopRetryAt=undefined;fresh.loopRetryCount=undefined;fresh.loopError=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_CONNECTION_RECOVERED');}}
-    catch(e){diagnostics.log('error','LOOP_RESTART_ERROR',{presetId,environment:this.gateway.environment},e);if(this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b)))return;const fresh=this.store.preset(presetId);if(!fresh.loopEnabled)return;if(isTransientError(e)){fresh.loopRetryCount=(fresh.loopRetryCount??0)+1;fresh.loopRetryAt=new Date(this.now()+retryDelay(fresh.loopRetryCount)).toISOString();fresh.loopError=`Conexión temporalmente no disponible: ${this.message(e)}. Se reintentará automáticamente antes de enviar otra compra.`;this.store.savePreset(fresh,'ROBOT_LOOP_RETRY_SCHEDULED');return;}fresh.loopEnabled=false;fresh.loopError=this.message(e);fresh.loopRetryAt=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_RESTART_FAILED');this.store.event(null,`LOOP_ERROR: ${this.message(e)}`);}
+    catch(e){
+      if(isServiceDrainingError(e))return;
+      diagnostics.log('error','LOOP_RESTART_ERROR',{presetId,environment:this.gateway.environment},e);if(this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b)))return;const fresh=this.store.preset(presetId);if(!fresh.loopEnabled)return;if(isTransientError(e)){fresh.loopRetryCount=(fresh.loopRetryCount??0)+1;fresh.loopRetryAt=new Date(this.now()+retryDelay(fresh.loopRetryCount)).toISOString();fresh.loopError=`Conexión temporalmente no disponible: ${this.message(e)}. Se reintentará automáticamente antes de enviar otra compra.`;this.store.savePreset(fresh,'ROBOT_LOOP_RETRY_SCHEDULED');return;}fresh.loopEnabled=false;fresh.loopError=this.message(e);fresh.loopRetryAt=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_RESTART_FAILED');this.store.event(null,`LOOP_ERROR: ${this.message(e)}`);}
   }
   async runLoopRestarts(){
-    if(this.loopResuming)return;this.loopResuming=true;
-    try{this.retireSecondOpportunities();await this.resumeLoops();}finally{this.loopResuming=false;}
+    if(this.loopResuming)return;
+    return this.runTracked(async()=>{
+      if(this.loopResuming)return;
+      this.loopResuming=true;
+      try{this.retireSecondOpportunities();if(this.admitting)await this.resumeLoops();}finally{this.loopResuming=false;}
+    });
   }
   private retireSecondOpportunities(){
     // LEGACY: clear only pending markers; never delete historical children or their orders.
-    for(const bot of this.store.secondOpportunityBots().filter(bot=>bot.environment===this.gateway.environment)){bot.secondOpportunityPending=false;bot.secondOpportunityRetryAt=undefined;bot.secondOpportunityError=undefined;this.store.save(bot,'SECOND_OPPORTUNITY_RETIRED');}
+    for(const bot of this.store.secondOpportunityBots().filter(bot=>bot.environment===this.gateway.environment&&this.visibleBot(bot))){bot.secondOpportunityPending=false;bot.secondOpportunityRetryAt=undefined;bot.secondOpportunityError=undefined;this.store.save(bot,'SECOND_OPPORTUNITY_RETIRED');}
   }
   private async resumeLoops(){
+    if(!this.admitting)return;
     const queue=this.store.get<Array<{id:string;status:string;startDeadlineAt?:string}>>('activation-queue')??[];
     for(const preset of this.store.presets().filter(p=>p.environment===this.gateway.environment&&p.loopEnabled&&p.config.loop)){
+      if(!this.admitting)return;
       if(this.preparingPresets.has(preset.id))continue;
       const ownerId=preset.loopStartingActivationId;
       if(ownerId){
@@ -1701,7 +1784,7 @@ export class Engine {
           continue;
         }
       }
-      const latest=this.store.latestPresetRun(preset.id,this.gateway.environment);
+      const latest=this.store.latestPresetRun(preset.id,this.gateway.environment,this.profileKey());
       if(latest&&(latest.status==='COMPLETED'||isRepeatAttemptRestart(latest)))await this.restartLoop(preset.id);
       else if(!latest||!isActiveRun(latest)){this.store.updatePresetState(preset.id,fresh=>({...fresh,loopEnabled:false,loopStartingActivationId:undefined,loopRetryAt:undefined,loopError:fresh.loopError??'La repetición no tiene una entrada pendiente ni un ciclo que reanudar. Puedes iniciar otra activación con Play.'}),'ROBOT_LOOP_ORPHAN_FLAG_CLEARED');}
     }
@@ -1719,7 +1802,7 @@ export class Engine {
     if(!order)throw new Error('Salida no encontrada: revisión manual; el robot continúa desactivado');
     if(order.orderId!==bot.exitOrder.orderId)throw new Error('Binance devolvió otra venta; se seguirá verificando la protección');
     if(terminal.has(order.status))bot.exitClientId=order.clientOrderId;
-    this.verify(bot,order,'SELL');this.protectionOrders.observeOrder(bot,order);bot.exitOrder=order;bot.exitConfirmedAt=new Date(this.now()).toISOString();this.store.order(bot.environment,order);
+    this.verify(bot,order,'SELL');this.protectionOrders.observeOrder(bot,order);bot.exitOrder=order;bot.exitConfirmedAt=new Date(this.now()).toISOString();this.store.order(bot.environment,order,this.botProfileKey(bot));
     if(order.status==='FILLED'){
       const exits=[...(bot.exitOrderHistory??[]),order];
       const buy=bot.entryOrder;
@@ -1728,13 +1811,13 @@ export class Engine {
         ||exits.some(exit=>exit.side!=='SELL'||exit.symbol!==bot.config.symbol||exit.orderId===buy.orderId)){
         throw new Error('Las órdenes ejecutadas no coinciden con la posición. Revisa la conciliación.');
       }
-      const load=(tradeOrder:Order)=>confirmedFills(this.gateway,tradeOrder,this.store.orderFills(bot.environment,tradeOrder.symbol,tradeOrder.orderId));
+      const load=(tradeOrder:Order)=>confirmedFills(this.gateway,tradeOrder,this.store.orderFills(bot.environment,tradeOrder.symbol,tradeOrder.orderId,this.botProfileKey(bot)));
       const [buyFills,...exitFills]=await Promise.all([load(buy),...exits.filter(exit=>D(exit.executedQty).gt(0)).map(load)]);
       const fills=exitFills.flat();
       const allFills=[...buyFills,...fills];
       if(new Set(allFills.map(fill=>fill.id)).size!==allFills.length)throw new Error('Hay ejecuciones duplicadas. Esperando conciliación antes de registrar el resultado.');
-      this.store.fills(bot.environment,bot.config.symbol,buyFills);
-      this.store.fills(bot.environment,bot.config.symbol,fills);
+      this.store.fills(bot.environment,bot.config.symbol,buyFills,this.botProfileKey(bot));
+      this.store.fills(bot.environment,bot.config.symbol,fills,this.botProfileKey(bot));
       const fees:Record<string,string>={};for(const f of allFills)fees[f.commissionAsset]=D(fees[f.commissionAsset]??0).add(f.commission).toFixed();bot.fees=fees;
       bot.feesComplete=Object.keys(fees).every(asset=>asset==='USDT'||asset===bot.config.symbol.slice(0,-4));
       let otherFees=D(0),otherFeesComplete=true;if(bot.config.loopMaxLossPercent||bot.config.stopProtection){for(const asset of Object.keys(fees).filter(a=>a!=='USDT'&&a!==bot.config.symbol.slice(0,-4))){try{otherFees=otherFees.add(D(fees[asset]).mul(await withReadBudget(8_000,()=>this.gateway.ticker(asset+'USDT'))));}catch{otherFeesComplete=false;break;}}bot.feesComplete=otherFeesComplete;}
@@ -1770,7 +1853,7 @@ export class Engine {
     if(bot.status!=='MONITORING_ONLY'||!bot.tradingDisabled||!bot.exitOrder||!bot.buyCost)throw new Error('No hay una venta cancelada confirmada que se pueda volver a proteger');
     const previous=await this.gateway.order(bot.config.symbol,bot.exitClientId,bot.exitOrder.orderId,bot.exitSubmittedAt);
     if(!previous)throw new Error('No se pudo confirmar la venta anterior en Binance; no se creará otra');
-    this.verify(bot,previous,'SELL');bot.exitOrder=previous;bot.exitConfirmedAt=new Date(this.now()).toISOString();this.store.order(bot.environment,previous);
+    this.verify(bot,previous,'SELL');bot.exitOrder=previous;bot.exitConfirmedAt=new Date(this.now()).toISOString();this.store.order(bot.environment,previous,this.botProfileKey(bot));
     if(previous.status==='FILLED'){await this.monitorExit(bot);return this.store.bot(id);}
     if(!['CANCELED','REJECTED','EXPIRED','EXPIRED_IN_MATCH'].includes(previous.status))throw new Error('La venta anterior sigue activa o sin confirmar; no se creará otra');
     const remaining=D(previous.origQty).sub(previous.executedQty);
@@ -1813,7 +1896,7 @@ export class Engine {
       if(!confirmed)throw new Error('Cancelación de entrada sin confirmar; el loop está detenido y se seguirá consultando Binance');
       this.verify(bot,confirmed,'BUY');entry=confirmed;
     }
-    bot.entryOrder=entry;this.store.order(bot.environment,entry);
+    bot.entryOrder=entry;this.store.order(bot.environment,entry,this.botProfileKey(bot));
     if(!terminal.has(entry.status))throw new Error('La entrada aún no confirma su cancelación; el loop está detenido y se reintentará');
     bot.pursuitCancelRequested=false;
     if(D(entry.executedQty).gt(0)){

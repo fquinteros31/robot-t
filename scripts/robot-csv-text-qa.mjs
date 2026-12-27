@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { robotExamplesCsv } from '../shared/robot-guide.ts';
 import { importPresetsCsv } from '../shared/robot-csv.ts';
 
-const browser=await chromium.launch({channel:'chrome',headless:true});
+const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
 try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[],imports=[];
   page.setDefaultTimeout(10_000);

@@ -1,11 +1,30 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
-  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP, type TelegramAlertSettings,
+  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP, type TelegramAlertOutcomeKind, type TelegramAlertOutcomeStatus, type TelegramAlertSettings,
 } from '../shared/telegram-alerts';
 import { api } from './api';
 import { Alert } from './ui-common';
 
 const path = '/settings/telegram';
+
+const outcomeLabels: Record<TelegramAlertOutcomeStatus, string> = {
+  confirmed: 'Confirmado',
+  uncertain: 'Enviado sin confirmar',
+  skipped: 'Omitido',
+  'temporary-error': 'Error temporal',
+};
+const kindLabels: Record<TelegramAlertOutcomeKind, string> = {
+  trade: 'aviso de compra/venta',
+  level: 'aviso de nivel o tramo',
+  test: 'mensaje de prueba',
+};
+const reasonLabels: Record<string, string> = {
+  ok: 'Telegram confirmó la entrega.',
+  unconfirmed: 'Telegram no confirmó el envío; revisa el chat antes de reenviar a mano.',
+  rejected: 'Telegram rechazó el mensaje; se reintentará tras la espera.',
+  'rate-limited': 'Telegram limitó el envío; se reintentará tras la espera indicada.',
+  'not-monitored': 'La posición ya no se vigila; el aviso no se envió.',
+};
 
 export function TelegramAlertSettingsCard() {
   const [settings, setSettings] = useState<TelegramAlertSettings>();
@@ -15,6 +34,7 @@ export function TelegramAlertSettingsCard() {
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [deleting, setDeleting] = useState(false);
 
   const applySettings = useCallback((saved: TelegramAlertSettings) => {
     setSettings(saved);
@@ -74,10 +94,27 @@ export function TelegramAlertSettingsCard() {
     }
   }
 
+  async function remove() {
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      const saved = await api<TelegramAlertSettings>(path, undefined, 'DELETE');
+      applySettings(saved);
+      setToken('');
+      setDeleting(false);
+      setNotice('Configuración de Telegram eliminada. Ya puedes agregar una nueva.');
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const destination = { chatId: chatId.trim(), ...(token.trim() ? { token: token.trim() } : {}) };
   const dirty = Boolean(destination.token || destination.chatId !== settings?.chatId || Number(step) !== settings?.stepPercent);
   const canTest = /^-?[1-9]\d{0,18}$/.test(destination.chatId) && Boolean(settings?.configured || destination.token);
-  return <section className="settings-card">
+  return <section className="settings-card" aria-label="Alertas de Telegram">
     <h2>Alertas de Telegram</h2>
     <p className="hint">Recibe avisos de compras, ventas, escalones de P/L y cambios de tramo en Binance Real. Se revisa Asegurar tramos y se comparte el escaneo de Saldos Spot sin tramos configurados.</p>
     {(error || settings?.error) && <Alert>{error || settings?.error}</Alert>}
@@ -85,12 +122,22 @@ export function TelegramAlertSettingsCard() {
     {!settings && <button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>
       {busy ? 'Cargando configuración…' : 'Volver a cargar'}
     </button>}
-    {settings && <form onSubmit={save}>
+    {settings?.configured ? <>
+      <div className="configured active-connection telegram-active" role="status" aria-label="Telegram activo">
+        <strong className="active-badge">✓ Telegram activo</strong>
+        <span>Bot <strong>Token ingresado (oculto)</strong></span>
+        <span>Chat ID <strong>{settings.chatId}</strong></span>
+        <span>Paso del P/L <strong>{settings.stepPercent}%</strong></span>
+      </div>
+      <p className="hint">Ya hay una configuración de Telegram ingresada y activa. Para agregar una nueva, elimina primero la configuración actual.</p>
+      {deleting ? <div className="inline-confirm"><span>¿Eliminar la configuración de Telegram?</span><button className="button danger" disabled={busy} onClick={() => void remove()}>Confirmar eliminación</button><button className="button secondary" disabled={busy} onClick={() => setDeleting(false)}>Volver</button></div>
+        : <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void test()}>Enviar mensaje de prueba</button><button type="button" className="text-danger" disabled={busy} onClick={() => setDeleting(true)}>Eliminar configuración de Telegram</button></div>}
+    </> : settings && <form onSubmit={save}>
       <fieldset disabled={busy}>
         <label className="field">Paso del P/L (%)<input type="number" min={MIN_TELEGRAM_STEP} max={MAX_TELEGRAM_STEP} step="0.01" required value={step} onChange={event => setStep(event.target.value)}/></label>
         <label className="field">Token del bot<input type="password" autoComplete="new-password" spellCheck={false}
-          maxLength={121} required={!settings.configured} value={token} onChange={event => setToken(event.target.value)}
-          placeholder={settings.configured ? 'Token guardado. Escribe uno nuevo para reemplazarlo.' : 'Token de BotFather'}/></label>
+          maxLength={121} required value={token} onChange={event => setToken(event.target.value)}
+          placeholder="Token de BotFather"/></label>
         <label className="field">Chat ID<input type="text" autoComplete="off" spellCheck={false} required
           maxLength={20} pattern="-?[1-9][0-9]{0,18}" value={chatId} onChange={event => setChatId(event.target.value)}/></label>
         <p className="hint">Inicia el chat con tu bot antes de enviar la prueba. Los avisos quedan activos al guardar el token y el Chat ID.</p>
@@ -100,5 +147,15 @@ export function TelegramAlertSettingsCard() {
         </div>
       </fieldset>
     </form>}
+    {settings?.delivery && <div className="telegram-delivery-report" aria-label="Resultado de las entregas de Telegram">
+      {settings.delivery.last ? <>
+        <p><strong>Último resultado:</strong> {outcomeLabels[settings.delivery.last.status]} ({kindLabels[settings.delivery.last.kind]}) · {new Date(settings.delivery.last.at).toLocaleString('es-CL', { timeZone: 'America/Santiago' })} Chile</p>
+        <p className="hint">{reasonLabels[settings.delivery.last.reason] ?? settings.delivery.last.reason}</p>
+      </> : <p className="hint">Todavía no hay resultados de entregas registrados.</p>}
+      {settings.delivery.total > 0 && <>
+        <p className="hint">Confirmados: {settings.delivery.counts.confirmed} · Enviados sin confirmar: {settings.delivery.counts.uncertain} · Omitidos: {settings.delivery.counts.skipped} · Errores temporales: {settings.delivery.counts['temporary-error']}</p>
+        {settings.delivery.oldestAt && <p className="hint">Registro desde el {new Date(settings.delivery.oldestAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })} Chile ({settings.delivery.total} resultados guardados).</p>}
+      </>}
+    </div>}
   </section>;
 }

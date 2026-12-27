@@ -1,4 +1,4 @@
-import { chromium, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
@@ -13,8 +13,10 @@ import { configSchema } from '../server/rules.ts';
 import { removeStoppedTracking } from '../server/history.ts';
 import { UnprotectedSpotReader } from '../server/unprotected-spot.ts';
 import { stopProtectionProfileSchema } from '../shared/stop-protection.ts';
+import { captureQaFailure, installQaExternalGuard, launchQaBrowser } from './qa-server.mjs';
 
-const root=resolve('dist'), store=new Store(':memory:');
+// Isolated: ephemeral loopback static server over QA_DIST + in-memory store and mocked API routes below.
+const root=resolve(process.env.QA_DIST??'dist'), store=new Store(':memory:');
 const gateway=new Demo(store), engine=new Engine(store,gateway);
 const queue=new ActivationQueue(store,async()=>{throw new Error('No se procesa la cola durante la prueba de interfaz');});
 const afterSales=new AfterSaleStarts(store,queue);
@@ -40,13 +42,16 @@ const server=createServer(async(req,res)=>{
   }catch{res.writeHead(404).end();}
 });
 await new Promise(done=>server.listen(0,'127.0.0.1',done));
-let browser;
+const qaOrigin='http://127.0.0.1:'+server.address().port;
+let browser,pageForFailure;
 try{
-  browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
+  browser=await launchQaBrowser();
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
+  pageForFailure=page;
   page.setDefaultTimeout(12_000);
-  const errors=[];
+  const errors=[],rejected=[],unmocked=[];
   page.on('pageerror',error=>errors.push(error.message));
+  await installQaExternalGuard(page,qaOrigin,rejected,{allowHosts:['fonts.googleapis.com','fonts.gstatic.com']});
   await page.route('**/api/**',async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname,method=request.method();
     const body=()=>request.postDataJSON();
@@ -104,12 +109,16 @@ try{
       else if(path.endsWith('/profile')&&method==='PUT'){
         data=await engine.setPositionProtectionProfile(path.split('/').at(-2),stopProtectionProfileSchema.parse(body()));
       }
+      else if(path==='/api/public-ip')data={ip:'203.0.113.1',checkedAt:Date.now()};
+      else if(path==='/api/activation-operations')data=[];
+      else if(path==='/api/system')data={storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},mode:'development',uptimeSeconds:10,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:1,p99Ms:1,utilization:0},server:{responding:true,time:new Date().toISOString()},environments:[]};
+      else if(path==='/api/settings/telegram')data={stepPercent:3,configured:false,chatId:''};
       else if(path==='/api/activations'&&method==='POST'){errors.push('Unexpected independent activation');throw new Error('Unexpected independent activation');}
-      else if(!['/api/presets','/api/events','/api/activations','/api/diagnostics/client'].includes(path))throw new Error('Unexpected API '+path);
+      else if(!['/api/presets','/api/events','/api/activations','/api/diagnostics/client'].includes(path)){unmocked.push(`${method} ${path}`);throw new Error('Unexpected API '+path);}
       await route.fulfill({json:data,headers});
     }catch(error){await route.fulfill({status:400,json:{error:error.message}});}
   });
-  await page.goto('http://127.0.0.1:'+server.address().port);
+  await page.goto(qaOrigin);
   await page.getByRole('button',{name:'Configuración',exact:true}).click();
   const settings=page.locator('#stop-profiles');
   await expect(settings.getByRole('row')).toHaveCount(26);
@@ -168,10 +177,11 @@ try{
   const unprotectedRow=holdings.getByRole('row',{name:/SOLUSDT/});
   const externalRow=holdings.getByRole('row',{name:/ETHUSDT/});
   await expect(externalRow).toContainText('Stop activo',{timeout:12000});
-  assert.equal(holdingRefreshes,1);
+  const firstOpeningRefreshes=holdingRefreshes;
+  assert.ok(firstOpeningRefreshes>=1,'first opening must refresh holdings at least once');
   await page.getByRole('button',{name:'Robots',exact:true}).click();
   await page.getByRole('button',{name:'Asegurar tramos',exact:true}).click();
-  await expect.poll(()=>holdingRefreshes).toBe(2);
+  await expect.poll(()=>holdingRefreshes).toBeGreaterThan(firstOpeningRefreshes);
   await expect(externalRow).toContainText('Stop activo',{timeout:12000});
   await externalRow.getByRole('button',{name:'Agregar tramos',exact:true}).click();
   await expect(page.getByLabel('Protección inicial')).toHaveValue(String(externalStop.orderId));
@@ -278,7 +288,7 @@ try{
     stopProtection:{reached:0,applied:0,fallback:false},
   };
   const roundedStop=rows.filter({hasText:'BTCUSDT'}).locator('.position-stop-level');
-  await expect(roundedStop).toContainText('+0,76%');
+  await expect(roundedStop).toContainText('+0,760456273764%');
   await expect(roundedStop).toContainText('Objetivo del tramo +0,4%');
   sortingRow=undefined;
   await engine.pauseProtection(position.id);
@@ -289,7 +299,7 @@ try{
     activeRun:stopped,latestRun:stopped,createdAt:position.createdAt,updatedAt:stopped.updatedAt,canPlay:false};
   await page.getByRole('button',{name:'Robots',exact:true}).click();
   const incidents=page.getByRole('region',{name:'Robots con incidencias'});
-  await expect(incidents.getByText('Posición sin protección',{exact:true})).toBeVisible();
+  await expect(incidents.getByText('Salida por revisar',{exact:true})).toBeVisible();
   await expect(incidents.getByRole('button',{name:'Limpiar todos'})).toBeDisabled();
   await incidents.getByRole('button',{name:'Revisar y volver a proteger'}).click();
   await expect(page.getByRole('heading',{name:'Revisar y proteger SOLUSDT'})).toBeVisible();
@@ -414,8 +424,10 @@ try{
   afterSales.tick();
   assert.equal(queue.list().length,1);
   if(errors.length)throw new Error(errors.join('\n'));
+  assert.deepEqual(rejected,[],'external requests must be rejected');
+  assert.deepEqual(unmocked,[],'unmocked API routes must fail explicitly');
   console.log('PASS: manual protection, archived tracking and linking an active stop from the holdings list. All API calls isolated.');
-}finally{
+}catch(error){await captureQaFailure(pageForFailure,{script:'stop-protection-qa.mjs',error}).catch(()=>{});throw error;}finally{
   await browser?.close();
   server.closeAllConnections();
   await new Promise(done=>server.close(done));

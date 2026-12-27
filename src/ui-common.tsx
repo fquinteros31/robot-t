@@ -1,11 +1,11 @@
-import { displayNumber } from './format-number';
+import { displayNumber, displayUsdt } from './format-number';
 import type { StopProtectionProfile } from '../shared/stop-protection';
 import { isActiveRun } from '../shared/execution-state';
 import type { Bot, BotConfig, Environment } from '../shared/types';
 import { chileStartTime } from '../shared/schedule';
 
 export const fmt=(v:string|number|undefined,digits=2)=>displayNumber(v,digits,digits);
-export const money=(v:string|number|undefined)=>`${fmt(v)} USDT`;
+export const money=(v:string|number|undefined)=>`${displayUsdt(v)} USDT`;
 export const date=(v:string)=>new Date(v).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'medium',timeZone:'America/Santiago'});
 export const state:Record<Bot['status'],string>={SCHEDULED:'Programado',SCHEDULE_MISSED:'Inicio omitido',CREATING:'Validando',ENTRY_PENDING:'Orden enviada sin confirmar',ENTRY_PARTIALLY_FILLED:'Compra parcial',ENTRY_FILLED:'Compra confirmada',EXIT_CREATING:'Protección pendiente',MONITORING_ONLY:'Solo observación',COMPLETED:'Finalizado',ERROR:'Requiere atención',CANCELLED:'Cancelado',ATTEMPT_RESTARTED:'Reinicio de intento',WAITING_SIGNAL:'Observando rebotes',WAITING_START:'Esperando envío',WAITING_DROP:'Esperando caída'};
 export const compactState:Record<Bot['status'],string>={WAITING_SIGNAL:'Observando rebotes',WAITING_START:'Esperando envío',SCHEDULED:'Programado',SCHEDULE_MISSED:'Omitido',CREATING:'Validando',ENTRY_PENDING:'Sin confirmar',ENTRY_PARTIALLY_FILLED:'Compra parcial',ENTRY_FILLED:'Comprado',EXIT_CREATING:'Protección pendiente',MONITORING_ONLY:'Solo observación',COMPLETED:'Finalizado',ERROR:'Atención',CANCELLED:'Cancelado',ATTEMPT_RESTARTED:'Reinicio de intento',WAITING_DROP:'Esperando caída'};

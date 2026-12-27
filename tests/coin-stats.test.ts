@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readCoinStats } from '../server/coin-stats';
+import { coinStatsCacheStats, readCoinStats, resetCoinStatsCacheStats } from '../server/coin-stats';
 import { Store } from '../server/store';
 import { configSchema } from '../server/rules';
 import type { ExecutionReport } from '../server/execution-report';
@@ -74,6 +74,57 @@ test('coin results reconcile manual FIFO, observed sales, tiers and partial robo
     assert.equal(robot.summary.pending,0);
     assert.equal(robot.since,undefined);
     assert.equal(readCoinStats(store,query).summary.net,-1);
+  }finally{store.close();}
+});
+
+test('coin aggregate cache reuses one aggregate across pages and invalidates on manual and bot mutations',()=>{
+  const store=new Store(':memory:');
+  try{
+    const ledger=store.manualPnl,at=Date.parse(start),capture={scope:'profile',capturing:true};
+    ledger.start(capture.scope,at-5000);
+    ledger.record('profile','seg',report(1,'BUY','20',at-4000,'2'));
+    ledger.record('profile','seg',report(2,'SELL','15',at));
+    resetCoinStatsCacheStats();
+    const first=readCoinStats(store,query,capture);
+    assert.equal(first.summary.net,5);
+    assert.equal(first.count,1,'pre-range buy establishes the lot but is not a movement of the range');
+    const afterFirst=coinStatsCacheStats(store);
+    assert.equal(afterFirst.misses,1);
+    const page2=readCoinStats(store,{...query,page:2},capture);
+    assert.equal(page2.summary.net,5);
+    const afterPage2=coinStatsCacheStats(store);
+    assert.equal(afterPage2.hits,afterFirst.hits+1,'consecutive page must reuse the aggregate without another FIFO pass');
+    assert.equal(afterPage2.misses,afterFirst.misses);
+
+    // A late buy from before the range changes the FIFO cost of the in-range sale.
+    ledger.record('profile','seg',report(3,'BUY','100',at-4500,'1'));
+    assert.equal(readCoinStats(store,query,capture).summary.net,-85);
+    // A new manual fill invalidates too.
+    ledger.record('profile','seg',report(4,'SELL','30',at+1000,'1'));
+    const afterSell=readCoinStats(store,query,capture);
+    assert.equal(afterSell.summary.net,-65);
+    assert.equal(afterSell.count,2);
+    // Marking the order as managed removes it; releasing the sale brings it back.
+    ledger.markManaged('testnet',report(4,'SELL','30',at+1000).order,capture.scope);
+    const managed=readCoinStats(store,query,capture);
+    assert.equal(managed.summary.net,-85);
+    assert.equal(managed.count,1);
+    ledger.releaseSale('testnet',report(4,'SELL','30',at+1000).order,at+500,capture.scope);
+    assert.equal(readCoinStats(store,query,capture).summary.net,-65);
+
+    // Protection activity is read fresh even when the aggregate comes from cache.
+    const hitsBeforeActivity=coinStatsCacheStats(store).hits;
+    store.protectionActivity.record(run({environment:'testnet'}),[{kind:'price',price:'51',direction:'up',level:'2',at} as const]);
+    const withActivity=readCoinStats(store,query,capture);
+    assert.equal(withActivity.activity.length,1);
+    assert.ok(coinStatsCacheStats(store).hits>hitsBeforeActivity,'activity read must not rebuild the aggregate');
+
+    // Deleting a bot invalidates through historyRevision.
+    const doomed=run({environment:'testnet',realizedPnl:'7'});
+    store.save(doomed);
+    assert.equal(readCoinStats(store,query,capture).summary.net,-58);
+    store.deleteHistory(doomed.id);
+    assert.equal(readCoinStats(store,query,capture).summary.net,-65);
   }finally{store.close();}
 });
 

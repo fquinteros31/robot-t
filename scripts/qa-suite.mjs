@@ -1,4 +1,19 @@
-export const isolatedQaScripts=['coin-stats-qa.mjs','history-restarts-qa.mjs','module-split-qa.mjs','reliability-qa.mjs','save-execute-qa.mjs','status-accessibility-qa.mjs'];
+export const isolatedQaScripts=['coin-stats-qa.mjs','history-restarts-qa.mjs','module-split-qa.mjs','reliability-qa.mjs','robot-issues-qa.mjs','save-execute-qa.mjs','status-accessibility-qa.mjs','stop-protection-qa.mjs','stopped-position-qa.mjs'];
+
+// Bidirectional detector (B14.1): every inventory-isolated script must be in the executor and vice versa.
+export function isolatedQaProblems(inventoryScripts,executorScripts,existingScripts=null){
+  const problems=[];
+  const duplicates=(list,label)=>{
+    const seen=new Set();
+    for(const script of list){if(seen.has(script))problems.push(`${label} duplicado: ${script}`);seen.add(script);}
+  };
+  duplicates(inventoryScripts,'Inventario');
+  duplicates(executorScripts,'Ejecutor');
+  for(const script of inventoryScripts)if(!executorScripts.includes(script))problems.push(`En inventario y no en ejecutor: ${script}`);
+  for(const script of executorScripts)if(!inventoryScripts.includes(script))problems.push(`En ejecutor y no en inventario: ${script}`);
+  if(existingScripts)for(const script of executorScripts)if(!existingScripts.includes(script))problems.push(`Archivo ausente: scripts/${script}`);
+  return problems;
+}
 
 const npmCommand=process.platform==='win32'?'npm.cmd':'npm';
 const usesShell=process.platform==='win32';

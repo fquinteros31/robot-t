@@ -10,11 +10,14 @@ import { diagnostics } from './diagnostics';
 const compress=promisify(gzip),decompress=promisify(gunzip);
 const ownedFile=/^[a-f0-9]{64}\.json\.gz$/;
 interface Query {symbol:string;interval:BacktestPrecision;start:number;end:number;}
-interface Window {scope:string;generation:number;}
+interface Window {scope:string;}
 type Source='memory'|'disk'|'download'|'shared';
 interface Read {rows:Candle[];source:Source;}
 interface Flight {promise:Promise<Read>;controller:AbortController;consumers:number;settled:boolean;}
-interface Envelope {version:1;scope:string;query:Query;rows:Candle[];}
+// Version 2 envelopes carry no session scope: identity is the exact query itself, so candles
+// downloaded under one start/end window are reusable under any other. Version 1 (legacy
+// single-window files) is still accepted on read and migrated to version 2 keys at startup.
+interface Envelope {version:1|2;scope?:string;query:Query;rows:Candle[];}
 
 export function completeHistory(query:Query,rows:Candle[],now=Date.now()){
   const step=query.interval==='1s'?1000:query.interval==='1h'?3600_000:60_000;
@@ -38,7 +41,6 @@ export class HistorySession {
 export class BacktestHistoryCache {
   private directory?:string;
   private loaded=false;
-  private window:Window={scope:'',generation:0};
   private tail:Promise<unknown>=Promise.resolve();
   private memory=new Map<string,Candle[]>();
   private flights=new Map<string,Flight>();
@@ -50,31 +52,47 @@ export class BacktestHistoryCache {
     if(this.loaded)return;this.loaded=true;if(!this.directory)return;
     try{
       await mkdir(this.directory,{recursive:true});
-      let scope='';try{const manifest=JSON.parse(await readFile(join(this.directory,'window.json'),'utf8'));if(manifest.version===1&&typeof manifest.scope==='string')scope=manifest.scope;}catch{/* Missing or damaged metadata causes a clean cache rebuild. */}
-      this.window={scope,generation:0};
+      let manifestVersion=0,legacyScope='';
+      try{const manifest=JSON.parse(await readFile(join(this.directory,'window.json'),'utf8'));if(manifest.version===1&&typeof manifest.scope==='string'){manifestVersion=1;legacyScope=manifest.scope;}else if(manifest.version===2)manifestVersion=2;}catch{/* Missing or damaged metadata: no legacy window to migrate. */}
       for(const name of await readdir(this.directory))if(ownedFile.test(name)){const info=await stat(join(this.directory,name));this.files.set(name,{bytes:info.size,used:info.mtimeMs});}
+      if(manifestVersion===1)await this.migrateLegacy(legacyScope);
+      if(manifestVersion!==2)await this.writeManifest();
       await this.prune();
     }catch(error){this.report('HISTORY_CACHE_UNAVAILABLE',error);this.directory=undefined;this.files.clear();}
   }
+  private async writeManifest(){
+    if(!this.directory)return;
+    const temporary=join(this.directory,`${randomUUID()}.tmp`);
+    try{await writeFile(temporary,JSON.stringify({version:2}));await rename(temporary,join(this.directory,'window.json'));}
+    catch(error){this.report('HISTORY_CACHE_METADATA_FAILED',error);await unlink(temporary).catch(()=>{});}
+  }
+  // Legacy single-window files are re-keyed by their exact query (rename only, envelope kept).
+  // Invalid or foreign files are left untouched and simply count against the global budget.
+  private async migrateLegacy(scope:string){
+    if(!this.directory)return;
+    for(const [name,entry] of [...this.files]){
+      try{
+        const raw=await decompress(await readFile(join(this.directory,name)),{maxOutputLength:16*1024*1024});
+        const saved=JSON.parse(raw.toString('utf8')) as Envelope;
+        if(saved.version!==1||saved.scope!==scope||!saved.query||!Array.isArray(saved.rows)||!completeHistory(saved.query,saved.rows,this.now()))continue;
+        const migrated=`${this.key(saved.query)}.json.gz`;
+        if(migrated===name)continue;
+        const existing=this.files.get(migrated);
+        if(existing&&existing.used>=entry.used){await unlink(join(this.directory,name)).catch(()=>{});this.files.delete(name);continue;}
+        if(existing)await unlink(join(this.directory,migrated)).catch(()=>{});
+        await rename(join(this.directory,name),join(this.directory,migrated));
+        this.files.delete(name);this.files.set(migrated,{bytes:entry.bytes,used:entry.used});
+      }catch(error){
+        if((error as NodeJS.ErrnoException).code!=='ENOENT'&&!(error instanceof SyntaxError))this.report('HISTORY_CACHE_MIGRATION_FAILED',error);
+      }
+    }
+  }
   async session(startTime:string,endTime:string):Promise<HistorySession>{
     const scope=`${startTime}|${endTime}`;
-    const window=await this.exclusive(async()=>{
-      await this.initialize();if(this.window.scope===scope)return {...this.window};
-      this.window={scope,generation:this.window.generation+1};this.memory.clear();
-      if(this.directory){
-        // Purge only files owned by this cache; no recursive deletion.
-        for(const name of this.files.keys())try{await unlink(join(this.directory,name));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')this.report('HISTORY_CACHE_CLEANUP_FAILED',error);}
-        this.files.clear();
-        const temporary=join(this.directory,`${randomUUID()}.tmp`);
-        try{await writeFile(temporary,JSON.stringify({version:1,scope}));await rename(temporary,join(this.directory,'window.json'));}
-        catch(error){this.report('HISTORY_CACHE_METADATA_FAILED',error);await unlink(temporary).catch(()=>{});}
-      }
-      return {...this.window};
-    });
-    return new HistorySession(this,window);
+    await this.exclusive(async()=>{await this.initialize();});
+    return new HistorySession(this,{scope});
   }
-  private current(window:Window){return window.scope===this.window.scope&&window.generation===this.window.generation;}
-  private key(window:Window,query:Query){return createHash('sha256').update(JSON.stringify([1,window.scope,query.symbol,query.interval,query.start,query.end])).digest('hex');}
+  private key(query:Query){return createHash('sha256').update(JSON.stringify([2,query.symbol,query.interval,query.start,query.end])).digest('hex');}
   private remember(key:string,rows:Candle[]){
     this.memory.delete(key);this.memory.set(key,rows);
     let count=[...this.memory.values()].reduce((sum,items)=>sum+items.length,0);
@@ -88,30 +106,30 @@ export class BacktestHistoryCache {
       await unlink(join(this.directory,name)).catch(()=>{});this.files.delete(name);bytes-=entry.bytes;
     }
   }
-  private async fromDisk(window:Window,query:Query,key:string):Promise<Candle[]|undefined>{
-    if(!this.directory||!this.current(window))return;
+  private async fromDisk(_window:Window,query:Query,key:string):Promise<Candle[]|undefined>{
+    if(!this.directory)return;
     const name=`${key}.json.gz`,file=join(this.directory,name);
     try{
       const info=await stat(file);if(info.size>16*1024*1024)throw new Error('Archivo histórico demasiado grande');
       const raw=await decompress(await readFile(file),{maxOutputLength:16*1024*1024});
       const saved=JSON.parse(raw.toString('utf8')) as Envelope;
-      if(saved.version!==1||saved.scope!==window.scope||JSON.stringify(saved.query)!==JSON.stringify(query)||!Array.isArray(saved.rows)||!completeHistory(query,saved.rows,this.now()))throw new Error('Historial local inválido o incompleto');
-      if(this.current(window)){this.files.set(name,{bytes:info.size,used:this.now()});this.remember(key,saved.rows);}return saved.rows;
+      if((saved.version!==1&&saved.version!==2)||JSON.stringify(saved.query)!==JSON.stringify(query)||!Array.isArray(saved.rows)||!completeHistory(query,saved.rows,this.now()))throw new Error('Historial local inválido o incompleto');
+      this.files.set(name,{bytes:info.size,used:this.now()});this.remember(key,saved.rows);return saved.rows;
     }catch(error){
       if((error as NodeJS.ErrnoException).code!=='ENOENT'){
         this.report('HISTORY_CACHE_READ_FAILED',error);
-        // Serialize invalid-file removal with commits for a new window.
-        await this.exclusive(async()=>{if(this.directory&&this.current(window)){await unlink(join(this.directory,name)).catch(()=>{});this.files.delete(name);}});
+        // Serialize invalid-file removal with commits.
+        await this.exclusive(async()=>{if(this.directory){await unlink(join(this.directory,name)).catch(()=>{});this.files.delete(name);}});
       }
     }
   }
-  private async persist(window:Window,query:Query,key:string,rows:Candle[],signal:AbortSignal){
-    if(!this.directory||!this.current(window))return;
+  private async persist(_window:Window,query:Query,key:string,rows:Candle[],signal:AbortSignal){
+    if(!this.directory)return;
     try{
-      const contents=await compress(JSON.stringify({version:1,scope:window.scope,query,rows} satisfies Envelope));
+      const contents=await compress(JSON.stringify({version:2,query,rows} satisfies Envelope));
       if(contents.length>this.maxDiskBytes)return;
       await this.exclusive(async()=>{
-        if(!this.directory||!this.current(window)||signal.aborted)return;
+        if(!this.directory||signal.aborted)return;
         const name=`${key}.json.gz`,temporary=join(this.directory,`${randomUUID()}.tmp`);
         try{await writeFile(temporary,contents);signal.throwIfAborted();await rename(temporary,join(this.directory,name));this.files.set(name,{bytes:contents.length,used:this.now()});await this.prune();}
         finally{await unlink(temporary).catch(()=>{});}
@@ -119,10 +137,10 @@ export class BacktestHistoryCache {
     }catch(error){if(!signal.aborted)this.report('HISTORY_CACHE_WRITE_FAILED',error);}
   }
   async read(window:Window,query:Query,loader:(signal:AbortSignal)=>Promise<Candle[]>,signal?:AbortSignal):Promise<Read>{
-    signal?.throwIfAborted();const key=this.key(window,query);
-    const saved=this.current(window)?this.memory.get(key):undefined;
+    signal?.throwIfAborted();const key=this.key(query);
+    const saved=this.memory.get(key);
     if(saved){this.remember(key,saved);return {rows:saved,source:'memory'};}
-    const pendingKey=`${window.generation}:${key}`;let flight=this.flights.get(pendingKey);const shared=!!flight;
+    const pendingKey=key;let flight=this.flights.get(pendingKey);const shared=!!flight;
     if(!flight){
       const controller=new AbortController();
       flight={controller,consumers:0,settled:false,promise:Promise.resolve(undefined as unknown as Read)};
@@ -130,7 +148,7 @@ export class BacktestHistoryCache {
       created.promise=(async()=>{
         const local=await this.fromDisk(window,query,key);controller.signal.throwIfAborted();if(local)return {rows:local,source:'disk' as const};
         const rows=await loader(controller.signal);controller.signal.throwIfAborted();
-        if(completeHistory(query,rows,this.now())&&this.current(window)){
+        if(completeHistory(query,rows,this.now())){
           this.remember(key,rows);await this.persist(window,query,key,rows,controller.signal);
         }
         controller.signal.throwIfAborted();return {rows,source:'download' as const};

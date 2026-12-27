@@ -2,7 +2,7 @@
 
 26 de diciembre de 2026 · Windows · PowerShell · Aplicación local en español
 
-**Estado.** Por moneda está implementado. Quedan 15 fichas activas según la revisión del código actual. El índice conserva sus identificadores para que puedas usar el mismo encargo en sucesivas sesiones.
+**Estado.** Por moneda está implementado. B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12, B13, B14 y B16 quedaron verificadas; no queda ninguna ficha activa según la revisión del código actual. El índice conserva sus identificadores para que puedas usar el mismo encargo en sucesivas sesiones.
 
 ## Encargo para Flash
 
@@ -22,21 +22,21 @@ Marca `[x]` al verificar todos los criterios aplicables de la ficha. Si queda tr
 
 | Estado | Ficha | Prioridad | Alcance | Dependencia |
 |---|---|---|---|---|
-| [ ] | B01 | P0 | Cierre y reanudación del servicio | Independiente |
-| [ ] | B02 | P0 | Evitar sobrescrituras desde formulario y simulador | Independiente |
-| [ ] | B03 | P1 | Historial coherente tras cambios de filtro y errores | Independiente |
-| [ ] | B04 | P1 | Atribución de datos y evidencias por perfil | B07.1 antes de validar la migración |
-| [ ] | B05 | P1 | Cobertura manual y conciliación de resultados | B04 para integrar perfiles nuevos |
-| [ ] | B06 | P1 | Identidad y auditoría de activaciones | Independiente |
-| [ ] | B07 | P1 | Verificación y ensayo de restauración | Independiente |
-| [ ] | B08 | P1 | Precisión de precios, cantidades y P/L | Independiente |
-| [ ] | B09 | P2 | Estadísticas e historial con muchos registros | B03, B04 y B05 antes de cambiar las consultas o la caché. La medición es independiente |
-| [ ] | B10 | P2 | Consultas en segundo plano y varias pestañas | Independiente |
-| [ ] | B11 | P2 | Caché de simulaciones por horario | Independiente |
-| [ ] | B12 | P2 | Estado verificable de alertas de Telegram | Usar identidad de B04 si ya existe |
-| [ ] | B13 | P2 | Historial ampliado de tramos por moneda | B04 y decisión D03 antes de guardar historial adicional |
-| [ ] | B14 | P2 | Pruebas de navegador reproducibles | Independiente |
-| [ ] | B16 | P1 | Fechas dinámicas, sugerencias y paginación por moneda | Independiente |
+| [x] | B01 | P0 | Cierre y reanudación del servicio | Independiente |
+| [x] | B02 | P0 | Evitar sobrescrituras desde formulario y simulador | Independiente |
+| [x] | B03 | P1 | Historial coherente tras cambios de filtro y errores | Independiente |
+| [x] | B04 | P1 | Atribución de datos y evidencias por perfil | B07.1 antes de validar la migración |
+| [x] | B05 | P1 | Cobertura manual y conciliación de resultados | B04 para integrar perfiles nuevos |
+| [x] | B06 | P1 | Identidad y auditoría de activaciones | Independiente |
+| [x] | B07 | P1 | Verificación y ensayo de restauración | Independiente |
+| [x] | B08 | P1 | Precisión de precios, stops, cantidades y resultados | Independiente |
+| [x] | B09 | P2 | Estadísticas e historial con muchos registros | B03, B04 y B05 antes de cambiar las consultas o la caché. La medición es independiente |
+| [x] | B10 | P2 | Consultas en segundo plano y varias pestañas | Independiente |
+| [x] | B11 | P2 | Caché de simulaciones por horario | Independiente |
+| [x] | B12 | P2 | Estado verificable de alertas de Telegram | Usar identidad de B04 si ya existe |
+| [x] | B13 | P2 | Historial ampliado de tramos por moneda | B04 y decisión D03 antes de guardar historial adicional |
+| [x] | B14 | P2 | Pruebas de navegador reproducibles | Independiente |
+| [x] | B16 | P1 | Fechas dinámicas, sugerencias y paginación por moneda | Independiente |
 
 **Orden de ejecución** — B01 → B02 → B03 → B06 → B07 → B04 → B05 → B08 → B16 → B14 → B10 → B09 → B11 → B12 → B13. Si una ficha queda bloqueada, registra cuál es el paso que falta. En la siguiente sesión puedes elegir la primera ficha habilitada.
 
@@ -85,6 +85,22 @@ Ejecutar después la línea `node --import tsx scripts/…` de la ficha. Solo us
 node --import tsx --test tests/service-drain.test.ts tests/activation-queue.test.ts tests/after-sale.test.ts tests/stop-concurrency.test.ts tests/stable-launcher.test.ts
 ```
 
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B01 completa: B01.1, B01.2, B01.3, B01.4 y B01.5.
+- **Punto de partida comprobado.** El `ServiceLifecycle` no unificaba drenajes ni cancelaba la espera al reanudar; `service.ts` ignoraba el resultado de `waitIdle(5000)`; el registro de promesas existía en la clase pero no se conectaba a cola, motor ni servicio; el drenaje no conectaba admisión con trabajos en curso; la autenticación de mantenimiento dejaba pasar una sesión ordinaria sin token.
+- **Cambios aplicados.**
+  - `server/service-drain.ts`: máquina de estados con generación, drenaje único compartido, cancelación limpia al reanudar, reanudación desde `readyToStop` mientras no se comprometa el apagado, compromiso de cierre irreversible, comprobación final de estado/trabajo/seguridad, registro anidado de operaciones con `AsyncLocalStorage` y error `ServiceDrainingError`.
+  - `server/trading-priority.ts`: `maintenanceSafety` separa estados inseguros (protección pendiente incluso tras 60 s, recuperación, detención incierta, entrada sin confirmar) de trabajo esperable (operaciones activas, cola y cancelaciones).
+  - `server/app.ts`: token de control obligatorio para las tres rutas de mantenimiento aun con sesión válida, rutas de admisión ampliadas (incluida espera tras venta), cierre duplicado con una sola notificación, comprobación final antes de comprometer el cierre y suscripción de reanudación para cola, posventa y motores.
+  - `server/activation-queue.ts`, `server/after-sale.ts`, `server/engine.ts` y `server/runtime.ts`: admisión común sin bloquear reconciliación de órdenes enviadas ni protección de posiciones; trabajos aplazados conservados y revalidados al reanudar; `runScheduled`, `runLoopRestarts`, `resumeLoops`, `runPursuits`, `restartLoop` y cobros/entradas nuevas respetan la admisión; operaciones críticas finitas contabilizadas en el mismo `ServiceLifecycle`.
+  - `server/service.ts`: el mismo ciclo de vida conectado a runtime, cola y app; limpieza que espera el trabajo crítico antes de cerrar SQLite y evita cerrar si queda trabajo; aviso único al supervisor.
+  - `tests/helpers/local-api.ts`: adaptador ficticio envolvente para retener respuestas reales del gateway en pruebas HTTP.
+- **Prueba inicial y resultado.** La batería de la ficha pasaba antes (39 pruebas), pero no cubría los nuevos criterios; además se confirmó por lectura que la sesión ordinaria podía invocar mantenimiento sin token y que el drenaje no esperaba trabajo del motor.
+- **Cambio y resultado posterior.** Se añadieron pruebas para: drenaje concurrente, reanudación durante espera, respuesta tardía ignorada, doble reanudación sin transiciones extra, compromiso de cierre, rechazo por protección pendiente >60 s, admisión 503 `SERVICE_DRAINING`, lectura y Detener disponibles durante la espera, adaptador real retenido, reanudación de cola diferida, tiempo agotado, venta confirmada durante la espera con reinicio de repetición diferido, cierre duplicado con un solo aviso y cero accesos a SQLite tras cerrar. También se revisaron por lectura `scripts/process-identity.ps1`, `scripts/stop.ps1` y `scripts/stable-launcher.mjs` sin ejecutarlos contra la instalación.
+- **Comandos ejecutados.** `node --import tsx --test tests/service-drain.test.ts tests/activation-queue.test.ts tests/after-sale.test.ts tests/stop-concurrency.test.ts tests/stable-launcher.test.ts` → 46/46 aprobadas; `npm run typecheck` → aprobado; `npm test` → 766/766 aprobadas; `git diff --check` → sin errores de espacios (solo avisos de fin de línea CRLF). No se ejecutó `qa:full` porque esta ficha no usa guiones de navegador.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B02**.
+
 ### B02 · Edición simultánea y Guardar y ejecutar
 
 **Punto de partida** — Comparar `src/PresetTable.tsx` con `src/RobotForm.tsx` y `src/BacktestPage.tsx`. El PATCH envía revisión. Los dos PUT completos la omiten. En `server/app.ts`, `requestedRevision ?? (current.revision ?? 0)` puede validar una edición antigua contra la versión recién leída. La protección transaccional ya existe en `Store.updatePreset`.
@@ -107,6 +123,21 @@ Aplicar la preparación de navegador de las reglas comunes antes de ejecutar los
 node --import tsx --test tests/api-integration.test.ts tests/preset-ownership.test.ts tests/preset-state.test.ts tests/api-responses.test.ts
 node --import tsx scripts/save-execute-qa.mjs
 ```
+
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B02 completa: B02.1, B02.2, B02.3, B02.4 y B02.5.
+- **Punto de partida comprobado.** El PATCH enviaba revisión, pero los PUT completos del formulario y del simulador la omitían. `server/app.ts` aceptaba la ausencia usando la revisión recién leída, `src/api.ts` perdía `code` y `status` al transformar errores y la interfaz no distinguía un conflicto ni ofrecía recarga explícita.
+- **Cambios aplicados.**
+  - `server/app.ts`: el PUT completo exige una revisión entera no negativa; la ausencia responde 400 con `PRESET_REVISION_REQUIRED` pidiendo recargar y el desacuerdo responde 409 `PRESET_CONFLICT`. La revisión se compara antes de las validaciones costosas, se vuelve a comprobar tras los `await` y se conserva como `expectedRevision` dentro de la transacción de `Store.updatePreset`. POST e importación mantienen sus esquemas.
+  - `src/api.ts`: conserva `code`, `status`, `requestId` y `cause` al traducir errores.
+  - `src/preset-conflict.ts`: clasificación del conflicto, comparación legible de campos distintos y lectura de la versión guardada para la recarga.
+  - `src/RobotForm.tsx`: guarda revisión y versión confirmada al abrir; envía revisión solo en PUT cuando el robot ya existe; conserva la revisión devuelta tras POST o PUT aunque falle la activación posterior; una réplica nace como alta sin revisión; mantiene el borrador ante conflicto, muestra los campos distintos y ofrece recarga explícita sin reintentar ni avanzar a `submitActivation`; conserva la confirmación Real y `waitingActivationId`, incluyendo la actualización tras recargar una espera manual.
+  - `src/BacktestPage.tsx`: el simulador envía la revisión del preset que originó la prueba, actualiza la referencia solo tras éxito, mantiene el resultado probado ante conflicto y ofrece recarga explícita; la misma ruta cubre la actualización tras una combinación del optimizador.
+  - `scripts/save-execute-qa.mjs`: valida revisión 0 y 1 en PUT reales del navegador, réplica sin revisión, conflicto con capital persistente y borrador abierto, recarga, cambio de entorno, validación lenta con actualización de fondo, espera manual con `manualSaleDraft`/`waitingActivationId`, simulador y dos actualizaciones consecutivas con la revisión devuelta.
+  - `tests/preset-ownership.test.ts`, `tests/api-integration.test.ts` y `tests/api-responses.test.ts`: cubren PUT sin revisión, revisión inválida, edición obsoleta, conservación del capital de A y propagación del código `PRESET_CONFLICT`; se actualizaron las llamadas antiguas del PUT de espera manual.
+- **Comandos ejecutados.** `node --import tsx --test tests/api-integration.test.ts tests/preset-ownership.test.ts tests/preset-state.test.ts tests/api-responses.test.ts` → 38/38 aprobadas; `node --import tsx scripts/save-execute-qa.mjs` con `.logs/qa-plan-build` → PASS; `npm run qa:full` → PASS con typecheck, pruebas, build, sintaxis PowerShell y los seis guiones aislados, incluido `save-execute-qa.mjs`; `git diff --check` → sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B03**.
 
 ## P1 · Datos y recuperación
 
@@ -131,6 +162,20 @@ node --import tsx --test tests/history.test.ts tests/api-integration.test.ts
 node --import tsx scripts/history-restarts-qa.mjs
 ```
 
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B03 completa: B03.1, B03.2, B03.3 y B03.4.
+- **Punto de partida comprobado.** En `src/HistoryView.tsx` un fallo guardaba la página anterior bajo la clave nueva (`page:previous?.page`), por lo que al cambiar de Real a Demo con error se seguían viendo filas, totales, gráfico y enlace de Real. El retorno temprano sin página ocultaba los filtros y el borrado individual conservaba su propia confirmación.
+- **Cambios aplicados.**
+  - `src/HistoryView.tsx`: se separan identidad de filtro (entorno, símbolo, resultado y día), identidad de página (filtro, cursor y tamaño) y generación de lectura con contador monótono invalidado al cambiar de filtro, navegar o reintentar. Solo se aceptan respuestas de la generación vigente; el resumen reutilizado exige correspondencia de filtro y revisión. La página anterior solo se muestra como desactualizada bajo la misma identidad de página. Los filtros y Reintentar permanecen visibles durante carga, fallo inicial y resultado vacío; al cambiar de filtro se cancelan confirmaciones, se reinicia el cursor y se limpian filas incompatibles. El bloqueo por lectura pendiente o fallida se propaga a cada `HistoryCard` (que además cancela su confirmación al cambiar el filtro o bloquearse) y al borrado masivo. Se conserva el modo local cuando falta `historyVersion`.
+  - `shared/history-stats.ts`: `HistoryRead` incorpora el campo opcional `cursorReset`.
+  - `server/history.ts`: `createHistoryReader` distingue cursor ausente de cursor solicitado inexistente; si este ya no existe, cae a la primera página con `cursorReset:true` y totales de todo el filtro.
+  - `src/HistoryView.tsx` (cursor): al recibir `cursorReset` limpia el cursor, vuelve a la primera página y muestra el aviso una sola vez por cursor/revisión, sin repetir la solicitud en bucle.
+  - `scripts/history-restarts-qa.mjs`: crea Real BTC +10 y Demo SOL −3; demora la respuesta de Real, selecciona Demo, devuelve 503 y después resuelve Real. Comprueba que durante el error no se ven +10, BTC, el gráfico ni el enlace, que ambas formas de borrado generan cero DELETE, que al reintentar aparece solo SOL −3 y que borrar el registro que inicia la página 2 desde otra pestaña regresa a la primera con total completo y una sola advertencia. Se mantiene deshabilitado el borrado colectivo con búsqueda por símbolo.
+  - `tests/history.test.ts`: cubre cursor ausente, cursor existente, cursor inexistente y cursor limpio tras el borrado, verificando `cursorReset` y la vuelta a la primera página con totales completos.
+- **Comandos ejecutados.** `node --import tsx --test tests/history.test.ts tests/api-integration.test.ts` → 22/22 aprobadas; `node --import tsx scripts/history-restarts-qa.mjs` con `.logs/qa-plan-build` → PASS; `npm run qa:full` → PASS con typecheck, pruebas, build, sintaxis PowerShell y los seis guiones aislados, incluido `history-restarts-qa.mjs`; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B06**.
+
 ### B04 · Atribución de ejecuciones y evidencias por perfil
 
 **Punto de partida** — Inspeccionar `server/runtime.ts`, `server/binance.ts`, `server/store.ts`, `server/engine.ts`, `server/manual-daily-pnl.ts` y `server/protection-positions.ts`. El registro directo usa `manualPnlScope`. El motor nuevo aísla el saldo, pero varias claves persistidas incluyen solo entorno, par e ID. Hay que verificar qué consultas pueden mezclar perfiles.
@@ -150,6 +195,17 @@ node --import tsx scripts/history-restarts-qa.mjs
 ```powershell
 node --import tsx --test tests/runtime-credentials.test.ts tests/order-recovery.test.ts tests/manual-daily-pnl.test.ts tests/history.test.ts tests/coin-stats.test.ts tests/backups-and-errors.test.ts
 ```
+
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B04 completa: B04.1, B04.2, B04.3, B04.4 y B04.5.
+- **Mapa B04.1 (clave actual → propuesta aplicada).** Bots y seguimiento archivado: clave por `id` sin perfil → tabla `bot_profiles(bot_id, profile_id)`; `buyTracking`/`claimedBuy` filtran por perfil actual o sin atribución. Órdenes: `(environment, client_id)` → `orders_profile(profile_id, environment, client_id)`. Fills: `(environment, symbol, trade_id)` y lectura por `(environment, symbol, orderId)` → `fills_profile(profile_id, …)` con lectura exacta por perfil del bot. Confirmaciones de compra: `(environment, client_id)` → `confirmed_buy_reports_profile(profile_id, …)`. Órdenes gestionadas del ledger manual: `(environment, symbol, order_id)` → `manual_pnl_managed_profile(scope, …)` unido por el `scope` de los fills (las filas heredadas con `scope=''` conservan su exclusión legacy). Actividad de tramos: filas sin perfil → columna `profile_id` fuera del JSON expuesto. Historial, agregados diarios, sugerencias y `readCoinStats`: filtros por entorno → perfil vigente del servidor o sin atribución (todas si no hay perfil configurado). Las cachés de mercado (velas/mínimos por entorno) quedan por entorno porque son datos públicos sin cuenta; el ámbito manual ya era `manualPnlScope`.
+- **Cambios aplicados.**
+  - Identidad: `Engine.profileKey()` captura el `manualPnlScope` del gateway que originó la operación (para Demo, el propio entorno) y atribuye cada ejecución nueva en `bot_profiles` al crearla; las recuperaciones heredadas no crean atribución nueva. Los bloqueos de cambio de credenciales con trabajo pendiente se conservan. Al quitar y volver a agregar las mismas credenciales, el perfil determinista se restablece.
+  - Esquema: migración versionada `profile_schema_version=1` en una sola transacción que crea las tablas por perfil, copia las filas heredadas con `profile_id=''` comprobando recuentos e índices dentro de la transacción; las tablas antiguas quedan intactas para volver a la copia verificada (el código anterior las sigue leyendo; basta reabrir con la misma versión tras retirar la obstrucción si la migración falló, momento en que la base se cierra sin registrar la versión). La migración sobre datos del usuario no se ejecutó en esta sesión: solo se ejercitó sobre copias sintéticas temporales verificadas con B07 antes y después.
+  - Lecturas y API: el perfil se propaga a `orderFills`, escrituras de órdenes y fills, `confirmBuyReport`/`buyReport`, `markManaged`/`releaseSale` (incluido el consumo de Telegram), historial con clave de caché por perfiles resueltos, agregados diarios, sugerencias, `readCoinStats`, actividad de tramos, posiciones, fuentes de espera tras venta y dashboard. El ámbito autorizado lo resuelve siempre el servidor (`Runtime.profileFor`); la interfaz solo recibe la etiqueta enmascarada existente y `selectionVersion` opaca por perfil, nunca el valor de `manualPnlScope`. Las respuestas tardías de un perfil anterior no actualizan al nuevo (motores y cachés por gateway, verificado con lectura de saldo retenida durante la rotación).
+- **Comandos ejecutados.** `node --import tsx --test tests/runtime-credentials.test.ts tests/order-recovery.test.ts tests/manual-daily-pnl.test.ts tests/history.test.ts tests/coin-stats.test.ts tests/backups-and-errors.test.ts` → aprobadas; nueva suite `tests/profile-attribution.test.ts` (A/B con mismo entorno, par, número de orden y ejecución, costos 100 y 140; respuesta tardía al cambiar de perfil; quitar y re-agregar; reinicio con migración; fila histórica sin atribución; recuperación de salida parcial heredada) → 6/6; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. La migración se aplicará automáticamente la primera vez que el servicio abra la base con este código; antes conviene conservar la copia verificada previa como vía de vuelta. Siguiente ficha habilitada por el orden: **B05**.
 
 ### B05 · Intervalos sin captura y conciliación del P/L
 
@@ -174,6 +230,19 @@ node --import tsx --test tests/manual-daily-pnl.test.ts tests/coin-stats.test.ts
 node --import tsx scripts/coin-stats-qa.mjs
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B05 completa: B05.1, B05.2, B05.3, B05.4 y B05.5.
+- **Punto de partida comprobado.** `ManualPnlLedger.start` solo conservaba el primer instante en memoria de la cuenta; la desconexión limpiaba el segmento sin persistir fin ni motivo, así que un hueco sin ventas era indistinguible de una cobertura completa y el cruce de segmentos solo detectaba ciertos costos.
+- **Cambios aplicados.**
+  - `server/manual-daily-pnl.ts`: nueva tabla `manual_pnl_segments(scope, segment, started_at, last_activity_at, ended_at, end_reason)` por perfil. `connect` es idempotente por segmento y cierra como `abnormal-close` (hasta la última actividad) cualquier segmento abierto anterior; `disconnect` es idempotente y conserva el primer fin/motivo; `record` actualiza la evidencia del segmento. Los segmentos previos a este registro se reconstruyen desde sus fills como evidencia limitada. Si falla una escritura de segmento, el ledger marca el perfil como degradado sin perder los fills ya registrados ni interrumpir la protección.
+  - `shared/manual-daily-pnl.ts` y `shared/coin-stats.ts`: nuevo contrato común `CaptureCoverage {status: complete|partial|unknown|not-applicable, since, capturing, degraded, gaps[]}` calculado con la misma función `coverage()` en ambos endpoints, intersectando el período consultado (con `chileDayRange`, sin contar horas futuras ni suponer días de 24 horas) hasta el instante actual. Sin captura aplicable antes del primer segmento; huecos diferenciados por desconexión, cierre anómalo, servicio detenido, tramo anterior al primer registro o sin evidencia.
+  - `server/engine.ts`: la conexión persiste el segmento al conectar, la desconexión y el cierre limpio al detener registran su fin con motivo, y `manualCapture`/`manualDailyPnl` exponen segmento vigente y degradación. Los fallos de registro se diagnostican y la reconciliación/protección continúa.
+  - Conciliación: `dailyRobotPnl` comparte ahora la clasificación `coinSource` de Por moneda (el grupo Manual del encabezado —directas más observadas— más Tramos equivale al grupo Manual por moneda); compras abiertas, reinicios y órdenes gestionadas quedan fuera del FIFO directo como antes, y ventas pendientes, comisiones incompletas e huecos se muestran por separado y sin duplicar ventas.
+  - Interfaz: el encabezado diario y Por moneda muestran los intervalos sin captura con fecha y motivo, la cobertura completa cuando aplica y el aviso de registro degradado, manteniendo los importes parciales identificados; una desconexión presente no invalida un período anterior con cobertura completa acreditada.
+- **Comandos ejecutados.** `node --import tsx --test tests/manual-daily-pnl.test.ts tests/coin-stats.test.ts tests/history.test.ts tests/api-integration.test.ts` → aprobadas (incluido el escenario de cierre: dos días +6/−4, neto +2, costo vendido 135, caída máxima diaria 4); nueva suite `tests/manual-coverage.test.ts` (subrango 10:20–10:30 y día completo con hueco sin ventas, cierre anómalo tras reinicio, idempotencia, degradación sin perder fills, hora repetida de 25 h y medianoche inexistente de 23 h en Chile, cobertura en Por moneda con mes anterior completo intacto, venta duplicada y FIFO previo) → 7/7; `node --import tsx scripts/coin-stats-qa.mjs` con `.logs/qa-plan-build` → PASS con el hueco visible; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Nota: durante la verificación se corrigió una condición de carrera del guion `history-restarts-qa.mjs` frente al polling del dashboard (revisión congelada durante la ventana de error), sin cambios en el comportamiento de la aplicación. Siguiente ficha habilitada por el orden: **B08**.
+
 ### B06 · Correlación correcta entre la cola, el recibo y los eventos
 
 **Punto de partida** — En `server/activation-queue.ts`, `commit` recibe pares de preset y tipo de evento. Busca con `next.find` el primer trabajo de ese preset, que puede haber terminado. En `server/store.ts`, `event` envía los detalles al diagnóstico y guarda en SQLite solo identificador, tipo y horas.
@@ -192,6 +261,19 @@ node --import tsx scripts/coin-stats-qa.mjs
 node --import tsx --test tests/activation-queue.test.ts tests/activation-deadline.test.ts tests/diagnostics.test.ts tests/api-integration.test.ts
 ```
 
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B06 completa: B06.1, B06.2, B06.3 y B06.4.
+- **Punto de partida comprobado.** En `server/activation-queue.ts`, `commit` recibía tuplas `[presetId, kind]` y resolvía la activación con `next.find(job=>job.presetId===presetId)`: tras cancelar o terminar A y encolar B para el mismo preset, el evento de B llevaba el identificador de A. Además, `Store.event` guardaba en SQLite solo identificador, tipo y horas, emitía el diagnóstico `ROBOT_EVENT` dentro de la transacción (antes del COMMIT) y no persistía el identificador de activación.
+- **Cambios aplicados.**
+  - `server/activation-queue.ts`: nuevo tipo `ActivationEventRef {presetId, activationId, kind}` construido en `enqueue`, `update` y `expireQueued` con el identificador del trabajo de esa misma transición; `commit` ya no busca por preset. Se mantienen la deduplicación por preset pendiente, la deduplicación por identificador y las reservas de capacidad; la reserva del recibo se libera también si la escritura falla.
+  - `server/store.ts`: nueva columna opcional `events.activation_id` (también para bases nuevas) con índice y migración `ALTER TABLE` para bases existentes; las filas heredadas quedan sin clasificar (`null`) y el consumidor `events()` conserva su forma. `Store.event` persiste el `activation_id` recibido en `details` sin almacenar el cuerpo de la solicitud. Los diagnósticos `ROBOT_EVENT` generados dentro de una transacción se difieren hasta después del COMMIT y se descartan si hay rollback, diferenciando intentos de hechos confirmados; las transacciones anidadas se unen a la externa.
+  - `server/activation-operations.ts`: sin cambios de contrato; verificado que la fila del recibo conserva su `activationId` cuando el trabajo breve sale de la retención de 50, y que la reposición por el mismo identificador sigue resolviendo la misma activación.
+- **Prueba inicial y resultado.** Las pruebas existentes pasaban, pero con la búsqueda por preset el evento de una segunda activación del mismo preset apuntaba a la primera; la nueva regresión de cancelación + reencolado reproduce ese fallo funcional esperado antes del cambio.
+- **Cambio y resultado posterior.** Nuevas regresiones en `tests/activation-queue.test.ts`: cancelación y reencolado con el mismo preset (eventos y diagnósticos `ROBOT_EVENT` con el ID exacto en cola, cancelación y completado), reintento programado, fallo y vencimiento por plazo con el ID del trabajo, fallo al escribir el recibo con rollback conjunto de cola y eventos SQL sin diagnóstico confirmado y con la cola en memoria intacta, rotación tras 51 trabajos terminados con identificador persistido sin cambios y recibo que sigue identificando su activación, y migración de una base heredada sin `activation_id`.
+- **Comandos ejecutados.** `node --import tsx --test tests/activation-queue.test.ts tests/activation-deadline.test.ts tests/diagnostics.test.ts tests/api-integration.test.ts` → 51/51 aprobadas; `npm run qa:full` → PASS con typecheck, pruebas completas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B07**.
+
 ### B07 · Verificación lógica y restauración de ensayo
 
 **Punto de partida** — Leer `server/backup-worker.mjs`, `server/backup-verifier.ts`, `server/backups.ts`, `server/security.ts`, `src/SystemStatus.tsx` y el apartado de restauración de `README.md`. El trabajador verifica integridad rápida y algunas tablas. `verifyBackupCopy` cuenta operaciones y pendientes sin comprobar todas sus relaciones.
@@ -209,6 +291,22 @@ node --import tsx --test tests/activation-queue.test.ts tests/activation-deadlin
 ```powershell
 node --import tsx --test tests/backups.test.ts tests/backups-and-errors.test.ts tests/runtime-credentials.test.ts
 ```
+
+**Registro de entrega (26 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B07 completa: B07.1, B07.2, B07.3 y B07.4.
+- **Punto de partida comprobado.** El trabajador solo hacía `quick_check` y una lectura de cuatro tablas; `verifyBackupCopy` contaba operaciones y pendientes sin comprobar relaciones ni devolver códigos concretos, y no existía ensayo de restauración ni registro del último aplazamiento con causa.
+- **Cambios aplicados.**
+  - `server/backup-verifier.ts`: el informe separa `integrity`, `versions` (configuración/tipo, futuras como problema y heredadas como aviso) y `logical`, conserva recuentos anteriores y añade `problems`/`warnings` con códigos concretos, `issues` heredado y el bloque `legacy`. Valida tablas requeridas y `foreign_key_check`, estructura JSON y correspondencia de identificadores internos en presets, bots, trades, órdenes, fills, operaciones y ajustes conocidos; esperas y posiciones (órdenes duplicadas); cola pendiente (trabajos duplicados, preset duplicado pendiente o ausente); recibos aceptados (duplicados, en preparación interrumpida, vencidos y cuyo trabajo salió de la retención); reservas de primer ciclo; y distingue datos heredados (versiones, presets sin revisión, credenciales legadas, ejecuciones de configuraciones eliminadas legalmente y trabajos terminados por sobre la retención). Una base corrupta o con tablas faltantes devuelve un fallo controlado sin lanzar. Nunca incluye valores de credenciales en el informe.
+  - `server/backup-worker.mjs`: tras el `quick_check` ejecuta la misma familia de comprobaciones lógicas en el hilo trabajador y devuelve el resumen; una copia con problemas lógicos no se conserva.
+  - `server/backups.ts`: la rotación solo ocurre tras una copia con integridad y lógica correctas; registra `last-verification.json` junto a las copias y expone en `status()` la verificación de la última copia, el registro de ensayo si existe y el último aplazamiento con fecha y causa (`deferredAt`/`deferredReason`).
+  - `server/backup-restore.ts` y `scripts/restore-rehearsal.mjs`: ejecutor independiente de ensayo que rechaza origen igual a destino y destino ocupado, abre primero en solo lectura, copia con creación exclusiva, valida la copia de ensayo, compara recuentos y versiones y retira destinos parciales ante cualquier fallo posterior. No importa el punto de entrada del servicio, no inicia motores ni crea claves; la clave se comprueba con un sustituto inyectable o, en el comando, con `--key-dir` sin crear claves nuevas. Sin comprobación de clave informa `pending-key`. Códigos de salida documentados: `0` verificado, `2` clave pendiente, `3` origen/destino inválido, `4` verificación o copia fallida, `5` clave incompatible.
+  - `src/SystemStatus.tsx`: muestra por separado copia creada, integridad comprobada, relaciones verificadas, restauración ensayada y último aplazamiento con fecha y causa.
+  - `README.md`: el apartado de restauración documenta el informe separado y el comando de ensayo con sus códigos de salida.
+- **Prueba inicial y resultado.** Las pruebas existentes pasaban, pero no cubrían códigos concretos, ensayo, destrucción parcial, clave incompatible ni estados separados; algunas copias válidas y heredadas se distinguían solo por mensajes sueltos.
+- **Cambio y resultado posterior.** Nuevas regresiones en `tests/backups-and-errors.test.ts` (copia válida con recuentos exactos y sin secretos; espera huérfana con integridad física correcta; JSON inválido; trabajo duplicado; versión futura; discrepancia de identificadores; tabla faltante; archivo corrupto; paquete heredado con recibo vencido y trabajo retirado como avisos sin invalidar la copia) y en `tests/backup-restore.test.ts` (copia exclusiva con recuentos coincidentes y fuente intacta por hash; copia manual existente intacta; origen igual y destino ocupado; copia inválida sin destino; falta de espacio y fallo tras la copia con limpieza; clave sustituta verificada, incompatible y que lanza; clave real de Vault correcta e incorrecta; comando CLI con salidas `2`, `3`, `0` y `5` sin importar el servicio) más aserciones de aplazamiento y verificación en `tests/backups.test.ts`. Todo usa directorios temporales propios: cero órdenes, cero solicitudes externas y cero escrituras en la instalación.
+- **Comandos ejecutados.** `node --import tsx --test tests/backups.test.ts tests/backups-and-errors.test.ts tests/backup-restore.test.ts tests/runtime-credentials.test.ts` → aprobadas; `npm run qa:full` → PASS con typecheck, pruebas completas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B04**.
 
 ### B08 · Precisión de precios, stops, cantidades y resultados
 
@@ -231,6 +329,17 @@ node --import tsx --test tests/manual-stop.test.ts tests/open-pnl.test.ts tests/
 node --import tsx scripts/status-accessibility-qa.mjs
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B08 completa: B08.1, B08.2, B08.3 y B08.4.
+- **Punto de partida comprobado.** `displayNumber` capaba a cuatro decimales cualquier máximo solicitado (incluido `fmt(x,8)`), `money` redondeaba importes y precios a dos decimales y cada vista tenía formatos propios o heredados de 12 decimales, por lo que dos stops diminutos se veían iguales, una cantidad positiva figuraba como cero y un cero negativo podía mostrar `-0`.
+- **Cambios aplicados.**
+  - `src/format-number.ts`: se separan las funciones por unidad —`displayPrice`, `displayQuantity`, `displayUsdt`, `displayPercent`— conservando `displayNumber` como genérico sin el tope de cuatro decimales. La precisión se extrae del paso de precio/cantidad cuando está disponible (`decimalsForStep`, con notación decimal y exponente) sin perder los dígitos significativos del valor (máximo 18 en precios/cantidades y 12 en importes/porcentajes); las cantidades/importes USDT conservan dos decimales mínimos y la presentación es-CL. El cero exacto nunca muestra signo negativo, el negativo diminuto conserva su signo con cifras suficientes y el dato ausente sigue siendo `—`.
+  - Consumidores revisados por unidad en `src/App.tsx`, `src/PresetTable.tsx`, `src/HistoryView.tsx`, `src/StopProtection.tsx`, `src/LivePnl.tsx` y `src/CoinResults.tsx` (más las tenencias sin tramos): precios y stops con `displayPrice`, cantidades y comisiones con `displayQuantity`, importes con `displayUsdt` vía `money`, porcentajes con `displayPercent`/`fmt`. Ningún texto localizado se convierte de vuelta a parámetro ejecutable: los formularios y archivos exportados conservan los valores originales y los parámetros enviados a los adaptadores ficticios son idénticos a los anteriores (verificado por `manual-stop`, `open-pnl` y el resto de la suite, que no sufrió cambios de comportamiento).
+  - `tests/format-number.test.ts`: muestras de precio `0.00000012`, stops `0.00000012`/`0.00000013` distinguibles, cantidad `0.00000001`, pérdida `−0.000012` con signo, cero exacto sin signo negativo, dato ausente, agrupación es-CL y pasos en notación decimal y exponente.
+- **Comandos ejecutados.** `node --import tsx --test tests/manual-stop.test.ts tests/open-pnl.test.ts tests/coin-stats.test.ts tests/format-number.test.ts` → 24/24 aprobadas; `node --import tsx scripts/status-accessibility-qa.mjs` con `.logs/qa-plan-build` → PASS (360/720/768/1440 px, textos largos, teclado, lector de pantalla vía roles/atributos y desplazamiento interno de tablas); `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B16**.
+
 ## P2 · Rendimiento y operación
 
 ### B09 · Historial y estadísticas con 100.000 cierres
@@ -250,6 +359,19 @@ node --import tsx scripts/status-accessibility-qa.mjs
 ```powershell
 node --import tsx --test tests/history.test.ts tests/coin-stats.test.ts tests/manual-daily-pnl.test.ts tests/api-integration.test.ts
 ```
+
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B09 completa: B09.1, B09.2, B09.3 y B09.4.
+- **Punto de partida comprobado.** El historial deserializaba todos los candidatos en cada cambio de filtro (`historyCandidates` + filtros JS) y su caché de una sola entrada se vaciaba al alternar A–B–A. Por moneda reordenaba y resumía todo el período (incluida la pasada FIFO manual) en cada página, sin caché.
+- **Cambios aplicados.**
+  - B09.1: `scripts/benchmark-history.mjs` con datos sintéticos deterministas de 10.000 y 100.000 cierres (varios pares/entornos, empates de hora, compras previas al rango, ventas parciales y gestionadas), preparación separada de la medición, 5 calentamientos + 30 lecturas, p50/p95, memoria, bots deserializados, pasadas FIFO, checksum exacto por escenario, planes `EXPLAIN QUERY PLAN` y escenario con una transacción de escritura del motor abierta en otra conexión.
+  - B09.2: `historyFilteredRows`, `historyCounts` y `historyDayTimestamps` en `server/store.ts` aplican en SQL entorno, símbolo parcial (`INSTR`), resultado, rango de día chileno y atribución de perfil antes de deserializar; el resumen (cuentas y resultados) se obtiene con `COUNT(*)`. El lector (`server/history.ts`) conserva la misma semántica de resumen/días/orden y usa una caché LRU acotada de 4 filtros. Planes: Por moneda usa `bot_coin_history`; el historial filtrado usa `bot_daily_closed` entre otros (sin barrido de los 100.000 bots por filtro nuevo).
+  - B09.3: el agregado de Por moneda (movimientos ordenados, series diarias, fuentes y resumen) se separa de la página y se cachea con clave entorno+perfil+símbolo+rango+origen+alcance+`historyRevision`+revisión de atribución+revisión del libro manual; la página no forma parte de la identidad. Caché acotada a 8 entradas y 250.000 movimientos (LRU). Cobertura y actividad de protección se leen siempre frescas, así la actividad reciente se actualiza aunque el P/L no cambie. Navegar a otra página sin cambios produce cero pasadas FIFO adicionales (verificado por contadores y por el test de invalidación).
+  - B09.4: `revision()` en `ManualPnlLedger` se incrementa en cada fill, marcado como gestionada y liberación (casos probados: fill nuevo, compra tardía anterior al rango, orden marcada, liberación y borrado de bot). Los puntos de control FIFO no se incluyeron: tras la caché, el FIFO solo corre en fallos de caché y la medición en frío es similar a la base; se deja documentado en vez de optimizar a ciegas.
+- **Mediciones antes → después** (checksums idénticos en ambos tamaños): Historial alternancia A–B–A — 10.000: p50 188 ms con 261.725 bots deserializados en 30 lecturas → 0,61 ms con 0; 100.000: p50 2.312 ms con 2.612.030 deserializados → 0,62 ms con 0. Por moneda SOL página 1 — 10.000: p50 43 ms y 30/30 pasadas FIFO → 4,25 ms y 0; 100.000: p50 78 ms y 30/30 → 4,22 ms y 0. Con el motor escribiendo: 79 ms → 3,8 ms. La primera lectura en frío tras un cambio reconstruye el agregado (un solo fallo de caché).
+- **Comandos ejecutados.** `node --import tsx scripts/benchmark-history.mjs` (base y tras los cambios, 10.000 y 100.000, checksums iguales); `node --import tsx --test tests/history.test.ts tests/coin-stats.test.ts tests/manual-daily-pnl.test.ts tests/api-integration.test.ts` → 27/27 (incluye el nuevo test de caché/invalidación de Por moneda); `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los nueve guiones aislados; `git diff --check` → exit 0. No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B11**.
 
 ### B10 · Consultas visuales en pestañas ocultas y respuestas tardías
 
@@ -272,6 +394,19 @@ node --import tsx --test tests/api-responses.test.ts tests/stop-concurrency.test
 node --import tsx scripts/reliability-qa.mjs
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B10 completa: B10.1, B10.2, B10.3 y B10.4.
+- **Punto de partida comprobado.** `usePresetState`, `App` (salvo sonido) y el refresco de Por moneda ya respetaban la visibilidad, pero las rutas visuales de protección no: posiciones cada 1 s, actividad cada 2 s, tenencias sin tramos y precio del modal cada 5 s seguían sondeando con la pestaña oculta, sin espera progresiva ante errores. Recibos de activación (`useActivations`, 2 s) y avisos con sonido eran excepciones que debían mantenerse.
+- **Cambios aplicados.**
+  - Ayudante común `startVisualPolling` en `src/visual-polling.ts`: como máximo una lectura en vuelo por clave (los ticks extra se descartan), suspensión con la pestaña oculta, exactamente una lectura al volver a visible, limpieza de temporizador y listener al desmontar, y espera progresiva acotada (×2 por fallo, tope 60 s) con recuperación de la cadencia tras el éxito. Solo envuelve lecturas GET de vista; no reintenta mutaciones ni oculta fallos de sesión.
+  - Migrados a ese patrón: posiciones de Asegurar tramos y su precio en el modal (`src/StopProtection.tsx`, conservando el filtro de seguimientos eliminados para que una respuesta antigua no los reponga), tenencias sin tramos (`src/UnprotectedSpotHoldings.tsx`), actividad de tramos (`src/ProtectionActivity.tsx`, con `keepWhenHidden` cuando el sonido está activado), P/L manual del encabezado (`src/App.tsx`) y la lista de bStocks (`src/BStocksPage.tsx`). Sin sonido ni recibos pendientes, una pestaña oculta estabilizada genera cero lecturas de esas rutas; al volver, una por clave.
+  - Excepciones intactas (B10.4): los recibos de activación siguen resolviéndose en segundo plano, la actividad sigue sondeando oculta si el usuario activó el sonido, el indicador del optimizador no cancela su trabajo en el servidor y ninguna frecuencia del backend cambia. El aviso de prioridad de ejecución y la última hora de lectura correcta se conservan en `App`.
+  - `tests/visual-polling.test.ts` (nuevo): vuelo único, suspensión oculta, refresco único al volver, retroceso acotado y recuperación de cadencia, con reloj manual y `document` simulado.
+  - `scripts/reliability-qa.mjs`: conteo de GET por ruta con pestaña oculta simulada (cero lecturas tras estabilizar), una lectura por clave al volver, respuesta de posiciones retenida más allá del período sin solicitudes paralelas, excepción de sonido activado, respuesta 429 con recuperación, y **Detener** funcionando mientras las lecturas de posiciones devuelven 500.
+- **Comandos ejecutados.** `node --import tsx --test tests/visual-polling.test.ts tests/api-responses.test.ts tests/stop-concurrency.test.ts` → 12/12; `reliability-qa.mjs` con `.logs/qa-plan-build` → PASS en dos corridas; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los nueve guiones aislados. No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B09**.
+
 ### B11 · Reutilizar velas entre horarios sin mezclar datos
 
 **Punto de partida** — En `server/backtest-history-cache.ts` revisar `session`, `current`, `key`, `fromDisk`, `persist`, `prune` y `flights`. Hoy cambia la generación y se purgan los archivos del horario anterior. Hay dos pruebas que exigen expresamente esa política. La propuesta modifica la reutilización de precios históricos.
@@ -290,6 +425,18 @@ node --import tsx scripts/reliability-qa.mjs
 node --import tsx --test tests/backtest-history-cache.test.ts tests/backtest-parity.test.ts tests/backtest-limits.test.ts tests/optimization-available-history.test.ts tests/cancellation-backtest.test.ts
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B11 completa: B11.1, B11.2, B11.3 y B11.4.
+- **Punto de partida comprobado.** Al cambiar el horario de sesión se incrementaba la generación, se vaciaba la memoria y se purgaban todos los archivos propios; la prueba de purga demostraba 2 descargas al volver a A. La identidad incluía el horario de sesión, no solo la consulta.
+- **Cambios aplicados.**
+  - Nueva identidad por consulta exacta (versión 2: símbolo, resolución, inicio y fin absolutos) en la clave, el archivo y el sobre; el horario de sesión ya no forma parte de la identidad ni invalida nada. `session()` conserva su firma para los llamadores.
+  - Presupuesto global único: 256 MiB en disco y 120.000 muestras en memoria (o los límites menores del constructor), con expulsión LRU de las entradas menos usadas entre todos los horarios; la memoria se refresca al reutilizar y el disco no se multiplica por horario. Se mantienen `completeHistory` y la escritura temporal seguida de `rename`.
+  - Concurrencia: una descarga en vuelo comparte una sola clave y al terminar guarda únicamente su propia consulta, aunque la sesión haya cambiado mientras tanto; se aborta el transporte solo cuando se va el último consumidor. Al reiniciar, las entradas válidas se leen de disco; los archivos heredados v1 de la ventana única se migran renombrándolos a su clave v2 (sobre validado, manifiesto v2) sin tocar archivos ajenos ni inválidos.
+  - Compatibilidad: actualizados los dos casos de purga/descarga en vuelo y añadidos A–B–A entre símbolos/resoluciones, migración v1→v2 y presupuesto global entre horarios. Textos actualizados en `src/BacktestPage.tsx`, `README.md` y `OPTIMIZADOR.md` (ya no se limpia la caché al cambiar de horario).
+- **Comandos ejecutados.** `node --import tsx --test tests/backtest-history-cache.test.ts tests/backtest-parity.test.ts tests/backtest-limits.test.ts tests/optimization-available-history.test.ts tests/cancellation-backtest.test.ts` → 32/32 (con capacidad suficiente A–B–A descarga una vez por clave exacta y entrega las mismas velas en frío y caliente; con capacidad reducida hay expulsión controlada y redescarga); `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los nueve guiones aislados; `git diff --check` → exit 0. No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B12**.
+
 ### B12 · Trazabilidad de las alertas de Telegram
 
 **Punto de partida** — Seguir `tick`, `deliver`, `sameConfig`, `retryAt` y la rama `error.uncertain` en `server/telegram-alerts.ts`. `server/telegram-trades.ts` guarda una marca de finalización por perfil, símbolo y orden. Una finalización puede corresponder a envío confirmado, incertidumbre u omisión.
@@ -307,6 +454,18 @@ node --import tsx --test tests/backtest-history-cache.test.ts tests/backtest-par
 ```powershell
 node --import tsx --test tests/telegram-alerts.test.ts tests/diagnostics.test.ts tests/api-integration.test.ts
 ```
+
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B12 completa: B12.1, B12.2, B12.3 y B12.4.
+- **Punto de partida comprobado.** Una entrega aceptada, una incierta y una omitida terminaban igual (fin del trade o avance del nivel), sin forma de distinguirlas tras un reinicio; el único rastro era un error en memoria. Los rechazos (incluido el 429 con `retry_after`) reintentaban tras la espera sin dejar constancia del motivo.
+- **Cambios aplicados.**
+  - Nueva tabla `telegram_alert_outcomes` por alcance de cuenta: estado (`confirmed`, `uncertain`, `skipped`, `temporary-error`), clase (`trade`, `level`, `test`), hora, código de motivo acotado (`ok`, `unconfirmed`, `rejected`, `rate-limited`, `not-monitored`) y solo identificadores pequeños (símbolo/lado/orden/clase). Retención acotada a las últimas 200 por alcance. Sin mensajes, saldos, destino, tokens, URLs ni errores crudos.
+  - Desenlace y decisión separados: `confirmed` e `uncertain` aplican la transición local (fin del trade o avance del nivel) y nunca se reenvían, pero el incierto queda distinguible y jamás se presenta como confirmado; `temporary-error` no aplica transición y se reintenta tras `retryAt` (60 s por defecto, `retry_after` del 429 con mínimo de 60 s); `skipped` cubre el trade no vigilado tras 15 min. El desenlace de un trade se guarda junto con su fin en una transacción (`finishWithOutcome`). Si la configuración cambia durante la espera (`sameConfig`), no se escribe desenlace ni transición.
+  - Intentos según la política medida (B12.1): aceptado = 1 intento y cierre; rechazo temporal = 1 intento por tick tras la espera; incierto = 1 intento y cierre distinguible; omitido = 0 intentos. La deduplicación stream/gestión del motor no cambia; las filas heredadas terminadas sin desenlace quedan sin clasificar en el informe.
+  - Contrato de lectura extendido en `shared/telegram-alerts.ts` (`delivery` con contadores, último resultado y alcance temporal desde la fila más antigua), servido por `settings()` acotado al alcance de la cuenta real actual (sin gateway no se expone ningún alcance; cambiar de perfil no muestra los resultados del anterior) y mostrado en `src/TelegramAlertSettings.tsx` con etiquetas para usuario. El botón de prueba también registra su desenlace; solo se usan sustitutos de transporte en las pruebas.
+- **Comandos ejecutados.** `node --import tsx --test tests/telegram-alerts.test.ts tests/diagnostics.test.ts tests/api-integration.test.ts` → 30/30, incluidos los escenarios de respuesta correcta, rechazo temporal con esperas, 429 (`retry_after` respetado), pérdida de respuesta sin reenvío tras reiniciar, trade no vigilado omitido, cambio de configuración a mitad de envío sin escritura, persistencia con filas heredadas sin clasificar, retención acotada y aislamiento por alcance; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los nueve guiones aislados; `git diff --check` → exit 0. No se omitió ninguna prueba ni se envió nada a Telegram.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B13**.
 
 ### B13 · Historial ampliado de tramos por moneda
 
@@ -329,6 +488,18 @@ node --import tsx --test tests/coin-stats.test.ts tests/stop-protection.test.ts 
 node --import tsx scripts/coin-stats-qa.mjs
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B13 completa: B13.1, B13.2, B13.3 y B13.4. **Decisión D03 del usuario (27 de diciembre de 2026): retención de 180 días por recepción y máximo de 100.000 eventos por perfil**, tras medir ≈274 B/evento (≈26 MiB por 100.000).
+- **Punto de partida comprobado.** La lista breve conservaba solo 20 eventos globales: un evento de SOL seguido de 21 de BTC desaparecía de la consulta por moneda. Al alcanzar un tramo no se guardaba ningún evento (solo el estado del bot), y pausa/reanudación no dejaban actividad.
+- **Cambios aplicados.**
+  - Diseño en `docs/PROTECTION_HISTORY.md`: inventario de puntos de emisión (`observe`, `recordPeak`, confirmación de tramo y de venta en `Store.save`, pausa del usuario y automática, reanudación), registro propuesto y contrato de consulta, con la medición de tamaño.
+  - Nueva tabla `protection_history_events` (perfil, entorno, símbolo, bot, secuencia, instante del evento y de recepción, día chileno, clase, tramo, orden, clave de deduplicación y JSON acotado), escrita en la misma transacción que la transición del bot vía `Store.save()` y la piggyback de movimientos precio/tramo/venta. Clases: `price` y `reached` acreditadas solo como nivel observado, `tier` aplicado/confirmado, `paused`, `resumed` y `sale`, con cantidad restante fijada al confirmar.
+  - Índices por (perfil,símbolo,fecha,id), (perfil,bot,id), (perfil,día,id) y (perfil,recepción). Retención D03 por perfil (180 días por recepción; 100.000 filas con poda cada 100 inserts) independiente de los avisos breves, con contador de podas para declarar cobertura (`oldestAt` + `truncated`). La lista breve de 20 y los sonidos no cambian; la consulta histórica no dispara sonidos.
+  - `GET /api/stop-protection/history`: lectura paginada por cursor `(at,id)` con entorno, símbolo exacto y días chilenos, perfil resuelto en el servidor. En Por moneda: marcadores de tramos en el gráfico acumulado y cronología textual navegable por teclado con cantidad total y hora de cobertura, sin contar las ventas otra vez en el P/L y manteniendo intactas las secciones actuales (incluido el seguimiento vigente independiente de las fechas).
+- **Comandos ejecutados.** `node --import tsx --test tests/coin-stats.test.ts tests/stop-protection.test.ts tests/protection-performance.test.ts tests/stop-concurrency.test.ts tests/protection-history.test.ts` → 58/58, incluida la regresión SOL/21 BTC, la consulta histórica independiente tras la expulsión de la lista breve, empates y dos ejecuciones del mismo par en el resto de la suite, dos perfiles, pausa/reanudación, venta parcial, reemplazo/confirmación, evento repetido idempotente, día sin cierres y poda por edad y cantidad D03; `node --import tsx scripts/coin-stats-qa.mjs` con `.logs/qa-plan-build` → PASS (marcador de tramo visible y cronología enfocable por teclado a 360/768/1440 px); `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los nueve guiones aislados; `git diff --check` → exit 0. No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes ni fichas activas.
+
 ### B14 · Pruebas de navegador aisladas y reproducibles
 
 **Punto de partida** — Contrastar [inventario](QA_INVENTARIO.md), `scripts/qa-suite.mjs`, `scripts/qa-full.mjs` y `tests/qa-runner.test.ts`. El ejecutor incluye `history-restarts-qa.mjs` y el inventario lo clasifica como “Vigente” sin la marca de aislado. La prueba actual comprueba solo que los aislados del documento aparezcan en el ejecutor.
@@ -350,6 +521,18 @@ node --import tsx --test tests/qa-runner.test.ts tests/module-boundaries.test.ts
 node --import tsx scripts/history-restarts-qa.mjs
 node --import tsx scripts/module-split-qa.mjs
 ```
+
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B14 completa: B14.1, B14.2, B14.3 y B14.4.
+- **Punto de partida comprobado.** El inventario clasificaba `history-restarts-qa.mjs` como «Vigente» sin marca de aislado pese a estar en el ejecutor, y la prueba solo comprobaba un sentido. `stopped-position-qa.mjs` y `robot-issues-qa.mjs` dependían de `QA_URL`/`127.0.0.1:3002` y forzaban Chrome; `stop-protection-qa.mjs` usaba `dist` fijo sin guardia externa. Varios guiones forzaban `channel:'chrome'`.
+- **Cambios aplicados.**
+  - B14.1: detector bidireccional reutilizable `isolatedQaProblems` en `scripts/qa-suite.mjs` (inventario ⇄ ejecutor, duplicados en cada lado y existencia física). `tests/qa-runner.test.ts` lo verifica y añade un test con una entrada extra de cada lado, duplicados y archivo ausente. `history-restarts-qa.mjs` auditado y reclasificado como «Vigente (aislado)».
+  - B14.2: preparación común en `scripts/qa-server.mjs` — `launchQaBrowser` con `SPOT_QA_BROWSER`, `installQaExternalGuard` (rechaza todo origen distinto del efímero en loopback; las fuentes CSS se responden sintéticamente sin salir a la red) y cierre en `finally` ya existente. Los seis aislados previos usan la guardia y fallan explícitamente ante rutas API no simuladas (`QA_UNMOCKED_API` + aserción final). El resto de guiones `*-qa.mjs` que forzaban Chrome ahora usan `SPOT_QA_BROWSER`.
+  - B14.3: migrados de uno en uno `stopped-position-qa.mjs`, `robot-issues-qa.mjs` y `stop-protection-qa.mjs` al servidor efímero con `QA_DIST`, datos ficticios e interceptación local, sin `QA_URL` ni puertos fijos y conservando sus aserciones (adaptando solo textos/racks de la UI y el payload B06 vigentes). Añadidos al inventario como aislados y al ejecutor solo tras pasarlos en aislado; `qa:full` ejecuta ahora 9 guiones de navegador.
+  - B14.4: `captureQaFailure` en `qa-server.mjs` guarda paso, ruta de prueba (solo pathname) y captura sintética en `.logs/qa-failures/`, sin datos de cuenta; los nueve aislados la usan en su `catch`. `qa-full.mjs` registra paso, ruta y primer fallo útil en el informe y deja nota sintética en la misma carpeta, manteniendo visible el primer fallo.
+- **Comandos ejecutados.** `node --import tsx --test tests/qa-runner.test.ts tests/module-boundaries.test.ts` → 3/3; cada guion aislado en solitario con `QA_DIST=.logs/qa-plan-build` → PASS (9/9); puertos 3002/4002 ocupados por el servicio real sin detenerlo → los migrados pasan igual; `npm run qa:full` → PASS completo con los 9 guiones; `npm run typecheck` → limpio; `git diff --check` → exit 0. No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B10**.
 
 ## P1 · Seguimiento del módulo entregado
 
@@ -374,12 +557,25 @@ node --import tsx --test tests/coin-stats.test.ts tests/history.test.ts tests/ma
 node --import tsx scripts/coin-stats-qa.mjs
 ```
 
+**Registro de entrega (27 de diciembre de 2026 · verificada)**
+
+- **Ficha y pasos terminados.** B16 completa: B16.1, B16.2, B16.3 y B16.4.
+- **Punto de partida comprobado.** En `src/CoinStatsPage.tsx` las fechas se inicializaban una sola vez al montar y el temporizador de 60 s repetía la misma clave; modificar Desde/Hasta o navegar de mes no distinguía período automático de personalizado. Las sugerencias no dependían de `historyVersion`. La página solicitada no se sincronizaba con la devuelta por la API al desaparecer registros y la selección del gráfico era por índice.
+- **Cambios aplicados.**
+  - Modo automático explícito (`autoRange`): activo al cargar y al pulsar **Mes actual**; modificar Desde/Hasta o navegar a otro mes lo desactiva y conserva el rango elegido. Al cambiar el día chileno —comprobado al recuperar visibilidad y cada 15 s durante el refresco— el modo automático actualiza ambas fechas y vuelve a la página 1 sin perder par, entorno ni origen; el modo personalizado conserva sus fechas exactas. La aritmética de calendario existente cubre diciembre→enero y febrero bisiesto.
+  - Sugerencias: el efecto de `GET /api/coin-symbols` ahora depende también de `dashboard.historyVersion`, reutilizando el `AbortController` existente y el botón Actualizar; una respuesta tardía de SOL al cambiar a BTC se descarta por abortado y por clave.
+  - Paginación: la página solicitada se sincroniza con la devuelta por la API sin bucles (una sola refetch correctiva). Con 26 cierres, al retirar dos desde el sustituto se vuelve a la página 1 de 24 con los mismos totales por página y sin solicitudes repetidas.
+  - Gráfico: la selección se ancla por día (`selectedDay` en el padre, que permanece montado entre filtros) en vez de por índice; si el resultado es vacío no quedan puntos, importes ni filas anteriores, y el seguimiento vigente de la moneda permanece visible.
+  - `scripts/coin-stats-qa.mjs`: reloj controlado de Playwright al final del día y del mes (31-12 23:59 → 01-01), rango personalizado de noviembre que no cambia al avanzar el día, sugerencia nueva al cambiar la versión del historial, respuesta tardía de SOL descartada, paginación 26→24 y anclaje del gráfico por día, todo a 360/768/1440 px y con el selector operativo superior intacto.
+- **Comandos ejecutados.** `node --import tsx --test tests/coin-stats.test.ts tests/history.test.ts tests/manual-daily-pnl.test.ts` → 14/14 aprobadas; `node --import tsx scripts/coin-stats-qa.mjs` con `.logs/qa-plan-build` → PASS en dos corridas aisladas; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
+- **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B14**.
+
 ## Decisiones que permanecen abiertas
 
 | ID | Decisión pendiente | Qué puede hacer Flash mientras tanto |
 |---|---|---|
 | D02 | Vincular dos credenciales al mismo perfil o atribuir datos heredados | B04 puede avanzar con perfiles separados y datos heredados sin atribución. Si se plantea vincularlos, pedir evidencia de que pertenecen a la misma cuenta. La coincidencia de entorno, símbolo o saldo es insuficiente. |
-| D03 | Plazo y límite de almacenamiento del historial ampliado de tramos | B13.1 y B13.2 pueden avanzar con datos sintéticos. Medir el tamaño antes de elegir la retención. La decisión habilita B13.3 y B13.4. |
+| D03 | Plazo y límite de almacenamiento del historial ampliado de tramos | **Decidida el 27 de diciembre de 2026: 180 días por recepción y máximo de 100.000 eventos por perfil** (≈26 MiB/100k medidos). Aplicada en B13.3/B13.4. |
 
 Si una decisión cambia el comportamiento vigente, documentar la decisión del usuario antes de aplicarla. Las decisiones de despliegue, restauración de una instalación y migración de datos reales se gestionan por separado.
 

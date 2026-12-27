@@ -1,14 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite';
 import Decimal from 'decimal.js';
 import type { Bot, Order } from '../shared/types';
+import type { TelegramAlertDeliveryReport, TelegramAlertOutcomeKind, TelegramAlertOutcomeStatus } from '../shared/telegram-alerts';
 import type { Gateway } from './binance';
 import { inventoryCost } from './inventory-cost';
 import { withReadBudget } from './read-budget';
+import { telegramProtectionLines } from './telegram-protection';
+
+export interface TelegramOutcomeInput {
+  scope: string;
+  kind: TelegramAlertOutcomeKind;
+  status: TelegramAlertOutcomeStatus;
+  reason: string;
+  at: number;
+  data: Record<string, unknown>;
+}
+const MAX_OUTCOMES_PER_SCOPE = 200;
 
 export const TELEGRAM_SETTINGS_KEY = 'telegram-price-alerts';
 const day = 86_400_000;
 type Trade = { symbol: string; orderId: number; side: Order['side']; at: number; amount: string; tramos?: boolean;
-  pnl?: string; percent?: string; feesComplete?: boolean };
+  pnl?: string; percent?: string; feesComplete?: boolean; protection?: string[] };
 type PendingTrade = Trade & { id: number };
 
 export class TelegramTrades {
@@ -21,6 +33,11 @@ export class TelegramTrades {
       );
       CREATE INDEX IF NOT EXISTS telegram_trades_pending ON telegram_trades(scope,done,at);
       CREATE INDEX IF NOT EXISTS telegram_trades_age ON telegram_trades(at);
+      CREATE TABLE IF NOT EXISTS telegram_alert_outcomes (
+        id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+        reason TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS telegram_alert_outcomes_scope ON telegram_alert_outcomes(scope,id);
     `);
   }
 
@@ -33,7 +50,7 @@ export class TelegramTrades {
       symbol: order.symbol, orderId: order.orderId, side: order.side, at,
       amount: bot && order.side === 'BUY' ? bot.buyCost ?? order.cummulativeQuoteQty : order.cummulativeQuoteQty,
       ...(bot ? { tramos: !!bot.config.stopProtection, pnl: bot.realizedPnl,
-        percent: bot.realizedPercent, feesComplete: bot.feesComplete } : {}),
+        percent: bot.realizedPercent, feesComplete: bot.feesComplete, protection: telegramProtectionLines(bot) } : {}),
     };
     this.db.prepare(`INSERT INTO telegram_trades(scope,symbol,order_id,at,managed,data) VALUES (?,?,?,?,?,?)
       ON CONFLICT(scope,symbol,order_id) DO UPDATE SET managed=1,data=excluded.data
@@ -45,13 +62,52 @@ export class TelegramTrades {
     this.db.prepare('DELETE FROM telegram_trades WHERE at<?').run(cutoff - day);
     return this.db.prepare(`SELECT t.id,t.data FROM telegram_trades t
       WHERE t.scope=? AND t.done=0 AND t.at>=? AND (t.managed=1 OR NOT EXISTS (
-        SELECT 1 FROM manual_pnl_managed_orders m WHERE m.environment='real' AND m.symbol=t.symbol
+        SELECT 1 FROM manual_pnl_managed_profile m WHERE (m.scope=t.scope OR m.scope='') AND m.environment='real' AND m.symbol=t.symbol
           AND m.order_id=t.order_id AND (m.released_at IS NULL OR t.at<m.released_at)
       )) ORDER BY t.at,t.id LIMIT 40`).all(scope, cutoff)
       .map(({ id, data }) => ({ ...JSON.parse(String(data)), id: Number(id) }));
   }
 
   finish(id: number) { this.db.prepare('UPDATE telegram_trades SET done=1 WHERE id=?').run(id); }
+
+  // B12.2/3: outcomes are stored apart from the trade lifecycle so a delivery that was sent
+  // but not confirmed stays distinguishable from a confirmed one after a restart, and is
+  // never resent just because the process restarted. Only bounded, non-sensitive fields are
+  // kept (kind, status, reason code, time and small identifiers provided by the caller).
+  recordOutcome(outcome: TelegramOutcomeInput) {
+    this.db.prepare('INSERT INTO telegram_alert_outcomes(scope,kind,status,reason,at,data) VALUES(?,?,?,?,?,?)')
+      .run(outcome.scope, outcome.kind, outcome.status, outcome.reason, outcome.at, JSON.stringify(outcome.data));
+    this.db.prepare(`DELETE FROM telegram_alert_outcomes WHERE scope=? AND id NOT IN (
+      SELECT id FROM telegram_alert_outcomes WHERE scope=? ORDER BY id DESC LIMIT ${MAX_OUTCOMES_PER_SCOPE})`)
+      .run(outcome.scope, outcome.scope);
+  }
+
+  // Outcome + local transition together: one transaction when not already inside one.
+  finishWithOutcome(id: number, outcome: TelegramOutcomeInput) {
+    const run = () => { this.finish(id); this.recordOutcome(outcome); };
+    if (this.db.isTransaction) { run(); return; }
+    this.db.exec('BEGIN IMMEDIATE');
+    try { run(); this.db.exec('COMMIT'); }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  // Scoped report for the settings read contract. Legacy finished trades without an outcome
+  // row stay unclassified and are not counted here.
+  report(scope: string): TelegramAlertDeliveryReport {
+    const counts: Record<TelegramAlertOutcomeStatus, number> = { confirmed: 0, uncertain: 0, skipped: 0, 'temporary-error': 0 };
+    let total = 0, oldestAt: number | undefined;
+    for (const row of this.db.prepare('SELECT status,COUNT(*) AS n FROM telegram_alert_outcomes WHERE scope=? GROUP BY status').all(scope) as Array<{ status: string; n: number }>) {
+      if (row.status in counts) counts[row.status as TelegramAlertOutcomeStatus] = Number(row.n);
+    }
+    for (const status of Object.keys(counts)) total += counts[status as TelegramAlertOutcomeStatus];
+    const oldest = this.db.prepare('SELECT MIN(at) AS at FROM telegram_alert_outcomes WHERE scope=?').get(scope) as { at: number | null } | undefined;
+    if (oldest?.at !== null && oldest?.at !== undefined) oldestAt = Number(oldest.at);
+    const lastRow = this.db.prepare('SELECT kind,status,at,reason FROM telegram_alert_outcomes WHERE scope=? ORDER BY id DESC LIMIT 1').get(scope) as { kind: string; status: string; at: number; reason: string } | undefined;
+    return {
+      counts, total, oldestAt,
+      last: lastRow ? { kind: lastRow.kind as TelegramAlertOutcomeKind, status: lastRow.status as TelegramAlertOutcomeStatus, at: Number(lastRow.at), reason: String(lastRow.reason) } : undefined,
+    };
+  }
 }
 
 export async function telegramTradeText(gateway: Pick<Gateway,'tradeHistory'>, trade: Trade, tramos: boolean) {
@@ -69,6 +125,7 @@ export async function telegramTradeText(gateway: Pick<Gateway,'tradeHistory'>, t
   lines.push(result
     ? `P/L${result.estimated ? ' estimado' : ''}: ${signed(result.percent)}% (${signed(result.pnl)} USDT)`
     : 'P/L no disponible: no se pudo comprobar el costo de compra.');
+  lines.push(...(trade.protection ?? []));
   return lines.join('\n');
 }
 

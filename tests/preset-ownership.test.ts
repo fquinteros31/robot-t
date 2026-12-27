@@ -139,6 +139,49 @@ test('resumeLoops respects loopStartingActivationId owner with and without a pre
   }finally{store.close();}
 });
 
+test('full PUT requires a non-negative revision and keeps the first saved edit when a second draft is stale',async()=>{
+  const api=await localApi();
+  try{
+    const session=await api.call('/session');
+    const auth={cookie:session.cookie!,'x-csrf-token':session.body.csrf};
+    const id=randomUUID();
+    const created=await api.call('/presets','POST',{id,preset:{sortOrder:1,environment:'demo',config:baseConfig('BTCUSDT')}},auth);
+    assert.equal(created.status,201);
+    assert.equal(created.body.revision,0);
+    // Copy A saves capital 75 with revision 0.
+    const savedA=await api.call(`/presets/${id}`,'PUT',{revision:0,sortOrder:1,environment:'demo',config:{...baseConfig('BTCUSDT'),capital:75}},auth);
+    assert.equal(savedA.status,200);
+    assert.equal(savedA.body.revision,1);
+    assert.equal(savedA.body.config.capital,75);
+    // Copy B omits revision: explicit reload request, no overwrite and no costly validation.
+    const missing=await api.call(`/presets/${id}`,'PUT',{sortOrder:1,environment:'demo',config:{...baseConfig('BTCUSDT'),capital:30}},auth);
+    assert.equal(missing.status,400);
+    assert.equal(missing.body.code,'PRESET_REVISION_REQUIRED');
+    assert.match(missing.body.error,/Recarga/i);
+    assert.equal(api.store.preset(id).config.capital,75);
+    // Invalid revisions are rejected explicitly.
+    for(const revision of [-1,1.5,'0',null]){
+      const invalid=await api.call(`/presets/${id}`,'PUT',{revision,sortOrder:1,environment:'demo',config:{...baseConfig('BTCUSDT'),capital:30}},auth);
+      assert.equal(invalid.status,400);
+      assert.match(invalid.body.error,/revisión|Recarga/i);
+      assert.equal(api.store.preset(id).config.capital,75);
+    }
+    // Copy B sends stale revision 0: conflict, first saved capital persists.
+    const stale=await api.call(`/presets/${id}`,'PUT',{revision:0,sortOrder:1,environment:'demo',config:{...baseConfig('BTCUSDT'),capital:30}},auth);
+    assert.equal(stale.status,409);
+    assert.equal(stale.body.code,'PRESET_CONFLICT');
+    assert.match(stale.body.error,/Recarga/i);
+    assert.equal(api.store.preset(id).config.capital,75);
+    // The fresh revision can save.
+    const savedB=await api.call(`/presets/${id}`,'PUT',{revision:1,sortOrder:1,environment:'demo',config:{...baseConfig('BTCUSDT'),capital:30}},auth);
+    assert.equal(savedB.status,200);
+    assert.equal(savedB.body.revision,2);
+    // POST and import schemas remain without revision.
+    const imported=await api.call('/presets/import/preview','POST',{presets:[{sortOrder:2,environment:'demo',config:baseConfig('ETHUSDT')}]},auth);
+    assert.equal(imported.status,200);
+  }finally{await api.close();}
+});
+
 test('HTTP preset routes return 409 on duplicate UUID or stale revision',async()=>{
   const api=await localApi();
   try{

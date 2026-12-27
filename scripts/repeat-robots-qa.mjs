@@ -6,7 +6,7 @@ import { importPresetsCsv } from '../shared/robot-csv.ts';
 import { ROBOT_CSV_HEADERS, REPEAT_CSV_HEADERS } from '../shared/robot-guide.ts';
 import { presetsInGroup } from '../shared/presets.ts';
 
-const browser=await chromium.launch({channel:'chrome',headless:true});
+const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
 try{
   const page=await browser.newPage({viewport:{width:1500,height:1000}}),errors=[],deleted=[];
   page.on('pageerror',error=>errors.push(error.message));

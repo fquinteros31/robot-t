@@ -1,10 +1,11 @@
-import { chromium, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
-import { baseDashboard, startQaStaticServer } from './qa-server.mjs';
+import { baseDashboard, captureQaFailure, launchQaBrowser, startQaStaticServer } from './qa-server.mjs';
 
 // Isolated loopback static build + mocked API. Verifies lazy guide/optimizer chunks and styles.
 const server=await startQaStaticServer();
-const browser=await chromium.launch({channel:process.env.SPOT_QA_BROWSER??'chrome',headless:true});
+const browser=await launchQaBrowser();
+let pageForFailure;
 async function mockApi(context){
   const unexpected=[],errors=[];
   await context.route('**/*',async route=>{
@@ -43,7 +44,7 @@ async function metrics(page){
 try{
   const context=await browser.newContext({viewport:{width:1440,height:1000}});
   const {unexpected,errors}=await mockApi(context);
-  const page=await context.newPage();page.setDefaultTimeout(15_000);
+  const page=await context.newPage();pageForFailure=page;page.setDefaultTimeout(15_000);
   page.on('pageerror',error=>errors.push(error.message));
   const started=Date.now();
   await page.goto(server.url,{waitUntil:'domcontentloaded'});
@@ -98,4 +99,4 @@ try{
   await expect(failure.getByRole('heading',{name:'No se pudo mostrar la aplicación'})).toBeVisible();
   assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
   console.log('PASS module-split-qa: lazy guide/optimizer chunks, styles after source split and failed-module recovery; all APIs synthetic.');
-}finally{await browser.close();await server.close();}
+}catch(error){await captureQaFailure(pageForFailure,{script:'module-split-qa.mjs',error}).catch(()=>{});throw error;}finally{await browser.close();await server.close();}

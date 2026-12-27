@@ -53,7 +53,7 @@ test('a filled sale waits for verified buy fills before closing or queuing a rep
   try{
     service.arm(position.id,preset.id);
     await gateway.inject(position.exitClientId,'sell');
-    store.db.prepare("DELETE FROM fills WHERE json_extract(data,'$.orderId')=?").run(buyId);
+    store.db.prepare("DELETE FROM fills_profile WHERE json_extract(data,'$.orderId')=?").run(buyId);
     gateway.fills=(symbol,id)=>id===buyId?Promise.resolve([]):originalFills(symbol,id);
     await engine.reconcile();
     service.tick();
@@ -61,7 +61,7 @@ test('a filled sale waits for verified buy fills before closing or queuing a rep
     assert.notEqual(store.bot(position.id).status,'COMPLETED');
     assert.equal(queue.list().length,0);
 
-    store.fills(position.environment,position.config.symbol,await originalFills(position.config.symbol,buyId));
+    store.fills(position.environment,position.config.symbol,await originalFills(position.config.symbol,buyId),store.botProfileKey(position.id));
     await engine.reconcile();
     service.tick();
     await engine.reconcile();

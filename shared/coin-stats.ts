@@ -1,4 +1,5 @@
 import type { ProtectionActivityEntry } from './protection-activity';
+import type { CaptureCoverage } from './manual-daily-pnl';
 import type { Bot } from './types';
 
 export type CoinOrigin='both'|'manual'|'robot';
@@ -22,6 +23,8 @@ export interface CoinMovement {
 export interface CoinStats {
   since?:number;
   capturing?:boolean;
+  degraded?:boolean;
+  coverage?:CaptureCoverage;
   count:number;
   page:number;
   activity:ProtectionActivityEntry[];
