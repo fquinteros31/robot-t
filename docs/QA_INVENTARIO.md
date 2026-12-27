@@ -8,7 +8,7 @@ Generado automáticamente a partir de `scripts/*-qa.mjs`.
 | `activation-timeout-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `browser-qa.mjs` | Revisar (puerto fijo) | usa 3002/4002 |
 | `bstocks-interval-qa.mjs` | Vigente (requiere QA_URL) |  |
-| `coin-stats-qa.mjs` | Vigente (aislado) | Estadísticas por moneda, fechas, entornos, gráficos y tramos con SQLite en memoria a 360, 768 y 1440 px. |
+| `coin-stats-qa.mjs` | Vigente (aislado) | Estadísticas por moneda con SQLite en memoria. Cubre filtros, entornos, tramos, selección sincronizada de gráficos, aciertos y paginación a 360, 390, 768, 1024 y 1440 px. |
 | `drop-reference-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `entry-options-qa.mjs` | Revisar (puerto fijo) | usa 3002/4002 |
 | `field-dependencies-qa.mjs` | Vigente (requiere QA_URL) |  |

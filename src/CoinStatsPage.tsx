@@ -9,7 +9,8 @@ import { normalizeSymbol } from '../shared/symbol';
 import type { Bot,Dashboard,Environment,RobotPresetView } from '../shared/types';
 import { api } from './api';
 import { CoinLink } from './CoinLink';
-import { CoinMovements,CoinResults,precise } from './CoinResults';
+import { CoinMovements,CoinResults,CoinTimeline } from './CoinResults';
+import { precise, shortDay } from './coin-format';
 import { LivePnl } from './LivePnl';
 import { activityLabel,activityPrice } from './ProtectionActivity';
 import { PROTECTION_ACTIVITY_LIMIT, type ProtectionHistoryRead } from '../shared/protection-activity';
@@ -27,6 +28,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
   const [environment,setEnvironment]=useState(initial?.environment??account);
   const [symbol,setSymbol]=useState(initial?.symbol??'');
   const [input,setInput]=useState(symbol);
+  const [filtersOpen,setFiltersOpen]=useState(!initial?.symbol);
   const [range,setRange]=useState(()=>thisMonth());
   const [autoRange,setAutoRange]=useState(true);
   const [origin,setOrigin]=useState<CoinOrigin>('both');
@@ -57,7 +59,11 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
   },[serverPage,page]);
   const normalized=normalizeSymbol(input.replaceAll('/','').replace(/\s/g,''));
   const validSymbol=/^[A-Z0-9]+USDT$/.test(normalized)&&normalized.length<=40;
-  const select=(pair:string)=>{setSymbol(pair);setInput(pair);setPage(1);};
+  const select=(pair:string)=>{
+    if(pair!==symbol)setChartDay(undefined);
+    if(!symbol)setFiltersOpen(false);
+    setSymbol(pair);setInput(pair);setPage(1);
+  };
   const applyRange=(value:typeof range,automatic:boolean)=>{setAutoRange(automatic);setRange(value);setPage(1);};
   const updateRange=(value:typeof range)=>applyRange(value,false);
   const activateAutoRange=()=>applyRange(thisMonth(),true);
@@ -121,50 +127,88 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
   const live=bots.filter(b=>b.config.symbol===symbol);
   const linked=configs.filter(p=>p.config.symbol===symbol);
   const queued=pending.filter(j=>j.symbol===symbol);
+  const matchingPairs=options.filter(pair=>pair.includes(input.toUpperCase().replace(/[\s/_]/g,'')));
+  const lastDays=(length:number)=>{
+    const until=today(),start=new Date(until+'T12:00:00Z');
+    start.setUTCDate(start.getUTCDate()-length+1);
+    return {from:start.toISOString().slice(0,10),to:until};
+  };
   return <div className="coin-page">
-    <div className="page-heading"><div><div className="eyebrow">ESTADÍSTICAS POR MONEDA</div>
-      <h1>{symbol?<CoinLink symbol={symbol} stats={false}/>: 'Por moneda'}</h1>
-      <p>{environmentName[environment]} · Resultados en USDT · Hora de Chile</p></div>
-      <button className="button secondary" onClick={()=>{setRead(undefined);setReload(n=>n+1);}}>Actualizar</button>
-    </div>
-    <section className="coin-box" aria-label="Filtros por moneda">
-      <div className="coin-controls">
+    <header className="coin-heading">
+      <div className="coin-identity">
+        <span className="coin-mark"><Icon name="chart" size={26}/></span>
+        <div><h1>{symbol?<CoinLink symbol={symbol} stats={false}>{symbol.slice(0,-4)}<span>USDT</span></CoinLink>:'Por moneda'}</h1>
+        <p>{environmentName[environment]} · Hora de Chile</p></div>
+      </div>
+      <div className="coin-actions">
+        <div className="coin-switch" role="group" aria-label="Origen de la compra">
+          {([['both','Ambos'],['manual','Manual'],['robot','Robot']] as const).map(([id,label])=>
+            <button key={id} aria-pressed={origin===id} onClick={()=>{setOrigin(id);setPage(1);}}>{label}</button>)}
+        </div>
+        <button className="coin-refresh" aria-label="Actualizar" title="Actualizar" disabled={paused}
+          onClick={()=>{setRead(undefined);setReload(n=>n+1);}}>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4"/></svg>
+          <span>Actualizar</span>
+        </button>
+      </div>
+    </header>
+    <section className="coin-box coin-filters" aria-label="Filtros por moneda">
+      {symbol&&<button className="coin-toggle" aria-expanded={filtersOpen} aria-controls="coin-controls" onClick={()=>setFiltersOpen(!filtersOpen)}>
+        <Icon name="settings" size={16}/>Filtros
+        <span>{valid?shortDay(from)+' – '+shortDay(to):'Revisa las fechas'}</span>
+        <span aria-hidden="true">{filtersOpen?'−':'+'}</span>
+      </button>}
+      <div id="coin-controls" className="coin-controls">
         <form onSubmit={event=>{event.preventDefault();if(validSymbol)select(normalized);}}>
           <label className="field">Moneda<input type="search" placeholder="BTC o BTC/USDT" list="known-pairs" maxLength={40}
             value={input} onChange={e=>setInput(e.target.value)}/></label>
           <datalist id="known-pairs">{options.map(pair=><option key={pair} value={pair}/>)}</datalist>
-          <button type="submit" className="button primary" disabled={!validSymbol}>Buscar</button>
+          <button type="submit" className="coin-search" disabled={!validSymbol}>Buscar</button>
         </form>
         <label className="field">Entorno del análisis<select value={environment} onChange={e=>{setEnvironment(e.target.value as Environment);setPage(1);}}>
           {(['demo','testnet','real'] as const).map(env=><option key={env} value={env}>{environmentName[env]}</option>)}
         </select></label>
-        <label className="field">Desde<input type="date" value={from} onChange={e=>updateRange({...range,from:e.target.value})}/></label>
-        <label className="field">Hasta<input type="date" value={to} onChange={e=>updateRange({...range,to:e.target.value})}/></label>
-        <div className="coin-month">
-          <button aria-label="Mes anterior" disabled={!from||from<='0100-01-01'} onClick={()=>shiftMonth(-1)}>‹</button>
-          <button onClick={activateAutoRange}>Mes actual</button>
-          <button aria-label="Mes siguiente" disabled={!from||from.slice(0,7)>=today().slice(0,7)} onClick={()=>shiftMonth(1)}>›</button>
+        <div className="coin-dates">
+          <label className="field">Desde<input type="date" value={from} onChange={e=>updateRange({...range,from:e.target.value})}/></label>
+          <label className="field">Hasta<input type="date" value={to} onChange={e=>updateRange({...range,to:e.target.value})}/></label>
+        </div>
+        <div className="coin-periods">
+          {[7,30].map(n=><button key={n} aria-pressed={!autoRange&&from===lastDays(n).from&&to===today()}
+            onClick={()=>updateRange(lastDays(n))}>{n} días</button>)}
+          <div className="coin-month">
+            <button aria-label="Mes anterior" disabled={!from||from<='0100-01-01'} onClick={()=>shiftMonth(-1)}>‹</button>
+            <button onClick={activateAutoRange} aria-pressed={autoRange}>Mes actual</button>
+            <button aria-label="Mes siguiente" disabled={!from||from.slice(0,7)>=today().slice(0,7)} onClick={()=>shiftMonth(1)}>›</button>
+          </div>
         </div>
       </div>
-      <div className="coin-controls coin-options"><div role="group" aria-label="Origen de la compra">
-        {([['both','Ambos'],['manual','Manual'],['robot','Robot']] as const).map(([id,label])=>
-          <button key={id} aria-pressed={origin===id} onClick={()=>{setOrigin(id);setPage(1);}}>{label}</button>)}
-      </div><span>Manual incluye compras protegidas por tramos y ventas en observación.</span></div>
-      {environment!==account&&<p className="coin-warning">La cuenta de la barra superior sigue en {environmentName[account]}. Este análisis es independiente.</p>}
+      {environment!==account&&<p className="coin-warning">Analizas {environmentName[environment]}. La cuenta operativa sigue en {environmentName[account]}.</p>}
       {symbols?.environment===environment&&symbols.failed&&<p className="coin-warning">No se pudieron cargar las sugerencias históricas. Puedes escribir el par y buscarlo.</p>}
       {!valid&&<Alert>Completa ambas fechas y verifica que Desde sea anterior o igual a Hasta.</Alert>}
       {input&&!validSymbol&&<Alert>Escribe una moneda o un par con USDT.</Alert>}
     </section>
-    {!symbol?<section className="coin-box"><h2>Elige una moneda para ver su rendimiento</h2>
-      <p>Busca por símbolo o selecciona uno de los pares registrados en este entorno.</p>
-      <div className="coin-pairs">{options.filter(p=>p.includes(input.trim().toUpperCase())).slice(0,24).map(pair=>
-        <button key={pair} onClick={()=>select(pair)}><Icon name="chart" size={15}/>{pair}</button>)}</div>
+    {!symbol?<section className="coin-box coin-explore">
+      <h2>Elige una moneda</h2>
+      <p>Busca un par con USDT para ver sus ganancias, pérdidas y movimientos en el período seleccionado.</p>
+      <div className="coin-pairs">{matchingPairs.slice(0,24).map(pair=>{
+        const active=bots.filter(b=>b.config.symbol===pair).length;
+        const waiting=pending.filter(j=>j.symbol===pair).length;
+        const configured=configs.some(p=>p.config.symbol===pair);
+        return <button key={pair} onClick={()=>select(pair)}>
+          <span><b>{pair.slice(0,-4)}<small> / USDT</small></b>
+            <small>{active?active+' en curso':waiting?waiting+' en cola':configured?'Robot configurado':'En el historial'}</small></span>
+          <Icon name="arrow" size={18}/>
+        </button>;
+      })}</div>
+      {!matchingPairs.length&&<p>{input?'Sin coincidencias guardadas. Puedes buscar el par escrito.':'Los pares con robots o historial en este entorno aparecerán aquí.'}</p>}
     </section>:<>
       {key&&!response&&!paused&&<p role="status">Consultando movimientos…</p>}
       {response?.error&&<Alert>{response.error}</Alert>}
       {response?.data&&<CoinResults data={response.data} origin={origin} environment={environment} from={from} selectedDay={chartDay} onSelectedDayChange={setChartDay} history={history}/>}
-      <section className="coin-box" aria-label="Seguimiento actual"><h2>Robots y tramos actuales · {symbol}</h2>
-        <p>Todos los orígenes en {environmentName[environment]}, independientemente de las fechas. El P/L abierto se muestra aparte.</p>
+      <div className="coin-monitor">
+      <section className="coin-box coin-live" aria-label="Seguimiento actual">
+        <div className="coin-section-title"><h2><Icon name="bot" size={18}/>Robots y tramos actuales</h2><span>{symbol}</span></div>
+        <p>{environmentName[environment]} · Todos los orígenes, sin filtro de fechas. El P/L abierto se muestra aparte.</p>
         {!dashboard?<p>Consultando estado…</p>:!live.length&&!queued.length&&<p>Sin ejecuciones activas ni activaciones pendientes.</p>}
         <div className="coin-grid">{live.map(bot=><LivePosition key={bot.id} bot={bot}/>)}
           {queued.map(job=><article key={job.id}>Activación {job.status==='queued'?'en cola':'en preparación'} · {date(job.createdAt)}</article>)}
@@ -178,6 +222,8 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
           {linked.map(p=><p key={p.id}>#{p.sortOrder} · {p.config.loop?'Repetición':'Normal'} · {p.afterSale?'Espera venta manual':p.activationPending?'En cola':p.loopEnabled?'Repetición habilitada':p.activeRun?'Con ejecución':'Guardado'} · {p.config.capitalMode==='amount'?money(p.config.capital):p.config.capital+'% del saldo'} {p.loopError}</p>)}
         </details>}
       </section>
+      {history&&<CoinTimeline history={history}/>}
+      </div>
       {response?.data&&<CoinMovements data={response.data} onPage={setPage}/>}
     </>}
   </div>;

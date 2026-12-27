@@ -4,7 +4,7 @@ Aplicación local en español: React + TypeScript + Vite, Express + TypeScript y
 
 ## Documentación
 
-El [plan de mejoras vigente](docs/PLAN_MEJORAS.md) recoge la revisión general y el orden de trabajo propuesto.
+El [plan de perfiles y acceso seguro al VPS](docs/PLAN_PERFILES.md) reúne las tareas pendientes, ejemplos y pruebas. El [registro histórico](docs/REGISTRO_MEJORAS.md) conserva las entregas verificadas de diciembre.
 
 - **Este README:** instalación, operación, respaldo, restauración y límites del servicio local.
 - **[OPTIMIZADOR.md](OPTIMIZADOR.md):** búsqueda de combinaciones, informes `.md` y límites de simulación.
@@ -226,7 +226,9 @@ Cerrar el navegador no afecta al backend. Si el backend está apagado durante BU
 
 Abre **Por moneda** o pulsa el gráfico junto a un par en Mi cuenta, Robots, Historial, bStocks o Asegurar tramos. El enlace con flecha sigue abriendo Binance. Puedes buscar `BTC`, `BTCUSDT` o `BTC/USDT`. El selector del análisis permite revisar otro entorno sin cambiar la cuenta de operación.
 
-La consulta inicial cubre desde el día 1 del mes hasta hoy en Chile. Ambas fechas son inclusivas. Las flechas cambian de mes y **Mes actual** restablece el intervalo. Los gráficos muestran los días con resultados calculados. Mueve el puntero o usa el control bajo los gráficos para consultar un día.
+La consulta inicial cubre desde el día 1 del mes hasta hoy en Chile. Ambas fechas son inclusivas. Las flechas cambian de mes y **Mes actual** restablece el intervalo automático. **7 días** y **30 días** fijan un período que termina hoy. En pantallas pequeñas abre **Filtros** para cambiar moneda, entorno o fechas.
+
+La línea muestra el acumulado del período y las barras muestran el resultado de cada día con cierres calculados. Mueve el puntero, toca un gráfico o usa las flechas del selector de fecha para consultar ambos valores a la vez. Los puntos dorados indican eventos de tramos disponibles. El resumen conserva los totales de todo el período. Abre **Cómo se calculan los resultados** para revisar los importes con mayor precisión.
 
 - **Manual** agrupa compras manuales con tramos, ventas observadas y ventas directas registradas. El costo de las directas se asigna a las compras registradas más antiguas, incluso si son anteriores al período.
 - **Robot** incluye cierres de entradas automáticas normales y de repetición, aunque utilicen tramos.

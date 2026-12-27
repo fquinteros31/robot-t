@@ -1,67 +1,8 @@
-# Plan de mejoras de Spot · Segunda revisión
+# Registro histórico de mejoras de Spot
 
-26 de diciembre de 2026 · Windows · PowerShell · Aplicación local en español
+26 y 27 de diciembre de 2026 · Entregas verificadas B01–B14 y B16
 
-**Estado.** Por moneda está implementado. B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12, B13, B14 y B16 quedaron verificadas; no queda ninguna ficha activa según la revisión del código actual. El índice conserva sus identificadores para que puedas usar el mismo encargo en sucesivas sesiones.
-
-## Encargo para Flash
-
-Usa el mismo encargo en cada sesión. Para elegir una ficha concreta agrega «Trabaja B02». Para resolver un solo paso agrega «Trabaja B01.1».
-
-> Lee AGENTS.md y docs/PLAN_MEJORAS.md. Elige la primera ficha pendiente del orden de ejecución cuyas dependencias estén resueltas. Si te doy un identificador, trabaja únicamente esa ficha o ese paso.
->
-> Comprueba qué sigue pendiente en el código y las pruebas. Reproduce el problema o toma la medición que pide la ficha. Si un paso ya está resuelto, compruébalo y regístralo sin volver a implementarlo. Si dejó de aplicar, anota el motivo con evidencia concreta y retíralo de los pendientes.
->
-> Implementa únicamente el trabajo pendiente de la ficha elegida. Conserva los cambios locales y usa datos de prueba. Ejecuta las verificaciones de la ficha y npm run typecheck con los sustitutos locales que indica el plan. Actualiza esa ficha con los pasos completados, las pruebas ejecutadas y cualquier bloqueo.
->
-> Cierra la ficha cuando todos sus criterios aplicables estén verificados. Si no puedes terminarla, déjala abierta e indica el paso exacto que falta. Resume el resultado y termina la sesión sin iniciar otra ficha.
-
-## Índice de ejecución
-
-Marca `[x]` al verificar todos los criterios aplicables de la ficha. Si queda trabajo, conserva `[ ]` y anota el paso pendiente o el bloqueo en su registro. Si una ficha entera dejó de aplicar, retírala del índice y del orden de ejecución y conserva una nota breve con la evidencia.
-
-| Estado | Ficha | Prioridad | Alcance | Dependencia |
-|---|---|---|---|---|
-| [x] | B01 | P0 | Cierre y reanudación del servicio | Independiente |
-| [x] | B02 | P0 | Evitar sobrescrituras desde formulario y simulador | Independiente |
-| [x] | B03 | P1 | Historial coherente tras cambios de filtro y errores | Independiente |
-| [x] | B04 | P1 | Atribución de datos y evidencias por perfil | B07.1 antes de validar la migración |
-| [x] | B05 | P1 | Cobertura manual y conciliación de resultados | B04 para integrar perfiles nuevos |
-| [x] | B06 | P1 | Identidad y auditoría de activaciones | Independiente |
-| [x] | B07 | P1 | Verificación y ensayo de restauración | Independiente |
-| [x] | B08 | P1 | Precisión de precios, stops, cantidades y resultados | Independiente |
-| [x] | B09 | P2 | Estadísticas e historial con muchos registros | B03, B04 y B05 antes de cambiar las consultas o la caché. La medición es independiente |
-| [x] | B10 | P2 | Consultas en segundo plano y varias pestañas | Independiente |
-| [x] | B11 | P2 | Caché de simulaciones por horario | Independiente |
-| [x] | B12 | P2 | Estado verificable de alertas de Telegram | Usar identidad de B04 si ya existe |
-| [x] | B13 | P2 | Historial ampliado de tramos por moneda | B04 y decisión D03 antes de guardar historial adicional |
-| [x] | B14 | P2 | Pruebas de navegador reproducibles | Independiente |
-| [x] | B16 | P1 | Fechas dinámicas, sugerencias y paginación por moneda | Independiente |
-
-**Orden de ejecución** — B01 → B02 → B03 → B06 → B07 → B04 → B05 → B08 → B16 → B14 → B10 → B09 → B11 → B12 → B13. Si una ficha queda bloqueada, registra cuál es el paso que falta. En la siguiente sesión puedes elegir la primera ficha habilitada.
-
-## Comportamiento vigente de Por moneda
-
-- **Por moneda** abre desde el menú y desde el gráfico de Mi cuenta, Robots, Historial, bStocks, posiciones, tenencias sin tramos y actividad. La flecha externa conserva el enlace a Binance. El entorno consultado puede diferir de la cuenta operativa. Buscar `BTC`, `BTCUSDT` o `BTC/USDT` identifica el mismo par. No reconstruir la cartera retirada.
-- **Rango y gráficos.** Del primer día del mes a hoy en Chile al entrar, fechas inclusivas, navegación mensual, gráficos diario y acumulado sobre días con resultados, indicadores y tabla de 25 filas. Las métricas corresponden al período entero. El estado vigente muestra las ejecuciones, la cola, configuraciones y tramos aunque el período sea anterior.
-- **Origen.** Robot agrupa compras automáticas, incluso con tramos. Manual agrupa ventas directas, compras manuales protegidas y ventas observadas. Ambos suma los dos grupos. En el registro directo cada ejecución de venta con costo conocido cuenta una vez. En el motor cuenta cada cierre conciliado. La cantidad aún abierta queda aparte.
-- **Límites vigentes.** Las ventas manuales dependen de la captura local. Los cierres del motor están separados por entorno. El histórico de avisos de tramos solo conserva 20 eventos globales. B04, B05 y B13 cubren estas limitaciones.
-
-## Reglas comunes y comandos
-
-1. Desde la raíz, usar `rg --files` y `rg -n` limitados a los archivos de la ficha. Revisar `git status --short` y conservar cambios locales, también los archivos nuevos sin seguimiento. No descartar trabajo de otras sesiones ni reformatear archivos enteros por un cambio local.
-2. La columna de dependencia indica qué comprobar. Si la función ya existe, añadir o ejecutar la prueba de aceptación antes de duplicarla. Para una regresión anotar el fallo funcional esperado. Un fallo del navegador, permisos o entorno no demuestra el defecto.
-3. Reutilizar `tests/helpers/local-api.ts` con puerto efímero, `Store(':memory:')`, adaptadores falsos y relojes controlados. Para archivos, usar directorios temporales propios y cerrarlos en `finally`. No leer `data/`, credenciales, bases reales ni registros privados. No ejecutar `npm run dev`, el lanzador estable, scripts de parada, despliegues ni restauraciones sobre la instalación. No enviar órdenes o mensajes reales.
-4. Mantener `decimal.js` para importes y `America/Santiago` para calendario. Conservar identidad global de robots, selección de cuenta, propuestas para Real, estrategia, plazos, ventas parciales confirmadas, capital de referencia, respaldo porcentual y programación por encima del saldo. Conservar las comisiones actuales, incluida la estimación por cotización vigente cuando corresponda. No revalorar el pasado.
-5. Hay dos archivos nuevos previstos en los comandos de validación. Crear `tests/format-number.test.ts` en B08.1 y `scripts/benchmark-history.mjs` en B09.1 antes de ejecutar sus comandos. Para cada ficha correr además `npm run typecheck` y revisar `git diff --check`. Revisar también los archivos nuevos, que Git aún puede omitir del diff.
-6. Para los guiones de navegador indicados en cada ficha, compilar una sola vez tras el cambio y configurar la carpeta de QA en la misma consola. Usar una carpeta de salida exclusiva para pruebas.
-
-```powershell
-npm run build -- --outDir .logs/qa-plan-build
-$env:QA_DIST = '.logs/qa-plan-build'
-```
-
-Ejecutar después la línea `node --import tsx scripts/…` de la ficha. Solo usar este procedimiento con guiones aislados. Para cerrar cada prioridad y al terminar el ciclo ejecutar `npm run qa:full`. Consultar el resultado generado por esa ejecución en `.logs/qa-full-report.json`. No afirmar que pasó una prueba omitida.
+Este archivo conserva el alcance original, las mediciones y las pruebas de cada entrega cerrada. Las referencias a pasos pendientes describen el estado en la fecha de cada revisión. D03 quedó resuelta en B13. El único plan activo es [Perfiles y acceso al VPS](PLAN_PERFILES.md), que incluye la propuesta para D02.
 
 ## P0 · Ejecución y configuración
 
@@ -569,26 +510,3 @@ node --import tsx scripts/coin-stats-qa.mjs
   - `scripts/coin-stats-qa.mjs`: reloj controlado de Playwright al final del día y del mes (31-12 23:59 → 01-01), rango personalizado de noviembre que no cambia al avanzar el día, sugerencia nueva al cambiar la versión del historial, respuesta tardía de SOL descartada, paginación 26→24 y anclaje del gráfico por día, todo a 360/768/1440 px y con el selector operativo superior intacto.
 - **Comandos ejecutados.** `node --import tsx --test tests/coin-stats.test.ts tests/history.test.ts tests/manual-daily-pnl.test.ts` → 14/14 aprobadas; `node --import tsx scripts/coin-stats-qa.mjs` con `.logs/qa-plan-build` → PASS en dos corridas aisladas; `npm run qa:full` → PASS completo con typecheck, todas las pruebas, build, sintaxis PowerShell y los seis guiones aislados; `git diff --check` sin errores de espacios (solo avisos CRLF). No se omitió ninguna prueba.
 - **Riesgos y siguiente paso.** No quedan pasos pendientes. Siguiente ficha habilitada por el orden: **B14**.
-
-## Decisiones que permanecen abiertas
-
-| ID | Decisión pendiente | Qué puede hacer Flash mientras tanto |
-|---|---|---|
-| D02 | Vincular dos credenciales al mismo perfil o atribuir datos heredados | B04 puede avanzar con perfiles separados y datos heredados sin atribución. Si se plantea vincularlos, pedir evidencia de que pertenecen a la misma cuenta. La coincidencia de entorno, símbolo o saldo es insuficiente. |
-| D03 | Plazo y límite de almacenamiento del historial ampliado de tramos | **Decidida el 27 de diciembre de 2026: 180 días por recepción y máximo de 100.000 eventos por perfil** (≈26 MiB/100k medidos). Aplicada en B13.3/B13.4. |
-
-Si una decisión cambia el comportamiento vigente, documentar la decisión del usuario antes de aplicarla. Las decisiones de despliegue, restauración de una instalación y migración de datos reales se gestionan por separado.
-
-## Registro de entrega por ficha
-
-Copiar bajo la ficha trabajada. Cuando queden pasos sin verificar, conservar la casilla abierta y anotar el paso exacto que falta.
-
-```text
-Ficha y pasos terminados
-Fecha y estado (pendiente, parcial, bloqueada por decisión, verificada)
-Archivos cambiados
-Prueba inicial o medición y resultado anterior
-Cambio aplicado y resultado posterior
-Comandos ejecutados, aprobados, fallidos y omitidos
-Riesgos, decisión pendiente y siguiente paso habilitado
-```

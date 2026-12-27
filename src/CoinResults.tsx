@@ -1,18 +1,13 @@
-import { useState } from 'react';
+import { CoinCharts } from './CoinCharts';
+import { amount, compactAmount, precise, tone } from './coin-format';
 import { coinPageSize,matchesOrigin,type CoinStats,type CoinSource,type CoinOrigin } from '../shared/coin-stats';
 import type { ProtectionHistoryEntry,ProtectionHistoryRead } from '../shared/protection-activity';
 import { displayPrice, displayQuantity, displayUsdt } from './format-number';
 import type { Environment } from '../shared/types';
-import { chileDay,date,fmt,state } from './ui-common';
+import { chileDay,date,fmt,state,Icon } from './ui-common';
 
 const labels:Record<CoinSource,string>={robot:'Robot',manual:'Manual directo',tiers:'Manual con tramos',observed:'Venta observada'};
 const gapLabel=(reason:string)=>reason==='disconnected'?'desconexión':reason==='abnormal-close'?'cierre sin confirmación posterior':reason==='service-stopped'?'servicio detenido':reason==='before-first-segment'?'antes del primer registro':'sin evidencia suficiente';
-const number=new Intl.NumberFormat('es-CL',{maximumFractionDigits:12});
-export const precise=(v?:string|number)=>v===undefined?'—':number.format(Number(v));
-const amount=(v:number)=> (v>0?'+':'')+precise(v);
-const tone=(v:number)=>v<0?'negative':v>0?'positive':'';
-const shortDay=(day:string)=>day.split('-').reverse().join('/');
-
 const historyLabel=(entry:ProtectionHistoryEntry)=>{
   switch(entry.kind){
     case 'price':return `Nivel ${entry.direction==='up'?'↑':'↓'} ${entry.level}% · precio ${displayPrice(entry.price)} USDT`;
@@ -24,123 +19,136 @@ const historyLabel=(entry:ProtectionHistoryEntry)=>{
   }
 };
 
-function CoinCharts({days,selectedDay:propDay,onSelectedDayChange,historyDays}:{days:CoinStats['days'];selectedDay?:string;onSelectedDayChange?:(day:string)=>void;historyDays?:Map<string,number>}){
-  const [internalDay,setInternalDay]=useState<string>();
-  const selectedDay=propDay??internalDay;
-  const setSelectedDay=onSelectedDayChange??setInternalDay;
-  const last=days.length-1;
-  const anchoredIndex=selectedDay?days.findIndex(day=>day.day===selectedDay):-1;
-  const index=anchoredIndex>=0?anchoredIndex:last;
-  const point=days[index];
-  const x=(i:number)=>18+(i+0.5)*564/days.length;
-  return <section className="coin-box" aria-label="Gráficos de rendimiento">
-    <div className="coin-charts">
-      {(['accumulated','net'] as const).map(field=>{
-        const cumulative=field==='accumulated';
-        const title=cumulative?'Resultado acumulado':'Resultado diario';
-        const high=days.reduce((n,d)=>Math.max(n,d[field]),0);
-        const low=days.reduce((n,d)=>Math.min(n,d[field]),0);
-        const y=(n:number)=>high===low?90:15+150*(high-n)/(high-low);
-        return <figure key={field}>
-          <figcaption>{title} <strong className={tone(point[field])}>{amount(point[field])} USDT</strong></figcaption>
-          <svg viewBox="0 0 600 180" role="img" aria-label={title+' en USDT, '+shortDay(point.day)+', '+amount(point[field])}
-            onPointerMove={event=>{
-              const rect=event.currentTarget.getBoundingClientRect();
-              const nextIndex=Math.min(last,Math.max(0,Math.floor(((event.clientX-rect.left)*600/rect.width-18)*days.length/564)));
-              setSelectedDay(days[nextIndex].day);
-            }}>
-            {[15,90,165].map(v=><path key={v} d={'M10 '+v+'H590'} stroke="var(--line)" strokeDasharray="4 5"/>)}
-            <path d={'M10 '+y(0)+'H590'} stroke="#7f998c"/>
-            {cumulative?<polyline points={['10,'+y(0),...days.map((d,i)=>x(i)+','+y(d.accumulated))].join(' ')}
-              fill="none" stroke="#6bd5c2" strokeWidth="3" strokeLinejoin="round"/>:
-              days.map((d,i)=><line key={d.day} x1={x(i)} x2={x(i)} y1={y(0)} y2={y(d.net)}
-                stroke={d.net<0?'#ff947e':'#83d899'} strokeWidth={Math.min(38,405/days.length)}/>)}
-            <path d={'M'+x(index)+' 6V174'} stroke="#caddd2" strokeDasharray="4 3"/>
-            {cumulative&&historyDays&&days.map((d,i)=>historyDays.has(d.day)?<circle key={d.day} className="coin-history-marker" cx={x(i)} cy={9} r="3.5" fill="#ffd166" stroke="#7a5b00"><title>{historyDays.get(d.day)} eventos de tramos</title></circle>:null)}
-            <circle cx={x(index)} cy={y(point[field])} fill="#f1fbf6" stroke="#163829" strokeWidth="2" r="6"/>
-          </svg>
-          <div className="coin-axis"><span>{shortDay(days[0].day)}</span><span>Rango {precise(low)} a {precise(high)}</span><span>{shortDay(days[last].day)}</span></div>
-        </figure>;
-      })}
+function Distribution({data,origin}:{data:CoinStats;origin:CoinOrigin}){
+  const {summary:s,sources}=data;
+  const outcomes=[
+    {label:'Positivos',count:s.wins,color:'var(--up)'},
+    {label:'Negativos',count:s.losing,color:'var(--down)'},
+    {label:'Neutros',count:s.flat,color:'#94a9a3'},
+  ];
+  const rows=(Object.keys(labels) as CoinSource[]).filter(source=>matchesOrigin(source,origin));
+  const maxSource=Math.max(...rows.map(source=>Math.abs(sources[source].net)));
+  return <aside className="coin-box coin-breakdown" aria-label="Distribución de resultados">
+    <div className="coin-section-title"><h2>Aciertos</h2><span>{s.completed} {s.completed===1?'resultado':'resultados'}</span></div>
+    <div className="coin-outcomes">
+      <div className="coin-ring">
+        <svg viewBox="0 0 100 100" aria-hidden="true">
+          {outcomes.map(({count,label,color},i)=>{
+            const portion=100*count/s.completed;
+            const offset=outcomes.slice(0,i).reduce((n,item)=>n+item.count,0)*100/s.completed;
+            return !count?null:<circle key={label} cx="50" cy="50" r="44" fill="none" stroke={color}
+              strokeWidth="9" pathLength="100" strokeDasharray={portion+' 100'} strokeDashoffset={-offset}/>;
+          })}
+        </svg>
+        <b>{fmt(s.wins*100/s.completed,1)}%</b>
+      </div>
+      <dl>{outcomes.map(item=><div key={item.label}>
+        <dt><i style={{background:item.color}}/>{item.label}</dt><dd>{item.count}</dd>
+      </div>)}</dl>
     </div>
-    <div className="coin-scrub">
-      <output>{shortDay(point.day)} · {point.count} {point.count===1?'resultado':'resultados'}</output>
-      {last>0&&<input type="range" aria-label="Día con resultados" min={0} max={last} value={index}
-        aria-valuetext={shortDay(point.day)} onChange={e=>setSelectedDay(days[Number(e.target.value)]?.day)}/>}
-      <span>Solo días con resultados calculados</span>
-    </div>
-  </section>;
+    <dl className="coin-totals">
+      <div><dt>Ganancias</dt><dd className="positive">{amount(s.gains)} USDT</dd></div>
+      <div><dt>Pérdidas</dt><dd className="negative">{amount(s.losses)} USDT</dd></div>
+    </dl>
+    <div className="coin-section-title"><h2>Por origen</h2><span>Resultado neto · USDT</span></div>
+    <dl className="coin-sources">{rows.map(source=>{
+      const {net,count}=sources[source];
+      return <div key={source}>
+        <dt>{labels[source]} <small>({count})</small></dt>
+        <dd className={tone(net)}>{count?amount(net):'—'}</dd>
+        <dd aria-hidden="true" className="coin-source-track"><i className={tone(net)}
+          style={{width:(maxSource?100*Math.abs(net)/maxSource:0)+'%'}}/></dd>
+      </div>;
+    })}</dl>
+  </aside>;
 }
 
 export function CoinResults({data,origin,environment,from,selectedDay,onSelectedDayChange,history}:{
-  data:CoinStats;origin:CoinOrigin;environment:Environment;from:string;selectedDay?:string;onSelectedDayChange?:(day:string)=>void;history?:ProtectionHistoryRead;
+  data:CoinStats;origin:CoinOrigin;environment:Environment;from:string;selectedDay?:string;onSelectedDayChange:(day:string)=>void;history?:ProtectionHistoryRead;
 }){
-  const {summary:s,days,sources,since,capturing,coverage}=data;
+  const {summary:s,days,since,capturing,coverage}=data;
   const historyDays=new Map<string,number>();
   for(const entry of history?.entries??[]){
     if(entry.kind==='tier'||entry.kind==='reached'||entry.kind==='sale')historyDays.set(entry.day,(historyDays.get(entry.day)??0)+1);
   }
   const partial=origin!=='robot'&&environment!=='demo'&&(coverage?coverage.status==='partial'||coverage.status==='unknown':(!since||chileDay(new Date(since).toISOString())>=from||!capturing));
+  const estimated=!!(s.incompleteFees||s.interrupted);
+  const manual=origin!=='robot'&&environment!=='demo';
+  const incomplete=!!(partial||s.pending||s.missingCost||coverage?.degraded);
   return <>
-    <section className="coin-box" aria-label="Rendimiento realizado">
-      <h2>Rendimiento realizado {partial||s.pending?'· parcial':''}</h2>
+    <section className="coin-box coin-summary" aria-label="Rendimiento realizado">
       {s.completed?<div className="coin-metrics">
-        <div><span>P/L neto · USDT</span><strong className={tone(s.net)}>{amount(s.net)}</strong></div>
-        <div><span>Retorno sobre costo</span><strong>{s.percent===undefined?'—':fmt(s.percent)+'%'}</strong></div>
-        <div><span>Costo vendido · USDT</span><strong>{s.missingCost?'—':precise(s.cost)}</strong></div>
-        <div><span>Aciertos · {s.completed} resultados</span><strong>{fmt(s.wins*100/s.completed,1)}%</strong></div>
-        <div><span>Ganancias · USDT</span><strong>{amount(s.gains)}</strong></div>
-        <div><span>Pérdidas · USDT</span><strong>{amount(s.losses)}</strong></div>
-        <div><span>Promedio · USDT</span><strong>{amount(s.net/s.completed)}</strong></div>
-        <div><span>Caída máxima al cierre diario</span><strong>{precise(s.maxDrop)} USDT</strong></div>
-      </div>:<p role="status">Sin resultados realizados calculables para este período y origen.</p>}
-      <p>{s.wins} positivos · {s.losing} negativos · {s.flat} neutros · {s.cancelled} cancelados · {s.missed} omitidos · {s.errors} con error</p>
-      <div className="coin-sources">{(Object.keys(labels) as CoinSource[]).filter(k=>matchesOrigin(k,origin)).map(k=>
-        <div key={k}>{labels[k]} ({sources[k].count}) <b className={tone(sources[k].net)}>{sources[k].count?amount(sources[k].net)+' USDT':'—'}</b></div>)}</div>
-      <p>Se cuenta cada ejecución de venta manual directa con costo conocido y cada cierre registrado por el motor. Las compras abiertas quedan fuera del resultado.</p>
-      {origin!=='robot'&&<p className={partial?'coin-warning':''}>{since?
-        'Registro manual directo desde '+date(new Date(since).toISOString())+'. Se usan primero las compras más antiguas. Puede haber cortes de conexión.':
-        'Sin registro de operaciones manuales directas en este perfil.'} {capturing===false&&'Captura desconectada.'} Los cierres del motor se atribuyen al perfil vigente y a los registros sin atribución.</p>}
-      {coverage?.status==='complete'&&origin!=='robot'&&environment!=='demo'&&<p>Cobertura de captura manual completa en este período.</p>}
-      {coverage&&origin!=='robot'&&environment!=='demo'&&coverage.gaps.slice(0,5).map(gap=><p key={gap.from} className="coin-warning">Sin captura manual: {date(new Date(gap.from).toISOString())} – {date(new Date(gap.to).toISOString())} ({gapLabel(gap.reason)}).</p>)}
-      {coverage&&origin!=='robot'&&environment!=='demo'&&coverage.gaps.length>5&&<p className="coin-warning">…y {coverage.gaps.length-5} intervalos más sin captura.</p>}
-      {coverage?.degraded&&origin!=='robot'&&environment!=='demo'&&<p className="coin-warning">Registro manual degradado: faltan evidencias de captura guardadas; la protección de órdenes no se ve afectada.</p>}
+        <div><span>Resultado neto <small>USDT</small>
+          {(incomplete||estimated)&&<a href="#coin-coverage">{incomplete?'Parcial':'Estimado'}</a>}</span>
+          <strong title={amount(s.net)} className={tone(s.net)}>{compactAmount(s.net,true)}</strong></div>
+        <div><span>Retorno sobre costo</span><strong className={s.percent!==undefined?tone(s.percent):''}>{s.percent===undefined?'—':fmt(s.percent)+'%'}</strong></div>
+        <div><span>Costo vendido <small>USDT</small></span><strong title={s.missingCost?undefined:precise(s.cost)}>{s.missingCost?'—':compactAmount(s.cost)}</strong></div>
+        <div><span>Promedio <small>USDT</small></span><strong title={amount(s.net/s.completed)}>{compactAmount(s.net/s.completed,true)}</strong></div>
+        <div><span>Caída máxima <small>USDT</small></span><strong title={precise(s.maxDrop)}>{compactAmount(s.maxDrop)}</strong></div>
+      </div>:<div className="coin-blank" role="status"><Icon name="chart" size={30}/>
+        <div><h2>Sin resultados realizados</h2><p>Prueba otro período u origen. Las compras abiertas aún no cuentan como cierres.</p></div></div>}
+    </section>
+    {!!days.length&&<div className="coin-analysis">
+      <CoinCharts days={days} selectedDay={selectedDay} onSelectedDayChange={onSelectedDayChange} historyDays={historyDays}/>
+      <Distribution data={data} origin={origin}/>
+    </div>}
+    <section className="coin-box coin-coverage" id="coin-coverage" aria-label="Detalle del cálculo">
+      <div className="coin-section-title"><h2>{incomplete?'Resultados parciales':estimated?'Resultados estimados':'Detalle del cálculo'}</h2>
+        <span>{s.cancelled} cancelados · {s.missed} omitidos · {s.errors} con error</span></div>
+      {manual&&coverage?.status==='complete'&&<p>Cobertura de captura manual completa en este período.</p>}
+      {manual&&partial&&!coverage?.gaps.length&&<p className="coin-warning">No se puede confirmar el registro completo de las ventas manuales del período.</p>}
+      {manual&&coverage?.gaps.slice(0,5).map(gap=><p key={gap.from} className="coin-warning">Sin captura manual: {date(new Date(gap.from).toISOString())} – {date(new Date(gap.to).toISOString())} ({gapLabel(gap.reason)}).</p>)}
+      {manual&&coverage&&coverage.gaps.length>5&&<p className="coin-warning">Hay otros {coverage.gaps.length-5} intervalos sin captura.</p>}
+      {manual&&(coverage?.degraded||data.degraded)&&<p className="coin-warning">Faltan registros de captura manual. La protección de órdenes sigue activa.</p>}
+      {manual&&capturing===false&&<p className="coin-warning">Captura manual desconectada.</p>}
       {!!s.pending&&<p className="coin-warning">{s.pending} ventas o cierres sin costo o resultado verificable, excluidos del total.</p>}
       {!!s.missingCost&&<p className="coin-warning">Falta el costo de {s.missingCost} cierres. No se calcula el retorno porcentual.</p>}
-      {!!(s.incompleteFees||s.interrupted)&&<p className="coin-warning">Resultado estimado · {s.incompleteFees} con comisiones sin valorar · {s.interrupted} con costos anteriores a una reconexión.</p>}
+      {estimated&&<p className="coin-warning">Resultado estimado · {s.incompleteFees} con comisiones sin valorar · {s.interrupted} con costos anteriores a una reconexión.</p>}
+      <details><summary>Cómo se calculan los resultados</summary>
+        {!!s.completed&&<p>Importes en USDT con mayor precisión · Neto {amount(s.net)} · Costo vendido {s.missingCost?'—':precise(s.cost)} · Promedio {amount(s.net/s.completed)} · Caída máxima {precise(s.maxDrop)}</p>}
+        <p>Se cuenta cada venta manual directa con costo conocido y cada cierre registrado por el motor. Las compras abiertas quedan fuera. El retorno divide el resultado neto por el costo vendido. La caída máxima mide el descenso desde el mejor acumulado al cierre diario.</p>
+        {origin!=='robot'&&<p>Manual reúne ventas directas, compras protegidas por tramos y ventas en observación. {since?
+          'Registro manual directo desde '+date(new Date(since).toISOString())+'. Se usan primero las compras más antiguas.':
+          'Sin registro de operaciones manuales directas en este perfil.'} Los cierres del motor incluyen el perfil vigente y los registros sin atribución.</p>}
+      </details>
     </section>
-    {!!days.length&&<CoinCharts days={days} selectedDay={selectedDay} onSelectedDayChange={onSelectedDayChange} historyDays={historyDays}/>}
-    {history&&<section className="coin-box" aria-label="Historial de tramos">
-      <h2>Historial de tramos ({history.count})</h2>
-      {history.count?<>
-        <p>{history.entries.length<history.count?`Mostrando los primeros ${history.entries.length} de ${history.count} eventos`:`${history.count} eventos en el período`}{history.coverage.oldestAt?' · Historial disponible desde '+date(new Date(history.coverage.oldestAt).toISOString()):''}{history.coverage.truncated?' · El registro anterior a esa fecha se conserva como desconocido (retención: 180 días y 100.000 eventos por perfil).':''}</p>
-        <ol className="coin-history-list" tabIndex={0} role="region" aria-label="Cronología de tramos">
-          {history.entries.map(entry=><li key={entry.id}>{date(new Date(entry.at).toISOString())} · {historyLabel(entry)}</li>)}
-        </ol>
-      </>:<p role="status">Sin eventos de tramos registrados para esta moneda en el período.</p>}
-    </section>}
   </>;
+}
+
+export function CoinTimeline({history}:{history:ProtectionHistoryRead}){
+  return <section className="coin-box coin-timeline" aria-label="Historial de tramos">
+    <div className="coin-section-title"><h2><Icon name="shield" size={18}/>Historial de tramos ({history.count})</h2><span>Período seleccionado · Todos los orígenes</span></div>
+    {history.count?<><p>{history.entries.length<history.count?'Se muestran '+history.entries.length+' de '+history.count+' eventos. ':''}
+      {history.coverage.oldestAt?'Disponible desde '+date(new Date(history.coverage.oldestAt).toISOString()):''}
+      {history.coverage.truncated?' · Cobertura anterior desconocida. Se conservan hasta 180 días y 100.000 eventos por perfil.':''}</p>
+      <ol className="coin-history-list" tabIndex={0} role="region" aria-label="Cronología de tramos">
+        {history.entries.map(entry=><li key={entry.id}>
+          <time>{date(new Date(entry.at).toISOString())}</time><span>{historyLabel(entry)}</span>
+        </li>)}
+      </ol>
+    </>:<p role="status">Sin eventos de tramos registrados para esta moneda en el período.</p>}
+  </section>;
 }
 
 export function CoinMovements({data,onPage}:{data:CoinStats;onPage:(page:number)=>void}){
   const {count,page,movements}=data;
   const pages=Math.ceil(count/coinPageSize);
   if(!count)return null;
-  return <section className="coin-box">
-      <h2>Movimientos ({count})</h2>
+  return <section className="coin-box coin-movements">
+      <div className="coin-section-title"><h2>Movimientos ({count})</h2><span>Hora de Chile · Importes en USDT</span></div>
       <div className="coin-table" tabIndex={0} role="region" aria-label="Movimientos de la moneda">
         <table><thead><tr>{['Fecha de Chile','Origen','Movimiento','Precio compra','Precio venta','Costo vendido','P/L · USDT'].map(t=><th key={t}>{t}</th>)}</tr></thead>
           <tbody>{movements.map((m,i)=><tr key={i}>
             <td>{date(new Date(m.time).toISOString())}</td><td>{labels[m.source]}</td>
             <td>{m.kind==='BUY'?'Compra':m.kind==='SELL'?'Venta':state[m.kind]} {m.quantity&&<small> · {displayQuantity(m.quantity)} {m.kind==='SELL'?'vendidas':'compradas'}</small>}</td>
-            <td>{displayPrice(m.buyPrice)}</td><td>{displayPrice(m.sellPrice)}</td><td>{displayUsdt(m.cost)}</td>
-            <td className={tone(Number(m.net))}>{m.net===undefined?m.kind==='SELL'||m.kind==='COMPLETED'?'Pendiente':'—':amount(Number(m.net))}
+            <td data-label="Precio compra">{displayPrice(m.buyPrice)}</td><td data-label="Precio venta">{displayPrice(m.sellPrice)}</td><td data-label="Costo vendido">{displayUsdt(m.cost)}</td>
+            <td data-label="P/L · USDT" className={tone(Number(m.net))}>{m.net===undefined?m.kind==='SELL'||m.kind==='COMPLETED'?'Pendiente':'—':amount(Number(m.net))}
               {(m.incompleteFees||m.interrupted)&&<small> · estimado</small>}</td>
           </tr>)}</tbody>
         </table>
       </div>
-      {pages>1&&<div className="coin-options coin-controls">
-        <button disabled={page<=1} onClick={()=>onPage(page-1)}>Anterior</button> {page} de {pages}
+      {pages>1&&<div className="coin-pager">
+        <button disabled={page<=1} onClick={()=>onPage(page-1)}>Anterior</button> <span>Página {page} de {pages}</span>
         <button disabled={page>=pages} onClick={()=>onPage(page+1)}>Siguiente</button>
       </div>}
   </section>;

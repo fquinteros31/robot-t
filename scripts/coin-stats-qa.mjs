@@ -87,6 +87,9 @@ try{
   await expect(net).toHaveText('-1');
   await panel.getByRole('button',{name:'Robot',exact:true}).click();
   await expect(net).toHaveText('+2');
+  const toggle=panel.getByRole('button',{name:/^Filtros/});
+  await expect(toggle).toHaveAttribute('aria-expanded','false');
+  await toggle.click();
   await panel.getByRole('button',{name:'Mes anterior'}).click();
   await expect(panel.getByText(/Sin resultados realizados/)).toBeVisible();
   await expect(panel.getByText(/Tramo alcanzado 1/)).toBeVisible();
@@ -204,8 +207,63 @@ try{
   await expect(panel.getByRole('heading',{name:/BTCUSDT/}).first()).toBeVisible();
   await expect(panel.getByText(/Sin resultados realizados/)).toBeVisible();
   await expect(panel.getByText(/Tramo alcanzado/)).toHaveCount(0);
+
+  // A fixed month with gains, losses, a flat day and several sources, independent of the host clock.
+  await panel.getByRole('button',{name:'7 días',exact:true}).click();
+  await expect(panel.getByLabel('Desde',{exact:true})).toHaveValue('2026-12-27');
+  await panel.getByRole('button',{name:'30 días',exact:true}).click();
+  await expect(panel.getByLabel('Desde',{exact:true})).toHaveValue('2026-12-04');
+  const values=[-4.8,2.6,8.9,-2.1,6.1,4.2,0,-3.1,1.7,7.8,2.1,-3.2,-7.1,4.2,8.4,1.3,-2.2,4.8,8.5,-3.2,3.1,5.2,-4.1,1.8,5.7,-1.9,6.8,3.4,-5.2,6.6];
+  for(const [i,value] of values.entries()){
+    const finishedAt=new Date(Date.UTC(2026,10,i+1,16)).toISOString();
+    store.save({...base,id:randomUUID(),finishedAt,realizedPnl:String(value),manualPosition:i%3===1,manualSaleWatch:i%6===1,
+      buyQty:'1',averageBuyPrice:'50',averageSellPrice:String((50+value).toFixed(2))});
+    if([5,16,25].includes(i))store.protectionActivity.recordHistorical(bot,[
+      {kind:'reached',at:Date.parse(finishedAt),data:{kind:'reached',tierIndex:i,peakPrice:'52',buyPrice:'50',observedVia:'live'}},
+    ],'');
+  }
+  await panel.getByLabel('Desde',{exact:true}).fill('2026-11-01');
+  await panel.getByLabel('Hasta',{exact:true}).fill('2026-11-30');
+  await panel.getByLabel('Moneda',{exact:true}).fill('SOL');
+  await panel.getByRole('button',{name:'Buscar'}).click();
+  await expect(panel.getByRole('heading',{name:'Movimientos (30)'})).toBeVisible();
+  await expect(panel.locator('.coin-charts figure').last().locator('rect')).toHaveCount(30);
+  await expect(panel.locator('.coin-history-marker')).toHaveCount(3);
+  await expect(panel.locator('.coin-ring b')).toHaveText('63,3%');
+  await expect(panel.locator('.coin-metrics strong').nth(3)).toHaveText('+1,88');
+  await slider.press('Home');
+  await expect(panel.getByRole('img',{name:/Resultado acumulado.*01\/11\/2026, -4,8/})).toBeVisible();
+  await panel.getByRole('button',{name:'Día con resultados siguiente'}).click();
+  await expect(panel.getByRole('img',{name:/Resultado acumulado.*02\/11\/2026, -2,2/})).toBeVisible();
+  await expect(panel.getByRole('img',{name:/Resultado diario.*02\/11\/2026, \+2,6/})).toBeVisible();
+  await slider.press('End');
+  await toggle.click();
+  await page.mouse.move(0,0);
+  await slider.evaluate(el=>el.blur());
+  await page.evaluate(()=>window.scrollTo(0,0));
+  for(const width of [1440,1024,768,390,360]){
+    await page.setViewportSize({width,height:1020});
+    await expect.poll(()=>panel.locator('.coin-charts svg').first().evaluate(el=>
+      Math.abs(el.viewBox.baseVal.width-el.getBoundingClientRect().width))).toBeLessThan(1.5);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'chart layout overflow at '+width);
+    if(process.env.SPOT_QA_COIN_PREVIEW==='1'){
+      await page.screenshot({path:'.cache/coin-'+width+'.png'});
+      if(width===390||width===1440){
+        const frame=await panel.boundingBox(),summary=await panel.locator('.coin-analysis').boundingBox();
+        await page.screenshot({path:'.cache/coin-summary-'+width+'.png',fullPage:true,clip:{
+          x:0,y:frame.y-10,width,height:summary.y+summary.height-frame.y+20,
+        }});
+      }
+      await page.evaluate(()=>window.scrollTo(0,0));
+    }
+  }
+  await page.setViewportSize({width:1440,height:1000});
+  const dailyPlot=panel.getByRole('img',{name:/Resultado diario/});
+  await dailyPlot.hover({position:{x:62,y:42}});
+  await expect(panel.locator('.coin-tooltip')).toContainText('01/11/2026');
+  await expect(panel.locator('.coin-scrub output')).toContainText('01/11/2026');
   assert.deepEqual(errors,[]);
   assert.deepEqual(rejected,[],'external requests must be rejected');
   assert.deepEqual(unmocked,[],'unmocked API routes must fail explicitly');
-  console.log('PASS: coin navigation, origin, independent account, charts, Chilean dates, positions, responsive layout.');
+  console.log('PASS: coin navigation, origin, independent account, synchronized charts, Chilean dates, positions, responsive layout.');
 }catch(error){await captureQaFailure(pageForFailure,{script:'coin-stats-qa.mjs',error}).catch(()=>{});throw error;}finally{await browser?.close();await server.close();store.close();}
