@@ -223,7 +223,7 @@ try{
   store.set('demo-price-'+symbol,'101.2');
   engine.pollStopProtection();
   await expect(table.getByText('Stop 100,4 USDT')).toBeVisible();
-  await expect(valuation).toContainText('Valor actual 101,0988');
+  await expect(valuation).toContainText('Valor actual 101,10');
   await expect(table.getByText('Tramo 1 confirmado')).toBeVisible();
   const stopCell=table.locator('.position-stop-level');
   await expect(stopCell).toContainText('+0,40%');
@@ -290,7 +290,7 @@ try{
     stopProtection:{reached:0,applied:0,fallback:false},
   };
   const roundedStop=rows.filter({hasText:'BTCUSDT'}).locator('.position-stop-level');
-  await expect(roundedStop).toContainText('+0,760456273764%');
+  await expect(roundedStop).toContainText('+0,76%');
   await expect(roundedStop).toContainText('Objetivo del tramo +0,4%');
   sortingRow=undefined;
   await engine.pauseProtection(position.id);

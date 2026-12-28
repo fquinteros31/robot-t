@@ -68,7 +68,7 @@ try{
   await expect(panel.getByLabel('Hasta',{exact:true})).toHaveValue(day);
   await expect(panel.getByLabel('Entorno del análisis')).toHaveValue('testnet');
   await expect(page.getByLabel('Cuenta mostrada')).toHaveValue('demo');
-  await expect(net).toHaveText('+1');
+  await expect(net).toHaveText('+1,00');
   await expect(panel.getByText(/Sin captura manual:/).first()).toBeVisible();
   await expect(panel.getByText(/desconexión/).first()).toBeVisible();
   await expect(panel.getByRole('img')).toHaveCount(2);
@@ -84,9 +84,9 @@ try{
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'horizontal overflow at '+width);
   }
   await panel.getByRole('button',{name:'Manual',exact:true}).click();
-  await expect(net).toHaveText('-1');
+  await expect(net).toHaveText('-1,00');
   await panel.getByRole('button',{name:'Robot',exact:true}).click();
-  await expect(net).toHaveText('+2');
+  await expect(net).toHaveText('+2,00');
   const toggle=panel.getByRole('button',{name:/^Filtros/});
   await expect(toggle).toHaveAttribute('aria-expanded','false');
   await toggle.click();
@@ -94,11 +94,11 @@ try{
   await expect(panel.getByText(/Sin resultados realizados/)).toBeVisible();
   await expect(panel.getByText(/Tramo alcanzado 1/)).toBeVisible();
   await panel.getByRole('button',{name:'Mes actual'}).click();
-  await expect(net).toHaveText('+2');
+  await expect(net).toHaveText('+2,00');
 
   // B16.4: 26 movements, page 2, remove two from the substitute, sync back to page 1 of 24 without loops.
   await panel.getByRole('button',{name:'Ambos',exact:true}).click();
-  await expect(net).toHaveText('+1');
+  await expect(net).toHaveText('+1,00');
   const seededIds=[];
   for(let i=0;i<24;i++){
     const id=randomUUID();seededIds.push(id);
@@ -106,10 +106,10 @@ try{
   }
   await panel.getByRole('button',{name:'Actualizar'}).click();
   await expect(panel.locator('.coin-table tbody tr')).toHaveCount(25);
-  await expect(net).toHaveText('+25');
+  await expect(net).toHaveText('+25,00');
   await panel.getByRole('button',{name:'Siguiente',exact:true}).click();
   await expect(panel.locator('.coin-table tbody tr')).toHaveCount(1);
-  await expect(net).toHaveText('+25','totals stay the same on every page');
+  await expect(net).toHaveText('+25,00','totals stay the same on every page');
   store.deleteHistory(seededIds[0]);
   store.deleteHistory(seededIds[1]);
   const requestsBeforeSync=coinStatsRequests;
@@ -117,7 +117,7 @@ try{
   await expect(panel.getByRole('heading',{name:'Movimientos (24)'})).toBeVisible();
   assert.equal(await panel.getByRole('button',{name:'Anterior',exact:true}).count(),0,'with one synced page there is no previous page to navigate to');
   await expect(panel.locator('.coin-table tbody tr')).toHaveCount(24);
-  await expect(net).toHaveText('+23');
+  await expect(net).toHaveText('+23,00');
   await expect.poll(()=>coinStatsRequests,{timeout:5000}).toBeGreaterThan(requestsBeforeSync);
   await page.waitForTimeout(800);
   const settledRequests=coinStatsRequests;
@@ -172,7 +172,7 @@ try{
   assert.equal(await panel.getByText(/Sin resultados realizados/).count(),1,'the late SOL response must not replace BTC');
   await panel.getByLabel('Moneda',{exact:true}).fill('SOLUSDT');
   await panel.getByRole('button',{name:'Buscar'}).click();
-  await expect(net).toHaveText('+23');
+  await expect(net).toHaveText('+23,00');
 
   // B16.3: a new closing adds its symbol to the suggestions when the history version changes.
   store.save({...base,id:randomUUID(),config:{...config,symbol:'XYZUSDT'},realizedPnl:'4'});
