@@ -126,6 +126,7 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     credentialRotation,
     accessMode: options.accessMode,
     auth: options.auth,
+    registryProfileId: options.profileId,
     actionApproval,
     onShutdown: options.onShutdown,
   });

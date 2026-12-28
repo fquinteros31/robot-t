@@ -1,8 +1,10 @@
+import { existsSync } from 'node:fs';
+import { migrateProfileIdentity } from './profile-identity';
 import { join, resolve } from 'node:path';
 import { Binance } from './binance';
 import { diagnostics } from './diagnostics';
 import { Runtime } from './runtime';
-import { Vault } from './security';
+import { Vault, type Credentials } from './security';
 import { DEFAULT_API_PORT, startService } from './service';
 import { Store } from './store';
 import { hasEncryptedSecrets } from './backup-restore';
@@ -32,14 +34,24 @@ async function main(){
     primaryProfile:{profileId:'personal',name:'Personal'},
   });
   const enrollment=access.mode!=='local'&&process.env.SPOT_PRIVATE_ENROLLMENT==='1'?auth?.createEnrollment():undefined;
+  const credentialGateway=(credentials:Credentials)=>new Binance(credentials,undefined,undefined,{keyPolicy:access.mode==='vps'?'vps-real-strict':'standard'});
   const service=await startService({
     port,
-    openStore:()=>new Store(resolve(directory,'spot.sqlite')),
+    openStore:()=>{
+      const path=resolve(directory,'spot.sqlite');
+      const fresh=!existsSync(path);
+      const store=new Store(path);
+      try{
+        if(fresh)migrateProfileIdentity(store,{profileId:'personal'});
+        if(access.mode==='vps'&&!store.usesProfileIdentity())throw new Error('Migra la identidad del perfil principal antes de iniciar en modo VPS.');
+        return store;
+      }catch(error){store.close();throw error;}
+    },
     createRuntime:store=>{
-      return new Runtime(store,openVault(!hasEncryptedSecrets(store)));
+      return new Runtime(store,openVault(!hasEncryptedSecrets(store)),credentialGateway);
     },
     openTelegramVault:()=>openVault(true),
-    credentialGateway:credentials=>new Binance(credentials,undefined,undefined,{keyPolicy:access.mode==='vps'?'vps-real-strict':'standard'}),
+    credentialGateway,
     backupDirectory:directory,
     historyDirectory:resolve(directory,'backtest-history'),
     staticDirectory:resolve('dist'),

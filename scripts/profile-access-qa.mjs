@@ -51,10 +51,12 @@ try{
       await route.fulfill({status:404,json:{code:'QA_UNMOCKED_API',error:'Unexpected route'}});
     });
     await page.goto(server.url,{waitUntil:'domcontentloaded'});
-    await page.getByRole('heading',{name:'robot-t',exact:true}).waitFor();
+    await page.getByRole('heading',{name:'Tu espacio de trading',exact:true}).waitFor();
     const login=page.getByRole('link',{name:'Continuar con Google',exact:true});
     await login.waitFor();
     assert.equal(await login.getAttribute('href'),'/auth/google/start');
+    await page.getByRole('checkbox',{name:'Mantener mi sesión en este dispositivo'}).check();
+    assert.equal(await login.getAttribute('href'),'/auth/google/start?remember=1');
     assert.equal(dashboardCalls.length,0,'unauthenticated visitor never reaches the workspace API');
     assert.deepEqual(errors,[]);assert.deepEqual(rejected,[]);
     await context.close();
@@ -65,15 +67,34 @@ try{
     const context=await browser.newContext({viewport:{width:1440,height:1000}});
     const page=await context.newPage();pageForFailure=page;page.setDefaultTimeout(10_000);
     const errors=[],rejected=[],unexpected=[],prepareBodies=[],mutations=[];
-    let prepareCount=0,loggedOut=false;
+    let prepareCount=0,loggedOut=false,guest=false,locked=false;
     await installQaExternalGuard(page,server.url,rejected,{allowHosts:['fonts.googleapis.com','fonts.gstatic.com']});
     page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/api/**',async route=>{
       const request=route.request(),url=new URL(request.url()),path=url.pathname;
       if(path==='/api/session'){
         if(loggedOut)await route.fulfill({status:401,json:{code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.',mode:'vps'}});
+        else if(guest)await route.fulfill({json:{csrf:'guest-csrf',mode:'vps',profileId:'guest',profile:{name:'Invitada'},remembered:true,canInvite:false,contextVersion:'guest-context'}});
         else await route.fulfill({json:{csrf:'qa-csrf',screenId:'screen-qa',profileId:'personal',profile:{profileId:'personal',name:'Personal'},email:'owner@example.test',contextVersion:'ctx-qa',mode:'vps'}});
         return;
+      }
+      if(guest){
+        if(path==='/api/invitations')unexpected.push('guest attempted to load invitations');
+        if(path==='/api/security/passkeys'){
+          await route.fulfill({json:{passkeys:[{id:'phone',label:'Móvil',createdAt:new Date().toISOString()}],robotUnlockUntil:locked?0:Date.now()+25*60_000}});return;
+        }
+        if(path==='/api/security/lock'){
+          assert.equal(request.headers()['x-csrf-token'],'guest-csrf');
+          locked=true;
+          await route.fulfill({json:{ok:true}});return;
+        }
+        if(path==='/api/settings/telegram/pair'){
+          await route.fulfill({json:{pairingId:'guest-pair',chatLabel:'••••4321'}});return;
+        }
+        if(path==='/api/settings/telegram/pair/confirm'){
+          assert.deepEqual(request.postDataJSON(),{pairingId:'guest-pair',code:'103240',stepPercent:3});
+          await route.fulfill({json:{stepPercent:3,configured:true,chatId:'••••4321'}});return;
+        }
       }
       if(path==='/api/settings/binance/prepare'){
         assert.equal(request.method(),'POST');
@@ -178,6 +199,9 @@ try{
 
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    await page.getByRole('button',{name:'Menú',exact:true}).click();
+    assert.equal(await page.getByRole('navigation',{name:'Secciones'}).getByRole('button').count(),9);
+    await page.getByRole('button',{name:'Cerrar menú',exact:true}).click();
     // P07: an authorized mutation also works from the mobile layout with session and CSRF.
     await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).click();
     await page.getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
@@ -185,6 +209,25 @@ try{
     await sessionActions.getByRole('button',{name:'Cerrar sesión',exact:true}).click();
     await page.getByRole('link',{name:'Continuar con Google',exact:true}).waitFor();
     assert.ok(mutations.includes('/api/logout'));
+
+    // A remembered guest manages their own security and chat on mobile.
+    guest=true;loggedOut=false;
+    await page.reload();
+    await page.locator('.profile-link').click();
+    await page.getByText('Dispositivo de confianza',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Bloquear ahora'}).click();
+    await page.getByText(/Las próximas operaciones volverán/).waitFor();
+    assert.equal(locked,true);
+    assert.equal(await invitationCard.count(),0);
+    const telegram=page.getByRole('region',{name:'Alertas de Telegram'});
+    await telegram.getByLabel('Token del bot').fill('1234567:fakeTestTelegramToken00000');
+    await telegram.getByLabel('Chat ID').fill('12344321');
+    await telegram.getByRole('button',{name:'Enviar código a Telegram'}).click();
+    await telegram.getByLabel('Código de Telegram').fill('103240');
+    await telegram.getByRole('button',{name:'Confirmar y activar alertas'}).click();
+    await telegram.getByText('✓ Telegram activo',{exact:true}).waitFor();
+    assert.equal((await telegram.innerText()).includes('12344321'),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);assert.deepEqual(rejected,[]);
     await context.close();
   }

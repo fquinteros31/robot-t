@@ -260,6 +260,7 @@ export class TelegramAlerts {
 
   // Removes the stored bot token and chat so a new configuration can be entered.
   remove() {
+    this.store.remove(pairingKey);
     this.store.remove(TELEGRAM_SETTINGS_KEY);
     this.store.remove(levelsKey);
     this.error = undefined;

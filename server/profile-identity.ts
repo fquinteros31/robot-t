@@ -203,6 +203,7 @@ export function connectionView(account: AccountRecord, configured: boolean): Con
   return {
     environment: account.environment,
     configured,
+    ...(account.verifiedUidCiphertext ? { linked: true } : {}),
     accountLabel: ACCOUNT_LABELS[account.environment],
     selectionVersion: connectionSelectionVersion(account),
   };

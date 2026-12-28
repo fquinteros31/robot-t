@@ -20,6 +20,7 @@ import type { Gateway } from '../server/binance';
 import type { Credentials } from '../server/security';
 import type { WebAuthnAdapter } from '../server/action-approval';
 import type { BotConfig } from '../shared/types';
+import { startService } from '../server/service';
 import { localApi } from './helpers/local-api';
 
 class FakeGoogle implements OidcProvider {
@@ -90,7 +91,7 @@ const config: BotConfig = {
   exitMode: 'trailing', exitPercent: 1, sellPercent: 100, partialConfirmed: false,
 };
 
-async function authorize(auth: AuthService, provider: FakeGoogle, code: string, identity: GoogleIdentity, options: { enrollmentCode?: string; invitationToken?: string } = {}) {
+async function authorize(auth: AuthService, provider: FakeGoogle, code: string, identity: GoogleIdentity, options: { enrollmentCode?: string; invitationToken?: string; remember?: boolean } = {}) {
   provider.identities.set(code, identity);
   const started = await auth.startLogin(options);
   const state = new URL(started.url).searchParams.get('state')!;
@@ -132,7 +133,7 @@ test('invitations are owner-only, single-use, expiring, bound to the verified re
     await assert.rejects(() => auth.completeLogin(unverified.callback), error => error instanceof AuthError && error.code === 'AUTH_IDENTITY_INVALID');
 
     const profilesBefore = auth.profilesForUser(owner.userId).length;
-    const accepted = await authorize(auth, provider, 'invitee-code', provider.identity({ sub: 'invitee-sub', email: 'invitee@example.test', name: 'Invitada' }), { invitationToken: created.token });
+    const accepted = await authorize(auth, provider, 'invitee-code', provider.identity({ sub: 'invitee-sub', email: 'invitee@example.test', name: 'Invitada' }), { invitationToken: created.token, remember:true });
     const inviteeLogin = await auth.completeLogin(accepted.callback);
     assert.notEqual(inviteeLogin.session.profileId, owner.profileId);
     assert.equal(inviteeLogin.session.profileName, 'Invitada');
@@ -162,6 +163,27 @@ test('invitations are owner-only, single-use, expiring, bound to the verified re
     await assert.rejects(() => auth.completeLogin(pending.callback), error => error instanceof AuthError && error.code === 'INVITATION_REVOKED');
     await assert.rejects(() => auth.startLogin({ invitationToken: revocable.token }), error => error instanceof AuthError && error.code === 'INVITATION_REVOKED');
     assert.equal(auth.profilesForUser(owner.userId).length, profilesBefore);
+    assert.equal(ownerLogin.deviceToken,undefined);
+    assert.equal(auth.canInvite(inviteeLogin.session),false);
+    assert.throws(()=>auth.createInvitation(inviteeLogin.session,{email:'nested@example.test'}),/administrador/);
+    const day=86_400_000;
+    now+=90*day;
+    assert.equal(auth.validateSession(inviteeLogin.token),undefined);
+    const resumed=auth.resumeDevice(inviteeLogin.deviceToken)!;
+    assert.equal(resumed.session.profileId,inviteeLogin.session.profileId);
+    assert.notEqual(resumed.session.screenId,inviteeLogin.session.screenId);
+    assert.equal(auth.resumeDevice(inviteeLogin.deviceToken),undefined);
+    now+=100*day;
+    const again=auth.resumeDevice(resumed.deviceToken)!;
+    assert.equal(again.session.userId,inviteeLogin.session.userId);
+    auth.logout(again.token);
+    assert.equal(auth.resumeDevice(again.deviceToken),undefined);
+    const returning=await authorize(auth,provider,'later',provider.identity({sub:'invitee-sub',email:'invitee@example.test'}),{remember:true});
+    const login=await auth.completeLogin(returning.callback);
+    assert.equal(login.session.profileId,inviteeLogin.session.profileId);
+    now+=181*day;
+    assert.equal(auth.resumeDevice(login.deviceToken),undefined);
+    assert.equal(auth.profilesForUser(login.session.userId).length,1);
   } finally {
     auth.close();
   }
@@ -172,8 +194,14 @@ test('remote HTTP invitation flow requires passkey approval, provisions an isola
   let authRef: AuthService | undefined;
   const webauthn = new FakeWebAuthn();
   const ownerPresetId = randomUUID();
+  let telegramCode='';
   const api = await localApi({
     accessMode: 'local-google',
+    externalResponse:async (_url,init)=>{
+      const {text}=JSON.parse(String(init?.body)) as {text:string};
+      telegramCode=text.match(/\b\d{6}\b/)?.[0]??'';
+      return Response.json({ok:true});
+    },
     webauthn,
     prepareStore: store => {
       migrateProfileIdentity(store, { profileName: 'Personal' });
@@ -249,7 +277,7 @@ test('remote HTTP invitation flow requires passkey approval, provisions an isola
 
     // The recipient accepts with Google and gets a separate profile context and directory.
     provider.identities.set('invitee-http-code', provider.identity({ sub: 'invitee-http-sub', email: 'invitee@example.test', name: 'Invitado' }));
-    const inviteStart = await api.call(`/auth/google/start?invitation=${encodeURIComponent(invitationToken)}`);
+    const inviteStart = await api.call(`/auth/google/start?remember=1&invitation=${encodeURIComponent(invitationToken)}`);
     assert.equal(inviteStart.status, 302);
     const inviteState = new URL(inviteStart.location!).searchParams.get('state')!;
     const inviteCallback = await api.call(`/auth/google/callback?${new URLSearchParams({ code: 'invitee-http-code', state: inviteState })}`);
@@ -261,6 +289,10 @@ test('remote HTTP invitation flow requires passkey approval, provisions an isola
     assert.notEqual(inviteSession.body.profileId, 'personal');
     assert.equal(inviteSession.body.profile.name, 'Invitado');
     assert.equal(inviteSession.body.email, 'invitee@example.test');
+    assert.equal(ownerSession.body.canInvite,true);
+    assert.equal(inviteSession.body.canInvite,false);
+    assert.equal(inviteSession.body.remembered,true);
+    assert.equal((await api.call('/invitations','GET',undefined,{Cookie:inviteCookie})).status,403);
     const newProfileId = inviteSession.body.profileId as string;
     const inviteContext = api.service.context(newProfileId);
     assert.ok(inviteContext, 'acceptance provisions a dedicated profile context');
@@ -274,6 +306,56 @@ test('remote HTTP invitation flow requires passkey approval, provisions an isola
     assert.equal((await api.call('/presets', 'GET', undefined, { Cookie: ownerCookie })).body.length, 1);
     assert.equal(await stat(join(api.directory, 'profiles', newProfileId, 'spot.sqlite')).then(() => true), true);
     assert.equal(await stat(join(api.directory, 'profiles', newProfileId, 'keys', 'master-keys.json')).then(() => true), true);
+
+    const device=inviteCallback.setCookies.find(entry=>entry.startsWith('__Host-spot_device='))!;
+    assert.match(device,/Secure/);
+    assert.match(device,/HttpOnly/);
+    assert.match(device,/SameSite=Strict/);
+    const deviceCookie=device.split(';')[0];
+    const renewed=await api.call('/session','GET',undefined,{Cookie:deviceCookie});
+    assert.equal(renewed.status,307);
+    assert.equal(renewed.location,'/api/session');
+    assert.equal((await api.call('/session','GET',undefined,{Cookie:deviceCookie})).status,401);
+    assert.equal((await api.call('/session','GET',undefined,{Cookie:inviteCookie})).status,401);
+    const sameProfile=await api.call('/session','GET',undefined,{Cookie:renewed.cookie!});
+    assert.equal(sameProfile.body.contextVersion,inviteSession.body.contextVersion);
+    assert.equal(sameProfile.body.profileId,newProfileId);
+    assert.notEqual(sameProfile.body.csrf,inviteSession.body.csrf);
+    const guestHeaders={Cookie:renewed.cookie!,'x-csrf-token':sameProfile.body.csrf};
+    const guestRobot=await api.call('/presets','POST',{id:randomUUID(),preset:{environment:'demo',sortOrder:2,config}},guestHeaders);
+    assert.equal(guestRobot.status,201);
+    assert.equal(inviteContext.store.presets().length,1);
+    assert.equal(api.store.presets()[0].id,ownerPresetId);
+    const key=await api.call('/security/passkeys/options','POST',{},guestHeaders);
+    const enrollGuest=await api.call('/security/passkeys','POST',{
+      registrationId:key.body.registrationId,
+      response:{challenge:key.body.options.challenge,credentialId:'guest-key',userVerified:true},
+      label:'Tablet',
+    },guestHeaders);
+    assert.equal(enrollGuest.status,200);
+    const verified=async(path:string,data:object,method='POST')=>{
+      const response=await api.call(path,method,data,guestHeaders);
+      assert.equal(response.status,428);
+      const {approvalId,options}=response.body.approval;
+      return api.call(path,method,{...data,approvalId,approvalResponse:{
+        id:'guest-key',challenge:options.challenge,userVerified:true,
+      }},guestHeaders);
+    };
+    const telegramPath='/settings/telegram';
+    const destination={token:'12345678:fakeTestTelegramToken00000',chatId:'456789123'};
+    assert.equal((await verified(telegramPath,{...destination,stepPercent:3},'PUT')).body.code,'TELEGRAM_PAIRING_REQUIRED');
+    const pairing=await verified(telegramPath+'/pair',destination);
+    assert.equal(pairing.status,200);
+    assert.ok(telegramCode);
+    const paired=await verified(telegramPath+'/pair/confirm',{pairingId:pairing.body.pairingId,code:telegramCode,stepPercent:3});
+    assert.equal(paired.status,200);
+    assert.equal(paired.body.configured,true);
+    assert.equal(JSON.stringify(paired.body).includes(destination.chatId),false);
+    assert.equal(JSON.stringify(paired.body).includes(destination.token),false);
+    assert.equal((await api.call('/security/passkeys','GET',undefined,ownerHeaders)).body.passkeys.length,1);
+    const forgotten=renewed.setCookies.find(cookie=>cookie.startsWith('__Host-spot_device='))!.split(';')[0];
+    assert.equal((await api.call('/logout','POST',{},guestHeaders)).status,200);
+    assert.equal((await api.call('/session','GET',undefined,{Cookie:forgotten})).status,401);
 
     // A second invitation whose OIDC login is already in flight can be revoked with passkey.
     const secondAttempt = await api.call('/invitations', 'POST', { email: 'revoked@example.test' }, ownerHeaders);
@@ -317,6 +399,22 @@ test('remote HTTP invitation flow requires passkey approval, provisions an isola
     await demo.inject(afterLogout.exitClientId, 'sell');
     await engine.reconcile();
     assert.equal(ownerContext.store.bot(opened.id).status, 'COMPLETED', 'protective workflow survives session revocation');
+
+    // Restart with the same private directories, without any session or incoming request.
+    await api.service.close();
+    const restarted=await startService({
+      port:0,backgroundTasks:false,backupDirectory:api.directory,accessMode:'local-google',auth:authRef,
+      request:async()=>{throw new Error('No external requests in this test');},
+      openStore:()=>new Store(':memory:'),
+      createRuntime:store=>new Runtime(store,{encrypt:value=>JSON.stringify(value),decrypt:text=>JSON.parse(text)}),
+      credentialGateway:()=>{throw new Error('No external trading in this test');},
+    });
+    try{
+      const restored=restarted.context(newProfileId);
+      assert.ok(restored,'the profile starts independently from the session');
+      assert.equal(restored.store.presets()[0].id,guestRobot.body.id);
+      assert.equal(restarted.context('personal')!.store.presets().length,0);
+    }finally{await restarted.close();}
   } finally {
     await api.close();
     authRef?.close();

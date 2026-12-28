@@ -15,6 +15,7 @@ import { createProfileContext, type ProfileContext } from './profile-context';
 import type { ProductionReadinessReport } from './production-config';
 import { ProfileDirectoryRegistry } from './profile-directories';
 import { ProfileHost } from './profile-host';
+import { hasEncryptedSecrets } from './backup-restore';
 import { migrateProfileIdentity } from './profile-identity';
 
 export const DEFAULT_API_PORT=4002;
@@ -106,15 +107,23 @@ export async function startService(options:ServiceOptions){
     const createProfile=(profile:{profileId:string;name:string})=>{
       const directory=registry.registerNew(profile.profileId);
       const input:ProfileResourceInput={profileId:profile.profileId,name:profile.name,directory};
-      const profileVault=new Vault(join(directory,'keys'),{profileId:profile.profileId,now:options.approvalNow?()=>new Date(options.approvalNow!()):undefined});
+      let profileVault:Vault;
       return createProfileContext({
         profileId:profile.profileId,
         allowedOrigins,
         openStore:()=>{
-          if(options.openProfileStore)return options.openProfileStore(input);
-          const store=new Store(join(directory,'spot.sqlite'));
-          migrateProfileIdentity(store,{profileName:profile.name,profileId:profile.profileId});
-          return store;
+          const store=options.openProfileStore?.(input)??new Store(join(directory,'spot.sqlite'));
+          try{
+            if(!options.openProfileStore){
+              const {profile:identity}=migrateProfileIdentity(store,{profileName:profile.name,profileId:profile.profileId});
+              if(identity.profileId!==profile.profileId)throw new Error('La base de datos no corresponde al perfil.');
+            }
+            profileVault=new Vault(join(directory,'keys'),{
+              profileId:profile.profileId,allowCreate:!hasEncryptedSecrets(store),
+              now:options.approvalNow?()=>new Date(options.approvalNow!()):undefined,
+            });
+            return store;
+          }catch(error){store.close();throw error;}
         },
         createRuntime:store=>options.createProfileRuntime
           ?options.createProfileRuntime({...input,store})

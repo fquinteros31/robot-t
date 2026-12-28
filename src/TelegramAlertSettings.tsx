@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP, type TelegramAlertOutcomeKind, type TelegramAlertOutcomeStatus, type TelegramAlertSettings,
 } from '../shared/telegram-alerts';
-import { api } from './api';
+import { api, getClientSession } from './api';
 import { Alert } from './ui-common';
 
 const path = '/settings/telegram';
@@ -34,6 +34,10 @@ export function TelegramAlertSettingsCard() {
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const mode=getClientSession().mode;
+  const remote=mode==='vps'||mode==='local-google';
+  const [pairing,setPairing]=useState<{pairingId:string;chatLabel:string}>();
+  const [code,setCode]=useState('');
   const [deleting, setDeleting] = useState(false);
 
   const applySettings = useCallback((saved: TelegramAlertSettings) => {
@@ -67,12 +71,24 @@ export function TelegramAlertSettingsCard() {
     setNotice('');
     setError('');
     try {
-      const saved = await api<TelegramAlertSettings>(path, {
+      if(remote&&!pairing){
+        const pending=await api<{pairingId:string;chatLabel:string}>(path+'/pair',destination);
+        setPairing(pending);
+        setToken('');
+        setChatId('');
+        setCode('');
+        return;
+      }
+      const saved = pairing
+        ? await api<TelegramAlertSettings>(path+'/pair/confirm',{pairingId:pairing.pairingId,code,stepPercent:Number(step)})
+        : await api<TelegramAlertSettings>(path, {
         stepPercent: Number(step), ...destination,
       }, 'PUT');
       applySettings(saved);
       setToken('');
-      setNotice('Configuración guardada.');
+      setPairing(undefined);
+      setCode('');
+      setNotice('Alertas activadas para tu perfil.');
     } catch (failure) {
       setError((failure as Error).message);
     } finally {
@@ -85,7 +101,7 @@ export function TelegramAlertSettingsCard() {
     setNotice('');
     setError('');
     try {
-      await api(path + '/test', destination);
+      await api(path + '/test', settings?.configured?{}:destination);
       setNotice('Mensaje de prueba enviado.');
     } catch (failure) {
       setError((failure as Error).message);
@@ -116,7 +132,7 @@ export function TelegramAlertSettingsCard() {
   const canTest = /^-?[1-9]\d{0,18}$/.test(destination.chatId) && Boolean(settings?.configured || destination.token);
   return <section className="settings-card" aria-label="Alertas de Telegram">
     <h2>Alertas de Telegram</h2>
-    <p className="hint">Recibe avisos de compras, ventas, escalones de P/L y cambios de tramo en Binance Real. Se revisa Asegurar tramos y se comparte el escaneo de Saldos Spot sin tramos configurados.</p>
+    <p className="hint">Recibe avisos de compras, ventas, ganancias y pérdidas, y cambios de tramo de tu cuenta Real.</p>
     {(error || settings?.error) && <Alert>{error || settings?.error}</Alert>}
     {notice && <p className="notice" role="status">{notice}</p>}
     {!settings && <button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>
@@ -132,7 +148,16 @@ export function TelegramAlertSettingsCard() {
       <p className="hint">Ya hay una configuración de Telegram ingresada y activa. Para agregar una nueva, elimina primero la configuración actual.</p>
       {deleting ? <div className="inline-confirm"><span>¿Eliminar la configuración de Telegram?</span><button className="button danger" disabled={busy} onClick={() => void remove()}>Confirmar eliminación</button><button className="button secondary" disabled={busy} onClick={() => setDeleting(false)}>Volver</button></div>
         : <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void test()}>Enviar mensaje de prueba</button><button type="button" className="text-danger" disabled={busy} onClick={() => setDeleting(true)}>Eliminar configuración de Telegram</button></div>}
-    </> : settings && <form onSubmit={save}>
+    </> : pairing ? <form onSubmit={save}>
+      <fieldset disabled={busy}>
+        <p className="hint">Enviamos un código al chat {pairing.chatLabel}. Tienes 5 minutos para confirmar el destino de los avisos.</p>
+        <label className="field">Código de Telegram<input autoComplete="one-time-code" inputMode="numeric" required pattern="[0-9]{6}" maxLength={6} value={code} onChange={event=>setCode(event.target.value)}/></label>
+        <div className="settings-actions">
+          <button className="button primary" disabled={code.length!==6}>Confirmar y activar alertas</button>
+          <button type="button" className="button secondary" onClick={()=>{setPairing(undefined);setCode('');setError('');}}>Volver a ingresar el destino</button>
+        </div>
+      </fieldset>
+    </form> : settings && <form onSubmit={save}>
       <fieldset disabled={busy}>
         <label className="field">Paso del P/L (%)<input type="number" min={MIN_TELEGRAM_STEP} max={MAX_TELEGRAM_STEP} step="0.01" required value={step} onChange={event => setStep(event.target.value)}/></label>
         <label className="field">Token del bot<input type="password" autoComplete="new-password" spellCheck={false}
@@ -140,10 +165,10 @@ export function TelegramAlertSettingsCard() {
           placeholder="Token de BotFather"/></label>
         <label className="field">Chat ID<input type="text" autoComplete="off" spellCheck={false} required
           maxLength={20} pattern="-?[1-9][0-9]{0,18}" value={chatId} onChange={event => setChatId(event.target.value)}/></label>
-        <p className="hint">Inicia el chat con tu bot antes de enviar la prueba. Los avisos quedan activos al guardar el token y el Chat ID.</p>
+        <p className="hint">Abre el chat con tu bot y pulsa Iniciar. {remote?'Te enviaremos un código para comprobar que el chat es tuyo.':'Guarda el token y el Chat ID para activar los avisos.'}</p>
         <div className="settings-actions">
-          <button className="button primary" disabled={!dirty}>Guardar alertas</button>
-          <button type="button" className="button secondary" disabled={!canTest} onClick={() => void test()}>Enviar mensaje de prueba</button>
+          <button className="button primary" disabled={!dirty}>{remote?'Enviar código a Telegram':'Guardar alertas'}</button>
+          {!remote&&<button type="button" className="button secondary" disabled={!canTest} onClick={() => void test()}>Enviar mensaje de prueba</button>}
         </div>
       </fieldset>
     </form>}

@@ -159,14 +159,15 @@ try{
   positionsError500=false;
 
   // Configuration clarity: a configured account and Telegram are shown as active without
-  // exposing the key, and adding a new one requires deleting the existing configuration first.
+  // exposing the key, and key rotation keeps the account linked to its verified identity.
   configuredSettings=true;telegramConfigured=true;
+  await page.getByRole('button',{name:'Menú',exact:true}).click();
   await page.getByRole('button',{name:'Configuración',exact:true}).click();
   await page.clock.fastForward(6_000);
   const binance=page.getByRole('region',{name:'Conexión Binance'});
   await expect(binance.locator('.active-badge')).toContainText('Cuenta activa · Binance Testnet');
   await expect(binance.getByText('Ingresada (oculta)',{exact:true})).toBeVisible();
-  await expect(binance.getByText(/Para agregar una cuenta nueva, elimina primero las credenciales actuales/)).toBeVisible();
+  await expect(binance.getByText(/Para cambiar la clave sin perder el historial/)).toBeVisible();
   await expect(binance.getByLabel(/API Key de/)).toHaveCount(0,'the add-account form is not shown while credentials are active');
   await expect(binance.getByRole('button',{name:'Eliminar credenciales de este entorno',exact:true})).toBeVisible();
   assert.equal(await binance.innerText().then(text=>/LocalFakeKey|••••/.test(text)),false,'no key material is shown');

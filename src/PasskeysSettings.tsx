@@ -44,6 +44,7 @@ export function EmergencyPauseCard() {
     setBusy(true); setError('');
     try {
       setState(emergencyView(await api<unknown>('/emergency/pause', { reason: 'Pausa de emergencia desde Configuración' }, 'POST')));
+      window.dispatchEvent(new Event('spot-robot-lock'));
     } catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }
   }
@@ -123,6 +124,7 @@ export function InvitationsSettings() {
     setBusy(true); setNotice(''); setError('');
     try {
       await api(`/invitations/${encodeURIComponent(id)}/revoke`, {}, 'POST');
+      setCreated(undefined);
       setNotice('Invitación revocada. Cualquier acceso pendiente con ese enlace queda invalidado.');
       await load();
     } catch (failure) { setError((failure as Error).message); }
@@ -131,18 +133,27 @@ export function InvitationsSettings() {
 
   return <section className="settings-card invitations-card" aria-label="Invitaciones privadas">
     <h2><Icon name="shield"/>Invitaciones privadas</h2>
-    <p className="hint">Cada invitación crea un perfil vacío, aislado y con su propia conexión de Binance y Telegram para el destinatario verificado. Es de un solo uso, caduca y puede revocarse mientras siga pendiente; crearla exige tu llave de acceso.</p>
+    <p className="hint">El enlace dura 24 horas y se usa una sola vez. Al aceptarlo, la persona obtiene un perfil sin fecha de vencimiento con sus propios robots, historial y conexiones a Binance y Telegram.</p>
     {error && <Alert onClose={() => setError('')}>{error}</Alert>}
     {notice && <p className="test-result" role="status">{notice}</p>}
     {created && <div className="test-result" role="status">
       <label className="field">Enlace de invitación para {created.recipient} (se muestra una sola vez)
         <input readOnly value={created.url} aria-label="Enlace de invitación" onFocus={event => event.currentTarget.select()}/>
       </label>
+      <div className="settings-actions">
+        <button type="button" className="button secondary" onClick={async()=>{
+          try{await navigator.clipboard.writeText(created.url);setNotice('Enlace copiado. Compártelo solo con el destinatario.');}
+          catch{setError('Selecciona y copia el enlace desde el campo de arriba.');}
+        }}>Copiar enlace</button>
+        <button type="button" className="button secondary" onClick={()=>{setCreated(undefined);setNotice('');}}>Ocultar enlace</button>
+      </div>
     </div>}
     <ul className="check-list">
       {invitations.length === 0 ? <li>Sin invitaciones.</li> : invitations.map(invitation =>
         <li key={invitation.invitationId}>
-          <strong>{invitation.recipient}</strong>{invitation.profileName ? ` · ${invitation.profileName}` : ''} · {invitation.status === 'pending' ? 'pendiente' : invitation.status === 'accepted' ? 'aceptada' : invitation.status === 'revoked' ? 'revocada' : 'vencida'} · vence {new Date(invitation.expiresAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })}
+          <strong>{invitation.recipient}</strong>{invitation.profileName ? ` · ${invitation.profileName}` : ''} · {invitation.status === 'pending'
+            ? 'Enlace pendiente hasta el '+new Date(invitation.expiresAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })+' (Chile)'
+            : invitation.status === 'accepted' ? 'Invitación aceptada · Perfil sin vencimiento' : invitation.status === 'revoked' ? 'Invitación revocada' : 'Enlace vencido'}
           {invitation.status === 'pending' && <button type="button" className="button secondary" disabled={busy} onClick={() => void revoke(invitation.invitationId)}>Revocar invitación</button>}
         </li>)}
     </ul>
@@ -156,6 +167,8 @@ export function InvitationsSettings() {
 
 export function PasskeysSettings() {
   const [passkeys, setPasskeys] = useState<PasskeyView[]>([]);
+  const [unlockUntil,setUnlockUntil]=useState(0);
+  const [now,setNow]=useState(Date.now);
   const [remaining, setRemaining] = useState(0);
   const [label, setLabel] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -166,8 +179,10 @@ export function PasskeysSettings() {
 
   const load = useCallback(async () => {
     try {
-      const value = await api<{ passkeys?: unknown; recoveryCodesRemaining?: unknown }>('/security/passkeys');
+      const value = await api<{ passkeys?: unknown; recoveryCodesRemaining?: unknown; robotUnlockUntil?:number }>('/security/passkeys');
       if (value && typeof value === 'object' && !Array.isArray(value)) {
+        setUnlockUntil(value.robotUnlockUntil??0);
+        setNow(Date.now());
         setPasskeys(Array.isArray(value.passkeys) ? value.passkeys.filter((item): item is PasskeyView => !!item && typeof item === 'object' && typeof (item as PasskeyView).id === 'string') : []);
         setRemaining(typeof value.recoveryCodesRemaining === 'number' ? value.recoveryCodesRemaining : 0);
       }
@@ -213,25 +228,47 @@ export function PasskeysSettings() {
     finally { setBusy(false); }
   }
 
+  useEffect(()=>{
+    if(!unlockUntil)return;
+    const timer=setInterval(()=>setNow(Date.now()),10_000);
+    const refresh=()=>void load();
+    window.addEventListener('focus',refresh);
+    window.addEventListener('spot-robot-lock',refresh);
+    return ()=>{
+      clearInterval(timer);
+      window.removeEventListener('focus',refresh);
+      window.removeEventListener('spot-robot-lock',refresh);
+    };
+  },[unlockUntil,load]);
+  async function lock(){
+    setBusy(true);
+    try{await api('/security/lock',{},'POST');setUnlockUntil(0);setNotice('Las próximas operaciones volverán a pedir tu llave. Los robots activos siguen funcionando.');}
+    catch(failure){setError((failure as Error).message);}
+    finally{setBusy(false);}
+  }
   return <section className="settings-card passkeys-card" aria-label="Llaves de acceso y recuperación">
     <h2><Icon name="shield"/>Llaves de acceso y recuperación</h2>
-    <p className="hint">Las acciones sensibles en Real se confirman con una llave de acceso (passkey) con verificación del usuario. Registra una segunda llave independiente y guarda códigos de recuperación fuera del VPS; el servidor solo conserva verificadores.</p>
+    <p className="hint">Tu llave de acceso (passkey) permite crear, editar, activar y detener robots reales durante una hora en esta sesión. Cambiar conexiones, límites o llaves requiere una verificación aparte.</p>
+    {unlockUntil>now&&<div className="robot-grant">
+      <strong>Operaciones autorizadas · {Math.ceil((unlockUntil-now)/60_000)} min restantes</strong>
+      <button type="button" className="button secondary" disabled={busy} onClick={()=>void lock()}>Bloquear ahora</button>
+    </div>}
     {passkeys.length === 1 && <p className="hint">Solo tienes una llave. Registra una segunda en otro dispositivo para no depender de un solo equipo.</p>}
     {passkeys.length === 0 && remaining > 0 && <p className="hint">Puedes retirar una llave perdida con un código de recuperación y registrar una nueva llave antes de operar.</p>}
     {error && <Alert onClose={() => setError('')}>{error}</Alert>}
     {notice && <p className="test-result" role="status">{notice}</p>}
     <ul className="check-list">
-      {passkeys.length === 0 ? <li>Sin llaves registradas.</li> : passkeys.map(passkey =>
+      {passkeys.length === 0 ? <li>Sin llaves registradas. Registra tu primera llave de acceso en este dispositivo para proteger las operaciones.</li> : passkeys.map(passkey =>
         <li key={passkey.id}><strong>{passkey.label}</strong> · {new Date(passkey.createdAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })}{passkey.lastUsedAt ? ` · Último uso ${new Date(passkey.lastUsedAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })}` : ''} <button type="button" className="button secondary" disabled={busy} onClick={() => void revoke(passkey.id)}>Retirar</button></li>)}
     </ul>
     <form onSubmit={register} aria-label="Registrar llave de acceso">
       <label className="field">Nombre de la llave<input value={label} onChange={event => setLabel(event.target.value)} maxLength={60} placeholder="Teléfono, PC, llave física…" disabled={busy}/></label>
       <div className="settings-actions"><button className="button primary" disabled={busy}>Registrar llave de acceso</button></div>
     </form>
-    <label className="field">Código de recuperación de un uso (solo si perdiste el dispositivo)<input value={recoveryCode} onChange={event => setRecoveryCode(event.target.value)} autoComplete="off" spellCheck={false} placeholder="XXXX-XXXX-XXXX-XXXX" disabled={busy}/></label>
+    <label className="field">Código de recuperación de un uso (solo si perdiste el dispositivo)<input type="password" value={recoveryCode} onChange={event => setRecoveryCode(event.target.value)} autoComplete="off" spellCheck={false} placeholder="XXXX-XXXX-XXXX-XXXX" disabled={busy}/></label>
     <p className="hint">Para retirar una llave perdida, llena este campo antes de pulsar «Retirar». Al usar un código se cierran las sesiones abiertas y deberás registrar una llave nueva antes de operar.</p>
     <p className="hint">Códigos de recuperación disponibles: {remaining}. Al generar códigos nuevos se revocan los anteriores.</p>
     <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void generateRecovery()}>Generar códigos de recuperación</button></div>
-    {codes.length > 0 && <div className="test-result" role="status"><strong>Guárdalos ahora; no se volverán a mostrar:</strong><pre>{codes.join('\n')}</pre></div>}
+    {codes.length > 0 && <div className="test-result" role="status"><strong>Guárdalos ahora en un lugar privado. Solo se muestran una vez.</strong><pre>{codes.join('\n')}</pre><button type="button" className="button secondary" onClick={()=>setCodes([])}>Ocultar códigos</button></div>}
   </section>;
 }

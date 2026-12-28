@@ -1,8 +1,0 @@
-.login-screen{min-height:100vh;display:grid;place-items:center;padding:24px;background:#f5f6f3}
-.login-card{max-width:460px;width:100%;background:#fff;border:1px solid #e3e7e0;border-radius:14px;padding:32px;box-shadow:0 8px 30px #182c2414}
-.login-card h1{font-size:34px;margin:4px 0 14px;color:#182c24}
-.login-card p{font-size:13px;line-height:1.7;color:#5f6f64;margin:0 0 18px}
-.login-card .button{display:inline-flex;text-decoration:none}
-.session-actions{display:inline-flex;align-items:center;gap:6px;margin:0 8px;font-size:11px;color:#5f6f64}
-.session-actions .button{font-size:10px;min-height:30px;padding:6px 9px}
-@media(max-width:760px){.session-actions{flex-wrap:wrap;margin:4px 0}}

@@ -67,7 +67,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
 
   const call=(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal)=>{
     const timeout=AbortSignal.timeout(5000);
-    return new Promise<{status:number;body:any;cookie?:string;setCookie?:string;location?:string}>((resolve,reject)=>{
+    return new Promise<{status:number;body:any;cookie?:string;setCookie?:string;setCookies:string[];location?:string}>((resolve,reject)=>{
       const call=request({
         host:'127.0.0.1',port:service.port,path:path.startsWith('/auth/')?path:'/api'+path,method,
         headers:{...(body!==undefined?{'Content-Type':'application/json','Content-Length':String(Buffer.byteLength(JSON.stringify(body)))}:{}),...headers},
@@ -82,7 +82,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
           if(text){
             try{parsed=JSON.parse(text);}catch{parsed=text;}
           }
-          resolve({status:response.statusCode!,body:parsed,cookie:response.headers['set-cookie']?.[0]?.split(';')[0],setCookie:response.headers['set-cookie']?.[0],location:typeof response.headers.location==='string'?response.headers.location:undefined});
+          resolve({status:response.statusCode!,body:parsed,setCookies:response.headers['set-cookie']??[],cookie:response.headers['set-cookie']?.[0]?.split(';')[0],setCookie:response.headers['set-cookie']?.[0],location:typeof response.headers.location==='string'?response.headers.location:undefined});
         });
       });
       call.on('error',reject);

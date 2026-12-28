@@ -9,6 +9,9 @@ import { ProfileAccountRegistry } from './account-registry';
 export const AUTH_COOKIE_NAME = '__Host-spot_session';
 export const AUTH_IDLE_MS = 30 * 60_000;
 export const AUTH_MAX_AGE_MS = 12 * 60 * 60_000;
+// Only an explicit opt-in creates a device cookie. Each new session replaces its verifier.
+export const DEVICE_MAX_AGE_MS = 180 * 24 * 60 * 60_000;
+export const DEVICE_COOKIE_NAME = '__Host-spot_device';
 const AUTH_REQUEST_TTL_MS = 5 * 60_000;
 const ENROLLMENT_TTL_MS = 10 * 60_000;
 export const INVITATION_TTL_MS = 24 * 60 * 60_000;
@@ -178,6 +181,11 @@ export class AuthService {
     `);
     const requestColumns = this.db.prepare('PRAGMA table_info(auth_requests)').all() as Array<{ name: string }>;
     if (!requestColumns.some(column => column.name === 'invitation_id')) this.db.exec('ALTER TABLE auth_requests ADD COLUMN invitation_id TEXT');
+    if (!requestColumns.some(column => column.name === 'remember')) this.db.exec('ALTER TABLE auth_requests ADD COLUMN remember INTEGER NOT NULL DEFAULT 0');
+    const sessionColumns=this.db.prepare('PRAGMA table_info(sessions)').all();
+    if(!sessionColumns.some(c=>c.name==='device_hash'))this.db.exec('ALTER TABLE sessions ADD COLUMN device_hash TEXT');
+    if(!sessionColumns.some(c=>c.name==='device_expires_at'))this.db.exec('ALTER TABLE sessions ADD COLUMN device_expires_at INTEGER');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS session_device ON sessions(device_hash) WHERE device_hash IS NOT NULL');
     this.accountRegistry = options.accountRegistry ?? new ProfileAccountRegistry(this.db, this.now);
     const profile = options.primaryProfile ?? { profileId: 'personal', name: 'Personal' };
     this.db.prepare('INSERT OR IGNORE INTO profiles(profile_id,name,created_at) VALUES(?,?,?)')
@@ -223,8 +231,8 @@ export class AuthService {
   }
 
   private invitationView(row: Record<string, unknown>, now = this.now()) {
-    const status = row.used_at !== null && row.used_at !== undefined ? 'accepted'
-      : row.revoked_at !== null && row.revoked_at !== undefined ? 'revoked'
+    const status = row.revoked_at != null ? 'revoked'
+      : row.used_at != null ? 'accepted'
       : Number(row.expires_at) <= now ? 'expired' : 'pending';
     return {
       invitationId: String(row.invitation_id),
@@ -239,10 +247,22 @@ export class AuthService {
   }
 
   private requireOwner(owner: { userId: string; profileId: string }) {
+    if (owner?.profileId !== this.primaryProfileId()) throw new AuthError('INVITATION_FORBIDDEN', 'Solo el administrador de la instalación puede gestionar invitaciones.', 403);
     if (!owner?.userId || !owner?.profileId) throw new AuthError('INVITATION_FORBIDDEN', 'Se requiere un propietario autenticado.', 403);
     const active = this.db.prepare('SELECT 1 AS present FROM memberships WHERE user_id=? AND profile_id=? AND revoked_at IS NULL')
       .get(owner.userId, owner.profileId);
     if (!active) throw new AuthError('INVITATION_FORBIDDEN', 'Se requiere un propietario autenticado.', 403);
+  }
+
+  private primaryProfileId(){
+    return this.db.prepare('SELECT profile_id FROM profiles ORDER BY rowid LIMIT 1').get()?.profile_id;
+  }
+
+  canInvite(session:AuthSession){return session.profileId===this.primaryProfileId();}
+
+  activeProfiles(){
+    return this.db.prepare(`SELECT DISTINCT p.profile_id AS profileId,p.name FROM profiles p
+      JOIN memberships m ON m.profile_id=p.profile_id WHERE m.revoked_at IS NULL`).all() as Array<{profileId:string;name:string}>;
   }
 
   /** Owner-generated private invitation. The plaintext token is returned once and stored only as a hash. */
@@ -320,7 +340,7 @@ export class AuthService {
     }
   }
 
-  async startLogin(options: { enrollmentCode?: string; invitationToken?: string } = {}) {
+  async startLogin(options: { enrollmentCode?: string; invitationToken?: string; remember?:boolean } = {}) {
     this.cleanup();
     const now = this.now();
     const provider = this.requireProvider();
@@ -346,8 +366,8 @@ export class AuthService {
     const nonce = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
-    this.db.prepare('INSERT INTO auth_requests(state_hash,nonce,code_verifier,redirect_uri,enrollment_id,created_at,expires_at,consumed_at,invitation_id) VALUES(?,?,?,?,?,?,?,NULL,?)')
-      .run(sha256(state), nonce, codeVerifier, this.redirectUri, enrollmentId, now, now + AUTH_REQUEST_TTL_MS, invitationId);
+    this.db.prepare('INSERT INTO auth_requests(state_hash,nonce,code_verifier,redirect_uri,enrollment_id,created_at,expires_at,consumed_at,invitation_id,remember) VALUES(?,?,?,?,?,?,?,NULL,?,?)')
+      .run(sha256(state), nonce, codeVerifier, this.redirectUri, enrollmentId, now, now + AUTH_REQUEST_TTL_MS, invitationId,options.remember?1:0);
     let url: string;
     try {
       url = await provider.authorizationUrl({ redirectUri: this.redirectUri, state, nonce, codeChallenge });
@@ -367,17 +387,41 @@ export class AuthService {
       WHERE m.user_id=? AND m.revoked_at IS NULL ORDER BY m.created_at,p.rowid LIMIT 1`).get(userId) as { profile_id: string; name: string } | undefined;
   }
 
-  private createSession(userId: string, profileId: string, profileName: string, email: string) {
+  private createSession(userId: string, profileId: string, profileName: string, email: string, remember=false) {
     const now = this.now();
     const token = randomBytes(32).toString('base64url');
     const csrf = randomBytes(32).toString('base64url');
     const screenId = randomUUID();
     this.db.prepare(`INSERT INTO sessions(token_hash,screen_id,user_id,profile_id,csrf_token,created_at,last_seen_at,expires_at,revoked_at)
       VALUES(?,?,?,?,?,?,?,?,NULL)`).run(sha256(token), screenId, userId, profileId, csrf, now, now, now + this.maxAgeMs);
-    return { token, session: { tokenHash: sha256(token), screenId, userId, profileId, profileName, email, csrf, createdAt: now, lastSeenAt: now, expiresAt: now + this.maxAgeMs } satisfies AuthSession };
+    const deviceToken=remember?randomBytes(32).toString('base64url'):undefined;
+    if(deviceToken)this.db.prepare('UPDATE sessions SET device_hash=?,device_expires_at=? WHERE screen_id=?')
+      .run(sha256(deviceToken),now+DEVICE_MAX_AGE_MS,screenId);
+    return { token, deviceToken, session: { tokenHash: sha256(token), screenId, userId, profileId, profileName, email, csrf, createdAt: now, lastSeenAt: now, expiresAt: now + this.maxAgeMs } satisfies AuthSession };
   }
 
-  private acceptInvitation(invitationId: string, identity: GoogleIdentity, now: number) {
+  resumeDevice(token:string|undefined){
+    if(!token)return undefined;
+    const now=this.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const row=this.db.prepare(`SELECT s.screen_id,s.user_id,s.profile_id,p.name,u.email FROM sessions s
+        JOIN users u ON u.user_id=s.user_id JOIN profiles p ON p.profile_id=s.profile_id
+        JOIN memberships m ON m.user_id=s.user_id AND m.profile_id=s.profile_id AND m.revoked_at IS NULL
+        WHERE s.device_hash=? AND s.revoked_at IS NULL AND s.device_expires_at>?`).get(sha256(token),now);
+      if(!row){this.db.exec('COMMIT');return undefined;}
+      this.db.prepare('UPDATE sessions SET revoked_at=?,device_hash=NULL WHERE screen_id=?').run(now,row.screen_id);
+      const result=this.createSession(String(row.user_id),String(row.profile_id),String(row.name),String(row.email),true);
+      this.db.exec('COMMIT');
+      return result;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+
+  remembersDevice(session:AuthSession){
+    return !!this.db.prepare('SELECT 1 FROM sessions WHERE screen_id=? AND device_hash IS NOT NULL AND device_expires_at>? AND revoked_at IS NULL').get(session.screenId,this.now());
+  }
+
+  private acceptInvitation(invitationId: string, identity: GoogleIdentity, now: number, remember:boolean) {
     let row = this.db.prepare('SELECT * FROM invitations WHERE invitation_id=?').get(invitationId) as Record<string, unknown> | undefined;
     if (!row) throw new AuthError('INVITATION_INVALID', 'La invitación no es válida.', 403);
     this.assertInvitationPending(row, now);
@@ -386,6 +430,7 @@ export class AuthService {
       throw new AuthError('INVITATION_RECIPIENT_MISMATCH', 'La cuenta de Google no coincide con el destinatario de la invitación.', 403);
     }
     let user = this.userBySubject(identity.issuer, identity.sub);
+    if(user && this.activeProfileFor(user.user_id))throw new AuthError('ALREADY_REGISTERED','Ya tienes un perfil. Inicia sesión sin usar la invitación.',409);
     const localPart = recipient.split('@')[0] || 'Invitado';
     const requestedName = row.profile_name && typeof row.profile_name === 'string' ? row.profile_name.trim() : '';
     const profileId = randomUUID();
@@ -419,7 +464,7 @@ export class AuthService {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    return this.createSession(user.user_id, profileId, profileName, user.email);
+    return this.createSession(user.user_id, profileId, profileName, user.email,remember);
   }
 
   async completeLogin(callbackUrl: string, options: { expectedRedirectUri?: string } = {}) {
@@ -466,8 +511,7 @@ export class AuthService {
       throw new AuthError('AUTH_IDENTITY_INVALID', 'Google no entregó una identidad y correo verificados válidos.', 403);
     }
     if (typeof request.invitation_id === 'string' && request.invitation_id) {
-      const accepted = this.acceptInvitation(request.invitation_id, identity, now);
-      return { token: accepted.token, session: accepted.session };
+      return this.acceptInvitation(request.invitation_id, identity, this.now(),request.remember===1);
     }
     let user = this.userBySubject(identity.issuer, identity.sub);
     let profile = user ? this.activeProfileFor(user.user_id) : undefined;
@@ -498,8 +542,7 @@ export class AuthService {
       }
     }
     if (!user || !profile) throw new AuthError('AUTH_NOT_AUTHORIZED', 'La cuenta de Google no está autorizada para acceder a este perfil.', 403);
-    const created = this.createSession(user.user_id, profile.profile_id, profile.name, user.email);
-    return { token: created.token, session: created.session };
+    return this.createSession(user.user_id, profile.profile_id, profile.name, user.email,request.remember===1);
   }
 
   validateSession(token: string | undefined): AuthSession | undefined {
@@ -511,7 +554,7 @@ export class AuthService {
       WHERE s.token_hash=? AND s.revoked_at IS NULL`).get(sha256(token)) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const createdAt = Number(row.created_at), lastSeenAt = Number(row.last_seen_at), expiresAt = Number(row.expires_at);
-    if (now >= expiresAt || now - lastSeenAt > this.idleMs || now - createdAt > this.maxAgeMs) return undefined;
+    if (now >= expiresAt || (!row.device_hash && now - lastSeenAt > this.idleMs) || now - createdAt > this.maxAgeMs) return undefined;
     return {
       tokenHash: String(row.token_hash), screenId: String(row.screen_id), userId: String(row.user_id),
       profileId: String(row.profile_id), profileName: String(row.profile_name), email: String(row.email),
@@ -525,13 +568,14 @@ export class AuthService {
 
   /** Only explicit mutations count as interaction; polling reads never extend the idle timer. */
   touchSession(tokenHash: string, now = this.now()) {
-    const session = this.db.prepare('SELECT last_seen_at,expires_at,revoked_at FROM sessions WHERE token_hash=?').get(tokenHash) as { last_seen_at: number; expires_at: number; revoked_at: number | null } | undefined;
-    if (!session || session.revoked_at !== null || now >= session.expires_at || now - session.last_seen_at > this.idleMs) return false;
+    const session = this.db.prepare('SELECT last_seen_at,expires_at,revoked_at,device_hash FROM sessions WHERE token_hash=?').get(tokenHash) as { last_seen_at: number; expires_at: number; revoked_at: number | null; device_hash:string|null } | undefined;
+    if (!session || session.revoked_at !== null || now >= session.expires_at || (!session.device_hash && now - session.last_seen_at > this.idleMs)) return false;
     this.db.prepare('UPDATE sessions SET last_seen_at=? WHERE token_hash=? AND revoked_at IS NULL').run(now, tokenHash);
     return true;
   }
 
   revokeMembership(userId: string, profileId: string, now = this.now()) {
+    this.db.prepare('UPDATE sessions SET revoked_at=? WHERE user_id=? AND profile_id=? AND revoked_at IS NULL').run(now,userId,profileId);
     return Number(this.db.prepare('UPDATE memberships SET revoked_at=? WHERE user_id=? AND profile_id=? AND revoked_at IS NULL').run(now, userId, profileId).changes);
   }
 
@@ -548,7 +592,7 @@ export class AuthService {
 
   cleanup(now = this.now()) {
     this.db.prepare('DELETE FROM auth_requests WHERE expires_at<=? OR consumed_at IS NOT NULL AND consumed_at<=?').run(now, now - 24 * 60 * 60_000);
-    this.db.prepare('DELETE FROM sessions WHERE expires_at<=? AND revoked_at IS NOT NULL').run(now - 24 * 60 * 60_000);
+    this.db.prepare('DELETE FROM sessions WHERE expires_at<=? AND (revoked_at IS NOT NULL OR COALESCE(device_expires_at,0)<=?)').run(now - 24 * 60 * 60_000,now);
     this.db.prepare('DELETE FROM enrollments WHERE expires_at<=? AND used_at IS NOT NULL').run(now - 24 * 60 * 60_000);
   }
 }

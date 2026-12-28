@@ -225,6 +225,32 @@ export class ActionApproval {
   private readonly now: () => number;
   private readonly ttlMs: number;
 
+  // Grants are per browser session, never shared with another profile or persisted.
+  private readonly robotGrants = new Map<string, { binding: string; until: number }>();
+
+  robotUnlockUntil(context: ApprovalContext) {
+    const grant = this.robotGrants.get(context.sessionId);
+    if (!grant) return;
+    if (this.now() >= grant.until || grant.binding !== approvalRequestDigest(context)) {
+      this.lockRobots(context.sessionId);
+      return;
+    }
+    return grant.until;
+  }
+
+  unlockRobots(context: ApprovalContext) {
+    const now = this.now();
+    for (const [id, grant] of this.robotGrants) if (grant.until <= now) this.robotGrants.delete(id);
+    const until = this.robotUnlockUntil(context) ?? now + 60 * 60_000;
+    this.robotGrants.set(context.sessionId, { binding: approvalRequestDigest(context), until });
+    return until;
+  }
+
+  lockRobots(sessionId?: string) {
+    if (sessionId) this.robotGrants.delete(sessionId);
+    else this.robotGrants.clear();
+  }
+
   constructor(options: ActionApprovalOptions) {
     this.store = options.store;
     this.db = options.store.db;
@@ -348,6 +374,7 @@ export class ActionApproval {
       if (Number(changes.changes) !== 1) throw new ActionApprovalError('PASSKEY_NOT_FOUND', 'La llave de acceso no existe o ya fue retirada.', 404);
       this.db.prepare("UPDATE action_approvals SET status='invalidated' WHERE user_id=? AND profile_id=? AND status='pending'")
         .run(owner.userId, owner.profileId);
+      this.lockRobots();
       return { id: credentialId, revokedAt: new Date(now).toISOString(), remaining: this.recoveryCodeCount(owner) };
     });
   }
@@ -416,7 +443,7 @@ export class ActionApproval {
     this.db.prepare("UPDATE action_approvals SET status='expired' WHERE status='pending' AND expires_at<=?").run(now);
     const owner = { userId: input.context.userId, profileId: input.context.profileId };
     const passkeys = this.activePasskeys(owner);
-    if (!passkeys.length) throw new ActionApprovalError('PASSKEY_REQUIRED', 'Registra al menos una llave de acceso antes de confirmar esta acción.', 409);
+    if (!passkeys.length) throw new ActionApprovalError('PASSKEY_REQUIRED', 'Abre Configuración → Llaves de acceso y registra tu primera llave antes de continuar.', 409);
     const snapshot = input.snapshot === undefined ? input.params : input.snapshot;
     const options = await this.webauthn.generateAuthenticationOptions({
       rpID: input.context.rpID,

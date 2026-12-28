@@ -196,7 +196,11 @@ export class CredentialRotation {
     return { proposalId: proposal.proposalId, status: 'prepared', accountLabel, expiresAt: new Date(expiresAt).toISOString() };
   }
 
-  async confirm(proposalId: string, proof?: unknown, ownerProfileId?: string): Promise<{ proposalId: string; status: 'applied'; environment: CredentialEnvironment; intent: CredentialIntent; credentialVersion: number }> {
+  proposalEnvironment(id: unknown) {
+    return this.proposals().find(proposal => proposal.proposalId === id)?.environment;
+  }
+
+  async confirm(proposalId: string, proof?: unknown, ownerProfileId?: string, verifiedByServer = false): Promise<{ proposalId: string; status: 'applied'; environment: CredentialEnvironment; intent: CredentialIntent; credentialVersion: number }> {
     this.expire();
     const proposal = this.proposals().find(item => item.proposalId === proposalId);
     if (!proposal) throw new CredentialRotationError('PROPOSAL_NOT_FOUND', 'La propuesta no existe o ya fue consumida.');
@@ -216,9 +220,9 @@ export class CredentialRotation {
       accountLabel: proposal.accountLabel,
       expiresAt,
     };
-    if (!this.verifyApproval) throw new CredentialRotationError('APPROVAL_UNAVAILABLE', 'La verificación adicional para cambiar la clave todavía no está disponible.');
+    if (!this.verifyApproval && !verifiedByServer) throw new CredentialRotationError('APPROVAL_UNAVAILABLE', 'La verificación adicional para cambiar la clave todavía no está disponible.');
     let approved = false;
-    try { approved = await this.verifyApproval(context, proof); }
+    try { approved = this.verifyApproval ? await this.verifyApproval(context, proof) : verifiedByServer; }
     catch (error) { throw new CredentialRotationError('APPROVAL_REJECTED', error instanceof Error ? error.message : 'No se pudo verificar la confirmación.'); }
     if (approved !== true) throw new CredentialRotationError('APPROVAL_REJECTED', 'Confirmación rechazada o vencida. No se cambió ninguna credencial.');
     let credentials: Credentials;

@@ -13,6 +13,7 @@ export interface ProfileView {
 export interface ConnectionView {
   environment: Environment;
   configured: boolean;
+  linked?: boolean;
   accountLabel: string;
   selectionVersion: string;
 }

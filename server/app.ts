@@ -57,7 +57,7 @@ import { telegramSettingsSchema, telegramTestSchema, type TelegramAlerts } from 
 import { MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP } from '../shared/telegram-alerts';
 import type { CredentialRotation } from './credential-rotation';
 import { CredentialRotationError, canonicalUid, maskedAccountLabel, personalAccountFor, personalProfileRecord } from './profile-identity';
-import { AuthError, AUTH_MAX_AGE_MS, type AuthService, type AuthSession } from './auth';
+import { AuthError, AUTH_MAX_AGE_MS, DEVICE_COOKIE_NAME, DEVICE_MAX_AGE_MS, type AuthService, type AuthSession } from './auth';
 import type { AccessMode } from './access-mode';
 import { ActionApproval, ActionApprovalError, approvalRequestDigest } from './action-approval';
 import { MAX_POLICY_USDT, TradingPolicyError, defaultTradingPolicy, readTradingPolicy, updateTradingPolicy } from './trading-policy';
@@ -86,6 +86,7 @@ export interface AppDependencies {
   credentialRotation: CredentialRotation;
   accessMode?: AccessMode;
   auth?: AuthService;
+  registryProfileId?: string;
   actionApproval: ActionApproval;
   onShutdown?: () => Promise<void>;
 }
@@ -93,7 +94,7 @@ export interface AppDependencies {
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
   historyCache, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
-  lifecycle, onShutdown, telegram, unprotectedSpot, credentialRotation, accessMode='local', auth, actionApproval,
+  lifecycle, onShutdown, telegram, unprotectedSpot, credentialRotation, accessMode='local', auth, registryProfileId='personal', actionApproval,
 }: AppDependencies) {
   const remoteAccess=accessMode!=='local';
   if(remoteAccess&&!auth)throw new Error('El modo de acceso remoto requiere el servicio de autenticación');
@@ -212,8 +213,13 @@ export function createApp({
     });
   });
   app.use(helmet());app.use(express.json({limit:'512kb'}));
-  const session=randomBytes(32).toString('hex');const csrf=randomBytes(32).toString('hex');
-  const localScreenId=randomUUID();
+  const localSessions=new Map<string,{csrf:string;screenId:string;expires:number}>();
+  const deviceOptions={httpOnly:true,secure:true,sameSite:'strict',path:'/'} as const;
+  const setAuthCookies=(res:express.Response,result:{token:string;deviceToken?:string})=>{
+    res.cookie(auth!.cookieName,result.token,{httpOnly:true,secure:true,sameSite:'lax',path:'/',maxAge:AUTH_MAX_AGE_MS});
+    if(result.deviceToken)res.cookie(DEVICE_COOKIE_NAME,result.deviceToken,{...deviceOptions,maxAge:DEVICE_MAX_AGE_MS});
+    else res.clearCookie(DEVICE_COOKIE_NAME,deviceOptions);
+  };
   const contextVersionKey='profile_context_version';
   if(!store.get<string>(contextVersionKey))store.set(contextVersionKey,randomUUID());
   const currentProfileId=()=>store.usesProfileIdentity()?personalProfileRecord(store.db)?.profileId??'personal':'personal';
@@ -231,7 +237,7 @@ export function createApp({
   };
   const currentAuthSession=(req:express.Request)=>(req as express.Request&{authSession?:AuthSession}).authSession;
   const contextRejected=(req:express.Request,res:express.Response)=>{
-    if(req.method==='GET'||req.method==='HEAD')return false;
+    if(!remoteAccess&&(req.method==='GET'||req.method==='HEAD'))return false;
     const sentContext=req.headers['x-spot-context'];
     if(typeof sentContext==='string'&&sentContext!==currentContextVersion()){
       res.status(409).json({code:'PROFILE_CONTEXT_CHANGED',error:'El contexto del perfil cambió. Recarga los datos antes de repetir la acción.',requestId:res.getHeader('X-Request-Id')});
@@ -264,9 +270,19 @@ export function createApp({
       const token=cookieValue(req,auth!.cookieName);
       const current=auth!.validateSession(token);
       if(!current){
+        // Only the session endpoint can exchange a device token for a fresh session.
+        if(req.method==='GET'&&req.path==='/session'&&(!req.headers['sec-fetch-site']||req.headers['sec-fetch-site']==='same-origin')){
+          const renewed=auth!.resumeDevice(cookieValue(req,DEVICE_COOKIE_NAME));
+          if(renewed){
+            setAuthCookies(res,renewed);
+            // Route again with the new cookie so the profile host selects the correct store.
+            return res.redirect(307,'/api/session');
+          }
+        }
         diagnostics.log('warn','REMOTE_SESSION_REJECTED',{reason:'missing-or-invalid',status:401,path:req.path});
         return res.status(401).json({code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.',mode:accessMode,requestId:res.getHeader('X-Request-Id')});
       }
+      if(current.profileId!==registryProfileId)return res.status(403).json({code:'PROFILE_MISMATCH',error:'La sesión no corresponde a este perfil.'});
       const mutating=req.method!=='GET'&&req.method!=='HEAD'&&req.method!=='OPTIONS';
       if(mutating&&!auth!.verifyCsrf(current,typeof req.headers['x-csrf-token']==='string'?req.headers['x-csrf-token']:undefined)){
         diagnostics.log('warn','REMOTE_SESSION_REJECTED',{reason:'invalid-csrf',status:403,path:req.path});
@@ -280,9 +296,9 @@ export function createApp({
       return next();
     }
     if(req.path==='/session'&&req.method==='GET')return next();
-    const cookie=cookieValue(req,'spot_session')===session;
-    if(!cookie){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'missing-or-expired-cookie',status:401});return res.status(401).json({error:'La sesión local venció. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
-    if(req.method!=='GET'&&req.headers['x-csrf-token']!==csrf){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'stale-csrf',status:403});return res.status(403).json({error:'La sesión local cambió. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
+    const local=localSessions.get(cookieValue(req,'spot_session')??'');
+    if(!local||local.expires<=Date.now()){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'missing-or-expired-cookie',status:401});return res.status(401).json({error:'La sesión local venció. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
+    if(req.method!=='GET'&&req.headers['x-csrf-token']!==local.csrf){diagnostics.log('warn','LOCAL_SESSION_REJECTED',{reason:'stale-csrf',status:403});return res.status(403).json({error:'La sesión local cambió. Se intentará restablecer automáticamente.',code:'LOCAL_SESSION_EXPIRED'});}
     if(contextRejected(req,res))return;
     next();
   });
@@ -298,7 +314,7 @@ export function createApp({
       try{
         const enrollment=typeof req.query.enrollment==='string'?req.query.enrollment:undefined;
         const invitation=typeof req.query.invitation==='string'?req.query.invitation:undefined;
-        const started=await auth!.startLogin({enrollmentCode:enrollment,invitationToken:invitation});
+        const started=await auth!.startLogin({enrollmentCode:enrollment,invitationToken:invitation,remember:req.query.remember==='1'});
         res.redirect(302,started.url);
       }catch(error){
         if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
@@ -313,7 +329,8 @@ export function createApp({
         const base=new URL(auth!.redirectUri);
         base.search=new URL(req.originalUrl,'http://localhost').search;
         const result=await auth!.completeLogin(base.toString(),{expectedRedirectUri:auth!.redirectUri});
-        res.cookie(auth!.cookieName,result.token,{httpOnly:true,secure:true,sameSite:'lax',path:'/',maxAge:AUTH_MAX_AGE_MS});
+        auth!.logout(cookieValue(req,auth!.cookieName));
+        setAuthCookies(res,result);
         res.redirect(303,'/');
       }catch(error){
         if(error instanceof AuthError)return res.status(error.status).json({code:error.code,error:error.message});
@@ -326,22 +343,37 @@ export function createApp({
     if(remoteAccess){
       const current=currentAuthSession(req);
       if(!current)return res.status(401).json({code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.'});
-      return res.json({csrf:current.csrf,screenId:current.screenId,profileId:current.profileId,profile:{profileId:current.profileId,name:current.profileName},email:current.email,contextVersion:currentContextVersion(),mode:accessMode});
+      return res.json({csrf:current.csrf,canInvite:auth!.canInvite(current),remembered:auth!.remembersDevice(current),screenId:current.screenId,profileId:current.profileId,profile:{profileId:current.profileId,name:current.profileName},email:current.email,contextVersion:currentContextVersion(),mode:accessMode});
     }
-    res.cookie('spot_session',session,{httpOnly:true,sameSite:'strict',path:'/',maxAge:24*60*60*1000});
-    res.json({csrf,profileId:currentProfileId(),profile:{profileId:currentProfileId(),name:currentProfileName()},screenId:localScreenId,contextVersion:currentContextVersion(),mode:accessMode});
+    const maxAge=24*60*60*1000;
+    const now=Date.now();
+    for(const [token,entry] of localSessions)if(entry.expires<=now)localSessions.delete(token);
+    let token=cookieValue(req,'spot_session')??'';
+    let local=localSessions.get(token);
+    if(!local){
+      if(localSessions.size>=256)localSessions.delete(localSessions.keys().next().value!);
+      token=randomBytes(32).toString('hex');
+      local={csrf:randomBytes(32).toString('hex'),screenId:randomUUID(),expires:now+maxAge};
+      localSessions.set(token,local);
+    }
+    res.cookie('spot_session',token,{httpOnly:true,sameSite:'strict',path:'/',maxAge:local.expires-now});
+    res.json({csrf:local.csrf,profileId:currentProfileId(),profile:{profileId:currentProfileId(),name:currentProfileName()},screenId:local.screenId,contextVersion:currentContextVersion(),mode:accessMode});
   });
   app.post('/api/logout',(req,res)=>{
     if(!remoteAccess)return res.json({ok:true,revoked:0});
     const current=currentAuthSession(req)!;
+    actionApproval.lockRobots(current.screenId);
     const revoked=auth!.logout(cookieValue(req,auth!.cookieName));
+    res.clearCookie(DEVICE_COOKIE_NAME,deviceOptions);
     res.clearCookie(auth!.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
     res.json({ok:true,revoked,userId:current.userId});
   });
   app.post('/api/logout-all',(req,res)=>{
     if(!remoteAccess)return res.json({ok:true,revoked:0});
     const current=currentAuthSession(req)!;
+    actionApproval.lockRobots();
     const revoked=auth!.logoutAll(current.userId);
+    res.clearCookie(DEVICE_COOKIE_NAME,deviceOptions);
     res.clearCookie(auth!.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
     res.json({ok:true,revoked});
   });
@@ -349,7 +381,7 @@ export function createApp({
     const remote=currentAuthSession(req);
     return remote
       ?{sessionId:remote.screenId,userId:remote.userId,profileId:remote.profileId,userName:remote.email}
-      :{sessionId:localScreenId,userId:'local-owner',profileId:currentProfileId(),userName:'local-owner'};
+      :{sessionId:localSessions.get(cookieValue(req,'spot_session')??'')!.screenId,userId:'local-owner',profileId:currentProfileId(),userName:'local-owner'};
   };
   const requestOrigin=(req:express.Request)=>{
     const header=typeof req.headers.origin==='string'?req.headers.origin:undefined;
@@ -396,7 +428,7 @@ export function createApp({
     for(const key of ['presetId','repeatPresetId','requestId']){
       if(typeof body[key]==='string')addId(body[key]);
     }
-    if(policyPath==='PUT /api/presets/capital'||policyPath==='DELETE /api/presets'){
+    if(policyPath==='/api/presets/capital'||(req.method==='DELETE'&&policyPath==='/api/presets')){
       const rawScope=typeof req.query.scope==='string'?req.query.scope:undefined;
       const scope=rawScope==='scheduled'||rawScope==='immediate'||rawScope==='repeat'?rawScope:undefined;
       const list=scope?presetsInGroup(store.presets(),scope):store.presets();
@@ -422,6 +454,8 @@ export function createApp({
       }
     }
     if(body.environment==='all')addEnv('real');
+    if(body.preset&&typeof body.preset==='object')addEnv((body.preset as Record<string,unknown>).environment);
+    if(policyPath==='/api/settings/binance/confirm')addEnv(credentialRotation.proposalEnvironment(body.proposalId));
     addEnv(body.environment);
     if(candidates.includes('real'))return 'real';
     return candidates[0];
@@ -437,12 +471,23 @@ export function createApp({
     }
     return result;
   };
+  const timedRobotActions=new Set([
+    'POST /api/presets','PUT /api/presets/:id','PATCH /api/presets/:id','POST /api/presets/:id/after-sale',
+    'POST /api/presets/:id/play','POST /api/presets/:id/stop','POST /api/presets/play-many',
+    'POST /api/activations','POST /api/activations/:id/cancel','POST /api/bots',
+    'POST /api/bots/:id/cancel','POST /api/bots/:id/reprotect',
+  ]);
   app.use('/api',async(req,res,next)=>{
     const method=req.method.toUpperCase();
     if(method==='GET'||method==='HEAD'||method==='OPTIONS')return next();
     const routePath=`${req.baseUrl}${req.path}`;
     const policy=routePolicy(method,routePath);
-    if(!policy||policy.access==='session'||policy.access==='control'||policy.access==='public')return next();
+    if(!policy)return res.status(404).json({code:'UNKNOWN_ACTION',error:'Acción no disponible.'});
+    if(policy.path.startsWith('/api/invitations')&&remoteAccess&&!auth!.canInvite(currentAuthSession(req)!)){
+      return res.status(403).json({code:'INVITATION_FORBIDDEN',error:'Solo el administrador puede gestionar invitaciones.'});
+    }
+    if(policy.path==='/api/emergency/pause')actionApproval.lockRobots();
+    if(policy.access==='session'||policy.access==='control'||policy.access==='public')return next();
     let environment=resolveActionEnvironment(req,policy.path)??runtime.environment;
     if(policy.access==='approval-real'&&environment!=='real')return next();
     const actor=currentActor(req);
@@ -460,9 +505,13 @@ export function createApp({
     const context=approvalContextFor(req,environment);
     const action=`${method} ${policy.path}`;
     const {approvalId,approvalResponse,...actionBody}=body;
-    const params=approvalRequestDigest(actionBody);
+    const timed=policy.access==='approval-real'&&timedRobotActions.has(action);
+    if(timed&&hasKeys&&approvalId===undefined&&approvalResponse===undefined&&actionApproval.robotUnlockUntil(context)){
+      return next();
+    }
     const snapshot={method,path:policy.path,environment};
     const collectedResources=collectActionPresets(req,policy.path,actionBody);
+    const params=approvalRequestDigest({target:routePath,query:req.query,body:actionBody,resources:collectedResources});
     const resources=collectedResources.slice(0,100).map((preset):Record<string,unknown>=>{
       const config=preset.config;
       return {
@@ -476,6 +525,7 @@ export function createApp({
       };
     });
     const warnings:string[]=[];
+    if(timed)warnings.push('También autorizarás la creación, edición, activación y detención de robots reales durante 1 hora en esta sesión. Puedes bloquearlas en Configuración.');
     if(policy.path==='/api/activations'||policy.path==='/api/presets/play-many'){
       if(resources.some(row=>row.environment==='real'&&row.loop&&row.unlimitedRepetition))warnings.push('Hay repetición sin límite de compras.');
       if(typeof actionBody.maxStartTime==='string')warnings.push(`Hora máxima de inicio: ${actionBody.maxStartTime} (Chile).`);
@@ -494,6 +544,11 @@ export function createApp({
         return res.status(428).json({code:'APPROVAL_REQUIRED',error:'Confirma esta acción con una llave de acceso.',approval});
       }
       const confirmation=await actionApproval.confirm(approvalId,approvalResponse,context,()=>undefined,{action,params,snapshot});
+      if(!confirmation.replayed){
+        if(remoteAccess&&!auth!.validateSession(cookieValue(req,auth!.cookieName)))return res.status(401).json({code:'AUTH_REQUIRED',error:'Sesión vencida.'});
+        if(timed)actionApproval.unlockRobots(context);
+        if(['/api/settings','/api/settings/binance/confirm','/api/trading-policy'].includes(policy.path))actionApproval.lockRobots();
+      }
       if(confirmation.replayed)return res.status(409).json({code:'APPROVAL_ALREADY_USED',error:'Esta confirmación ya fue utilizada. La acción no se repitió; consulta el recibo con el mismo ID.',receipt:confirmation.receipt,requestId:res.getHeader('X-Request-Id')});
     }catch(error){
       if(error instanceof ActionApprovalError)return res.status(error.status).json({code:error.code,error:error.message,requestId:res.getHeader('X-Request-Id')});
@@ -507,6 +562,10 @@ export function createApp({
   const invitationOwner=(req:express.Request,res:express.Response)=>{
     if(!remoteAccess||!auth){
       res.status(409).json({code:'INVITATIONS_UNAVAILABLE',error:'Las invitaciones requieren acceso con Google.'});
+      return undefined;
+    }
+    if(!auth.canInvite(currentAuthSession(req)!)){
+      res.status(403).json({code:'INVITATION_FORBIDDEN',error:'Solo el administrador puede gestionar invitaciones.'});
       return undefined;
     }
     const actor=currentActor(req);
@@ -585,9 +644,13 @@ export function createApp({
     const actor=currentActor(req);const origin=requestOrigin(req);
     return {sessionId:actor.sessionId,userId:actor.userId,profileId:actor.profileId,userName:actor.userName,origin,rpID:new URL(origin).hostname};
   };
+  app.post('/api/security/lock',(req,res)=>{
+    actionApproval.lockRobots(currentActor(req).sessionId);
+    res.json({ok:true});
+  });
   app.get('/api/security/passkeys',(req,res)=>{
     const owner={userId:currentActor(req).userId,profileId:currentActor(req).profileId};
-    res.json({passkeys:actionApproval.listPasskeys(owner),recoveryCodesRemaining:actionApproval.recoveryCodeCount(owner)});
+    res.json({robotUnlockUntil:actionApproval.robotUnlockUntil(approvalContextFor(req,'real')),passkeys:actionApproval.listPasskeys(owner),recoveryCodesRemaining:actionApproval.recoveryCodeCount(owner)});
   });
   app.post('/api/security/passkeys/options',async(req,res)=>{
     const body=z.object({label:z.string().trim().max(60).optional()}).strict().parse(req.body??{});
@@ -603,6 +666,7 @@ export function createApp({
     const result=actionApproval.revokePasskey(req.params.id,{userId:actor.userId,profileId:actor.profileId},{recoveryCode:body.recoveryCode});
     if(body.recoveryCode&&auth&&currentAuthSession(req)){
       auth.logoutAll(actor.userId);
+      res.clearCookie(DEVICE_COOKIE_NAME,deviceOptions);
       res.clearCookie(auth.cookieName,{httpOnly:true,secure:true,sameSite:'lax',path:'/'});
     }
     res.json(result);
@@ -691,7 +755,10 @@ export function createApp({
   app.get('/api/settings',(_req,res)=>res.json({...runtime.settings(),marketOpeningTime:marketOpeningTime(),stopProtectionProfiles:stopProfiles()}));
   if(telegram){
     app.get('/api/settings/telegram',(_req,res)=>res.json(telegram.settings()));
-    app.put('/api/settings/telegram',(req,res)=>res.json(telegram.save(telegramSettingsSchema.parse(req.body))));
+    app.put('/api/settings/telegram',(req,res)=>{
+      if(remoteAccess)return res.status(409).json({code:'TELEGRAM_PAIRING_REQUIRED',error:'Verifica el chat con el código de Telegram antes de activar las alertas.'});
+      res.json(telegram.save(telegramSettingsSchema.parse(req.body)));
+    });
     app.delete('/api/settings/telegram',(_req,res)=>res.json(telegram.remove()));
     app.post('/api/settings/telegram/test',async(req,res)=>res.json(await telegram.test(telegramTestSchema.parse(req.body??{}))));
     app.post('/api/settings/telegram/pair',async(req,res)=>res.json(await telegram.requestPairing(telegramTestSchema.parse(req.body??{}))));
@@ -805,7 +872,7 @@ export function createApp({
   }
   app.post('/api/settings/test',async(req,res)=>{const parsed=credentialSchema.safeParse(req.body);const stored=z.object({environment:externalEnvironmentSchema}).strict().safeParse(req.body);const c=parsed.success?parsed.data:stored.success?runtime.credentials(stored.data.environment):undefined;if(!c)throw new Error('Introduce API Key y API Secret válidos para ese entorno');res.json(await check(c));});
   app.post('/api/settings/binance/prepare',async(req,res)=>{const body=binanceChangeSchema.parse(req.body);if(operations.environmentBusy(body.environment))throw new ActivationOperationConflict('Hay una activación preparando esta cuenta.');res.json(await credentialRotation.prepare(body));});
-  app.post('/api/settings/binance/confirm',async(req,res)=>{const body=z.object({proposalId:z.uuid()}).passthrough().parse(req.body);res.json(await credentialRotation.confirm(body.proposalId,body));});
+  app.post('/api/settings/binance/confirm',async(req,res)=>{const body=z.object({proposalId:z.uuid()}).passthrough().parse(req.body);res.json(await credentialRotation.confirm(body.proposalId,body,undefined,res.locals.actionApproved===true));});
   app.post('/api/settings/binance/cancel',(req,res)=>{const body=z.object({proposalId:z.uuid()}).strict().parse(req.body);res.json(credentialRotation.cancel(body.proposalId));});
   app.put('/api/settings',async(req,res)=>{
     const parsed=credentialSchema.safeParse(req.body);

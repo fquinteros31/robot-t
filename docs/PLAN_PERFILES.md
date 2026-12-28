@@ -1,8 +1,8 @@
 # Plan de perfiles y acceso seguro desde el VPS
 
-27 de diciembre de 2026 · Propuesta de diseño · Sin implementar
+27 de diciembre de 2026 · Diseño, implementación y validación
 
-**Primera versión acordada.** Solo el propietario puede entrar desde cualquier lugar, consultar, operar y configurar. Las acciones sensibles requieren verificación adicional. Las invitaciones quedan para una versión posterior.
+**Perfiles individuales.** El administrador invita desde Configuración → Invitaciones. El enlace de uso único vence en 24 horas. El perfil aceptado permanece sin fecha de caducidad y permite operar con robots, historial, llaves y conexiones propias. Solo el perfil principal gestiona invitaciones. La validación local con simuladores no acredita la preparación del VPS para operar con dinero real.
 
 **Recomendación.** Empezar en el PC con un perfil «Personal» y vincular su historial a la cuenta de Binance mientras la clave actual aún funcione. Después incorporar Google para entrar y una llave de acceso (*passkey*) para confirmar cambios sensibles. Publicar el VPS solo al terminar las pruebas de acceso, recuperación y ejecución.
 
@@ -27,11 +27,11 @@
 | Situación | Experiencia propuesta |
 |---|---|
 | Abres el panel desde el teléfono | Inicias sesión con la cuenta Google autorizada. Ves «Personal», el entorno y el estado de la conexión. Puedes consultar saldos, historial y robots. |
-| Das Play en Real | Revisas cuenta enmascarada, moneda, capital, horario, repetición y protección. Confirmas con la huella, el rostro, el PIN del dispositivo o una llave de seguridad. |
+| Das Play en Real | Revisa importe, horario, repetición y protección. La primera operación habitual pide una llave de acceso y habilita esas operaciones durante una hora fija en la sesión. |
 | Cierras el navegador | Los robots ya autorizados siguen trabajando en el servidor. Las alertas llegan al Telegram del perfil. |
 | Pierdes una API Key | En Configuración → Binance eliges «Reemplazar clave». La aplicación verifica la cuenta antes de sustituir nada. |
 | Inicias la aplicación en tu PC de confianza | Puedes elegir acceso local sin Google. Una vez que el VPS opere en Real, entrarás al VPS también desde tu PC para gestionar esa cuenta. |
-| Invitas a alguien más adelante | Recibe su propio perfil vacío, con su Binance y Telegram. Compartir tu cuenta requeriría una decisión y permisos distintos. |
+| Invitas a otra persona | Abre el enlace una vez con la cuenta Google indicada. En las visitas siguientes usa «Continuar con Google» con la misma identidad. No necesita nuevas invitaciones. |
 
 ## Qué hay hoy y qué falta
 
@@ -98,20 +98,24 @@ Definir el modo en el arranque y en la instalación. Nunca deducirlo de una IP, 
 
 **Inicio y cierre de sesión.** Usar una biblioteca de [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect) con flujo de código, PKCE S256, `state` y `nonce`. Validar firma, emisor, audiencia, vencimiento y vínculo al propietario en el servidor. Pedir solo identidad y correo. No guardar tokens de Google de larga duración. [Validación de Google](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) y [guía OAuth de OWASP](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html).
 
-Cada dispositivo tendrá una sesión revocable en el servidor con cookie opaca `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, ruta raíz y CSRF propio. Propuesta inicial de 30 minutos sin interacción y 12 horas de duración máxima. El sondeo del panel no prolonga la sesión. Permitir «Cerrar todas las sesiones». En remoto, `/api/session` solo consulta una sesión válida. Ante vencimiento, limpiar datos de pantalla y almacenamiento del perfil, volver al login y consultar recibos antes de repetir acciones. [Gestión de sesiones de OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
+Cada dispositivo tiene su propio identificador de sesión, cookie opaca `__Host-` con `Secure`, `HttpOnly`, `SameSite=Lax`, ruta raíz y CSRF propio. Sin «Mantener mi sesión», la sesión remota vence tras 30 minutos de inactividad o 12 horas de duración. El sondeo no cuenta como interacción.
+
+**Dispositivo de confianza.** Al marcar la casilla antes de iniciar sesión o usar el enlace de Configuración y volver a autenticarse con Google, la sesión dura hasta 12 horas. Al expirar, `GET /api/session` puede renovarla con una segunda cookie `HttpOnly`, `Secure`, `SameSite=Strict`. El servidor guarda su hash, comprueba la membresía, invalida el valor anterior y cambia sesión, CSRF y token de dispositivo. Se puede renovar indefinidamente con uso, hasta 180 días entre renovaciones. Cada renovación comienza con las operaciones bloqueadas. Las escrituras remotas pendientes requieren una acción del usuario. Cerrar sesión olvida ese dispositivo y «Cerrar todas las sesiones» los revoca todos. Usar esta opción solo en equipos privados. [Gestión de sesiones de OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
 
 ### Cuándo confirmar con la passkey
 
 | Acción | Autorización propuesta |
 |---|---|
-| Consultar datos propios, simular o editar un borrador sin efecto operativo | Sesión autorizada. |
-| Activar Real ahora, por horario, por lote, en bucle o después de una venta | Passkey para el plan completo. Mostrar importes, repeticiones, límites y plazo. Destacar cualquier repetición sin límite. |
-| Cambiar capital o condiciones activas, cancelar órdenes, modificar protecciones, retirar seguimiento o reanudar | Nueva confirmación de la acción concreta. |
+| Consultar datos propios, simular y trabajar con robots de prueba | Sesión autorizada. |
+| Crear, editar, activar, detener y volver a proteger robots reales | La primera aprobación abre una ventana fija de 60 minutos, sin prórroga por actividad. Mantener la confirmación del plan de ejecución, sus límites, importes y condiciones. |
+| Cambiar capital en masa, importar, borrar, modificar tramos o stops manuales, retirar seguimiento, modificar límites, gestionar invitaciones o reanudar tras una pausa | Verificación independiente en cada acción. |
 | Probar, guardar o retirar conexiones, cambiar el chat, enviar pruebas, borrar historial o cambiar seguridad | Passkey. Para cambiar el destino de Telegram, validar el chat con un código de prueba sin datos financieros antes de enviar alertas. |
 | Bloquear nuevas entradas de emergencia | Permitir con sesión válida y CSRF. Mantener salidas y protecciones. Mostrar las órdenes ya enviadas que aún pueden ejecutarse. Reanudar requiere passkey. |
 | Ejecución automática ya aprobada | El motor respeta la autorización persistida y sus límites. No pide confirmación en cada ciclo ni depende de que el teléfono esté conectado. |
 
-Ampliar las propuestas de activación existentes. El servidor vincula cada desafío de un solo uso a sesión, usuario, perfil, cuenta, versión de clave, acción y parámetros exactos. Caduca en dos minutos. Verificar origen, dominio, firma y verificación de usuario con una biblioteca WebAuthn. Cualquier cambio invalida la propuesta. Consumirla junto con el recibo idempotente. Aplicar la misma regla a rutas individuales, antiguas y masivas. [Autorización de transacciones](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html) y [seguridad de passkeys](https://cheatsheetseries.owasp.org/cheatsheets/Passkey_Security_Cheat_Sheet.html).
+El permiso temporal solo existe en memoria. Está ligado a sesión, usuario, perfil, cuenta, versión de credencial, entorno, origen y dominio. «Bloquear ahora» en Configuración → Llaves de acceso cierra el permiso de esta sesión. También se pierde al cerrar o renovar sesión, reiniciar, pausar entradas, revocar la llave o cambiar la conexión. Bloquear el permiso no detiene los robots activos. Un tercero con acceso a la sesión desbloqueada podría operar durante ese plazo.
+
+Los desafíos WebAuthn se consumen una sola vez y se vinculan a la acción, recurso y parámetros concretos. La autorización temporal se aplica solo a las rutas enumeradas en `timedRobotActions` de `server/app.ts`. [Autorización de transacciones](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html) y [seguridad de passkeys](https://cheatsheetseries.owasp.org/cheatsheets/Passkey_Security_Cheat_Sheet.html).
 
 **Recuperación del acceso.** Registrar una segunda llave independiente y guardar códigos de recuperación de un uso fuera del VPS. Conservar solo verificadores en el servidor. Recuperar con la segunda llave o mediante un procedimiento privado con código y control de la consola. Revocar sesiones, avisar al propietario y exigir una nueva llave antes de operar. Google o Telegram por sí solos no deben permitir sustituir la passkey.
 
@@ -139,7 +143,7 @@ Cada ficha se puede desarrollar y revisar por separado. Las primeras tres entreg
 | [x] | P05 | Passkeys, confirmaciones, pausa de emergencia y recuperación | Caducidad, cambio de importe, otro perfil, otro dispositivo o doble envío invalidan la confirmación. Probar lote, bucle y espera tras venta. Cerrar sesión conserva la protección. Pausar impide nuevas entradas incluso en cola y tras reiniciar. |
 | [x] | P06 | Motor privado, permisos, cifrado, límites, auditoría y respaldos | El proceso web carece de acceso directo a las claves persistidas. Rechazar claves con retiros o sin restricción IP en Real del VPS. Restaurar también Telegram. Simular una instalación con solo Telegram y clave maestra ausente, copia manipulada y clave incorrecta. |
 | [x] | P07 | Ensayo de traslado y puesta en servicio para el propietario | Verificar el recorrido completo desde móvil y PC, con HTTPS y sin datos reales en el ensayo. Validar migración, reversión y un único motor habilitado. Solo entonces preparar el cambio real de instalación. |
-| [x] | P08 | Invitaciones privadas posteriores | Invitación de un uso, caducidad y revocación. Perfil vacío, recursos aislados y límites compartidos por IP. Impedir asignar la misma cuenta operativa a dos perfiles. Sin acceso implícito a fondos o datos de otros. |
+| [x] | P08 | Invitaciones privadas | Invitación de un uso, caducidad y revocación. Perfil vacío, recursos aislados y límites compartidos por IP. Impedir asignar la misma cuenta operativa a dos perfiles. Sin acceso implícito a fondos o datos de otros. |
 
 **Pruebas de desarrollo.** Partir de [local-api](../tests/helpers/local-api.ts), SQLite en memoria o directorios temporales, relojes controlados y sustitutos de Binance, Telegram, Google y WebAuthn. Ampliar [atribución](../tests/profile-attribution.test.ts), [credenciales](../tests/runtime-credentials.test.ts), [permisos Spot](../tests/spot-access.test.ts), [API](../tests/api-integration.test.ts), [Telegram](../tests/telegram-alerts.test.ts), [recuperación de órdenes](../tests/order-recovery.test.ts) y [restauración](../tests/backup-restore.test.ts). Verificar que tokens y credenciales ficticios no aparecen en respuestas, archivos exportados ni logs. Sin claves, mensajes u órdenes reales en estas pruebas.
 
@@ -351,9 +355,9 @@ node --import tsx --test tests/worker-access.test.ts tests/vault-profiles.test.t
 2. Automatizar con proveedores simulados los cinco pasos de traslado de la sección 5. Verificar que el destino rechaza una copia alterada, una cuenta diferente, una versión futura y un origen aún operativo. Registrar recuentos y resultados sin secretos. Ensayar tanto el retorno antes de operar como el retorno después de una orden simulada.
 3. Probar inicio, consulta y operación autorizada en móvil y escritorio. Confirmar que los trabajos siguen protegidos con sesión vencida. Ejecutar `npm run qa:full` y `node --import tsx --test tests/profile-transfer.test.ts`. Cerrar el ensayo con un informe. El traslado efectivo y la activación Real son actuaciones posteriores separadas.
 
-### P08 · Invitaciones futuras
+### P08 · Invitaciones privadas
 
-1. Solo después de P07, con encargo expreso, añadir invitaciones generadas por propietario con passkey, caducidad, uso único y destinatario verificado. Vincular la identidad Google al aceptar. Revocar la invitación debe invalidar cualquier aceptación pendiente.
+1. El enlace requiere passkey del administrador para crearlo. Solo se acepta con la identidad Google del correo destinatario verificado. Revocar un enlace pendiente impide aceptarlo. Al arrancar el servicio se abren los perfiles con membresía activa, incluso si sus dueños no han vuelto a iniciar sesión.
 2. Crear perfil, base, proceso, secretos y directorios nuevos. Aplicar unicidad de cuenta verificada por entorno entre perfiles en el registro central, sin exponer UIDs. Coordinar en un único presupuesto las solicitudes que comparten IP de salida. Probar revocación de sesiones sin abandonar posiciones abiertas.
 3. Ejecutar `node --import tsx --test tests/invitations.test.ts tests/profile-isolation.test.ts tests/binance-coordination.test.ts` y `npm run qa:full`. Repetir la matriz A/B de P03 con procesos simultáneos y el mismo ID de operación en ambas bases.
 

@@ -1,3 +1,4 @@
+import { diagnostics } from './diagnostics';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthService } from './auth';
 import type { AccessMode } from './access-mode';
@@ -23,7 +24,7 @@ export interface ProfileHostOptions {
 /**
  * Routes each authenticated session to its own isolated profile context.
  * Unauthenticated and primary-profile requests keep using the initial context;
- * a profile is provisioned lazily only after a valid session selects it.
+ * existing profiles also start independently of browser logins.
  */
 export class ProfileHost {
   private readonly contexts = new Map<string, ProfileContext>();
@@ -40,6 +41,15 @@ export class ProfileHost {
   async start(): Promise<ProfileContext> {
     const primary = await this.options.createPrimary();
     this.contexts.set(this.options.primaryProfileId, primary);
+    if (this.options.accessMode !== 'local' && this.options.auth) {
+      for (const profile of this.options.auth.activeProfiles()) {
+        if (profile.profileId === this.options.primaryProfileId) continue;
+        try { await this.contextFor(profile.profileId); }
+        catch (error) {
+          diagnostics.log('error', 'PROFILE_START_FAILED', { profileId: profile.profileId }, error);
+        }
+      }
+    }
     return primary;
   }
 
@@ -92,6 +102,7 @@ export class ProfileHost {
   }
 
   async stop(): Promise<void> {
+    await Promise.allSettled(this.pending.values());
     const contexts = [...this.contexts.values()];
     const results = await Promise.allSettled(contexts.map(context => context.stop()));
     const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');

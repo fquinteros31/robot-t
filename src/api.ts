@@ -14,6 +14,8 @@ export interface ClientSessionState {
   profileId?:string;
   profileName?:string;
   email?:string;
+  remembered?:boolean;
+  canInvite?:boolean;
 }
 let clientSession:ClientSessionState={status:'unknown'};
 const sessionListeners=new Set<(state:ClientSessionState)=>void>();
@@ -74,7 +76,7 @@ async function responseData<T>(response:Response,method:string):Promise<T & {err
 }
 async function session(){
   sessionPromise??=fetch('/api/session',{credentials:'same-origin',signal:AbortSignal.timeout(20_000)}).then(async r=>{
-    let data:{csrf?:string;profileId?:string;contextVersion?:string;mode?:ClientAccessMode;screenId?:string;email?:string;profile?:{name?:string};code?:string;error?:string}|undefined;
+    let data:{csrf?:string;profileId?:string;contextVersion?:string;mode?:ClientAccessMode;screenId?:string;email?:string;remembered?:boolean;canInvite?:boolean;profile?:{name?:string};code?:string;error?:string}|undefined;
     try{data=await responseData<typeof data>(r,'GET');}
     catch(error){
       if(r.status===401){publishSession({status:'unauthenticated',mode:clientSession.mode});}
@@ -93,7 +95,7 @@ async function session(){
     updateProfileScope(data.profileId);
     setProfileContextVersion(data.contextVersion);
     token=data.csrf;sessionVersion++;
-    publishSession({status:'authenticated',mode:data.mode??'local',csrf:data.csrf,screenId:data.screenId,profileId:data.profileId,profileName:data.profile?.name,email:data.email});
+    publishSession({status:'authenticated',mode:data.mode??'local',csrf:data.csrf,screenId:data.screenId,profileId:data.profileId,profileName:data.profile?.name,email:data.email,remembered:data.remembered,canInvite:data.canInvite});
     diagnosticsSession(token);
   }).finally(()=>{sessionPromise=undefined;});
   return sessionPromise;
@@ -123,17 +125,31 @@ function describeApprovalSummary(summary:unknown):string|undefined{
     for(const warning of value.warnings)if(typeof warning==='string'&&warning.trim())lines.push(`Aviso: ${warning}`);
   }
   if(value.details&&typeof value.details==='object'&&!Array.isArray(value.details)){
-    const skipped=new Set(['ids','presets','expected','confirmedReal']);
+    const skipped=new Set(['ids','presets','expected','confirmedReal','operationId','proposalId','registrationId','pairingId','revision','id']);
+    const labels:Record<string,string>={
+      email:'Correo',profileName:'Perfil',count:'Cantidad',label:'Nombre',stepPercent:'Paso del P/L (%)',intent:'Cambio',
+      capital:'Capital',sortOrder:'Orden',maxOrderUsdt:'Máximo por orden (USDT)',maxExposureUsdt:'Exposición máxima (USDT)',
+      symbol:'Moneda',scheduledLocal:'Inicio en Chile',loop:'Repetición',loopMaxBuys:'Máximo de compras',
+      entryTrailingPercent:'Trailing de entrada (%)',sellPercent:'Venta (%)',exitPercent:'Salida (%)',
+      environment:'Entorno',config:'Configuración',preset:'Robot',maxStartTime:'Hora límite',retryNow:'Reintentar ahora',
+    };
     const parts:string[]=[];
+    const details=value.details as Record<string,unknown>;
+    const preset=details.preset&&typeof details.preset==='object'?details.preset as Record<string,unknown>:details;
+    const config=preset.config&&typeof preset.config==='object'?preset.config as Record<string,unknown>:undefined;
+    if(config&&typeof config.symbol==='string'){
+      lines.push('Robot · '+config.symbol+' · '+String(config.capital)+(config.capitalMode==='amount'?' USDT':' %'));
+      if(config.loop)lines.push(config.loopMaxBuys?'Máximo de compras · '+String(config.loopMaxBuys):'Repetición sin límite de compras');
+    }
     try{
-      for(const [key,item] of Object.entries(value.details as Record<string,unknown>)){
-        if(skipped.has(key)||item===undefined||item===null)continue;
+      for(const [key,item] of Object.entries(details)){
+        if(skipped.has(key)||item===undefined||item===null||item==='••••'||key==='environment'&&item===value.environment)continue;
         const text=typeof item==='string'?item:typeof item==='number'||typeof item==='boolean'?String(item):Array.isArray(item)?`${item.length} elementos`:(()=>{try{return JSON.stringify(item);}catch{return '…';}})();
-        parts.push(`${key}: ${text.length>180?text.slice(0,180)+'…':text}`);
+        parts.push((labels[key]??key)+' · '+(text.length>180?text.slice(0,180)+'…':text));
         if(parts.length>=14){parts.push('…');break;}
       }
     }catch{/* Ignore malformed optional details. */}
-    if(parts.length)lines.push('Datos: '+parts.join(' · '));
+    if(parts.length)lines.push(...parts);
   }
   if(!lines.length)return undefined;
   lines.push('La acción no se ejecutará hasta confirmar con tu llave de acceso.');
@@ -180,14 +196,15 @@ export async function api<T>(path:string,body?:unknown,method=body===undefined?'
         }
       }
       const remote=clientSession.mode==='local-google'||clientSession.mode==='vps';
-      // Renew and retry LOCAL sessions only on explicit LOCAL_SESSION_EXPIRED. Remote
-      // access never renews silently and returns to the login screen on 401.
-      const shouldRenewSession=!remote&&(method==='GET'
+      // A remembered device may refresh a read. Never automatically resubmit a remote mutation.
+      const renewRead=remote&&clientSession.remembered&&method==='GET'&&r.status===401&&data?.code==='AUTH_REQUIRED';
+      const shouldRenewSession=renewRead||!remote&&(method==='GET'
         ?(r.status===401||r.status===403&&data?.code==='LOCAL_SESSION_EXPIRED')
         :((r.status===401||r.status===403)&&data?.code==='LOCAL_SESSION_EXPIRED'));
       if(shouldRenewSession){
-        reportDiagnostic('LOCAL_SESSION_RENEWAL',{path,method,status,requestId});
+        if(!remote)reportDiagnostic('LOCAL_SESSION_RENEWAL',{path,method,status,requestId});
         if(sessionVersion===sentVersion)await session();
+        if(currentProfileEpoch()!==sentEpoch)throw new DOMException('Cambió el perfil.','AbortError');
         if(signal?.aborted)throw aborted(signal);
         r=await send();requestId=r.headers.get('X-Request-Id')??undefined;status=r.status;
         if(signal?.aborted)throw aborted(signal);
@@ -195,7 +212,11 @@ export async function api<T>(path:string,body?:unknown,method=body===undefined?'
         data=await responseData<T>(r,method);
       }
       if(!r.ok){
-        if(remote&&r.status===401){
+        if(remote&&r.status===401&&sessionVersion===sentVersion){
+          if(clientSession.remembered&&method!=='GET'){
+            await session();
+            throw new Error('Se renovó tu sesión. Revisa los datos y vuelve a confirmar la acción.');
+          }
           markClientLoggedOut();
         }
         const err=new Error(typeof data?.error==='string'?data.error:`No se pudo completar la solicitud (HTTP ${r.status})`) as Error & {code?:string;requestId?:string;status?:number};

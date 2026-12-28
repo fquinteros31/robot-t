@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { migrateProfileIdentity } from '../server/profile-identity';
 import { Store } from '../server/store';
 import { ActionApproval, ActionApprovalError, type ApprovalContext, type WebAuthnAdapter } from '../server/action-approval';
 import { ROUTE_POLICIES, routePolicy } from '../server/route-policy';
@@ -110,11 +111,12 @@ test('route inventory covers every method and route in server/app.ts',async()=>{
 });
 
 test('the server resolves Real from stored preset resources even inside mixed batches',async()=>{
+  let clock=Date.now();
   let realPresetId='';
   let demoPresetId='';
   const webauthn=new FakeWebAuthn();
   const api=await localApi({
-    real:true,webauthn,
+    real:true,webauthn,approvalNow:()=>clock,
     prepareStore:store=>{
       const now=new Date().toISOString();
       const config:BotConfig={symbol:'BTCUSDT',capitalMode:'amount',capital:250,reservePercent:0,entryTrailingPercent:1,activationMode:'none',activationValue:0,exitMode:'trailing',exitPercent:1,sellPercent:100,partialConfirmed:false};
@@ -146,6 +148,64 @@ test('the server resolves Real from stored preset resources even inside mixed ba
     assert.equal(batch.body.approval.summary.resourcesTotal,2);
     assert.deepEqual(batch.body.approval.summary.resources.map((row:{id:string})=>row.id).sort(),[demoPresetId,realPresetId].sort());
     assert.ok(batch.body.approval.summary.warnings.some((warning:string)=>/sin límite de compras/i.test(warning)));
+
+    const stop='/presets/'+realPresetId+'/stop';
+    const sign=(challenge:typeof single)=>({
+      approvalId:challenge.body.approval.approvalId,
+      approvalResponse:authenticationResponse(challenge.body.approval.options,'cred-resource'),
+    });
+    assert.equal((await api.call(stop,'POST',sign(single),auth)).status,200);
+    assert.equal((await api.call(stop,'POST',sign(single),auth)).status,409);
+    const until=clock+3_600_000;
+    assert.equal((await api.call('/security/passkeys','GET',undefined,auth)).body.robotUnlockUntil,until);
+    const other=await api.call('/session');
+    assert.equal((await api.call(stop,'POST',{},{cookie:other.cookie!,'x-csrf-token':other.body.csrf})).status,428);
+    const arm=()=>api.store.updatePresetState(realPresetId,current=>({...current,loopEnabled:true}),'TEST_ROBOT_ACTIVE');
+    arm();
+    clock=until-1;
+    assert.equal((await api.call(stop,'POST',{},auth)).status,200);
+    assert.equal((await api.call('/settings/telegram','DELETE',{},auth)).status,428);
+    assert.equal((await api.call('/trading-policy','PUT',{},auth)).status,428);
+    arm();
+    clock=until;
+    const expired=await api.call(stop,'POST',{},auth);
+    assert.equal(expired.status,428);
+    assert.equal((await api.call(stop,'POST',sign(expired),auth)).status,200);
+    assert.equal((await api.call('/security/lock','POST',{},auth)).status,200);
+    assert.equal((await api.call(stop,'POST',{},auth)).status,428);
+  }finally{await api.close();}
+});
+
+test('credential confirmation requires a verified server assertion and preserves the account on reconnect',async()=>{
+  const api=await localApi({
+    webauthn:new FakeWebAuthn(),
+    prepareStore:store=>{migrateProfileIdentity(store);},
+    wrapGateway:gateway=>({...gateway,account:async()=>({...await gateway.account(),uid:'1254607',canTrade:true,accountType:'SPOT',permissions:['SPOT']})}),
+  });
+  try{
+    const session=await api.call('/session');
+    const auth={cookie:session.cookie!,'x-csrf-token':session.body.csrf};
+    const options=await api.call('/security/passkeys/options','POST',{},auth);
+    const registered=await api.call('/security/passkeys','POST',{registrationId:options.body.registrationId,response:registrationResponse(options.body.options,'cred-rotate')},auth);
+    assert.equal(registered.status,200);
+    const confirmed=async(path:string,body:object,method='POST')=>{
+      const challenge=await api.call(path,method,body,auth);
+      assert.equal(challenge.status,428);
+      const {approvalId,options}=challenge.body.approval;
+      const result=await api.call(path,method,{...body,approvalId,approvalResponse:authenticationResponse(options,'cred-rotate')},auth);
+      assert.equal(result.status,200,result.body.error);
+      return result.body;
+    };
+    const keys={environment:'real',apiKey:'HttpInitialKey00001',apiSecret:'HttpSecret00000001'};
+    await confirmed('/settings',keys,'PUT');
+    await confirmed('/settings',{environment:'real'},'DELETE');
+    const settings=await api.call('/settings','GET',undefined,auth);
+    assert.ok(settings.body.connections.find((c:{environment:string})=>c.environment==='real').linked);
+    const pending=await confirmed('/settings/binance/prepare',{...keys,apiKey:'HttpReplaceKey00001',intent:'recover'});
+    const spoof=await api.call('/settings/binance/confirm','POST',{proposalId:pending.proposalId,actionApproved:true},auth);
+    assert.equal(spoof.status,428);
+    const result=await confirmed('/settings/binance/confirm',{proposalId:pending.proposalId});
+    assert.equal(result.status,'applied');
   }finally{await api.close();}
 });
 
