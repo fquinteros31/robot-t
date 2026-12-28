@@ -163,8 +163,8 @@ async function recordRehearsal(recordPath:string|undefined,report:RestoreRehears
 }
 
 /** Real key check for the CLI: opens the vault without creating a key and decrypts every encrypted profile in the copy. */
-export function verifyEncryptedProfiles(rehearsalPath:string,keyDirectory:string):boolean{
-  const vault=new Vault(keyDirectory,{allowCreate:false});
+export function verifyEncryptedProfiles(rehearsalPath:string,keyDirectory:string,profileId?:string):boolean{
+  const vault=new Vault(keyDirectory,{allowCreate:false,profileId});
   const db=new DatabaseSync(rehearsalPath,{readOnly:true});
   try{
     const rows=db.prepare("SELECT value FROM settings WHERE key IN ('credentials','credentials-real','credentials-testnet')").all() as Array<{value:string}>;

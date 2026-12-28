@@ -24,6 +24,7 @@ import { sessionWindow, type Gateway } from './binance';
 import { Demo } from './demo';
 import type { Runtime } from './runtime';
 import { checkSpotAccess } from './spot-access';
+import { vpsInfo } from './vps';
 import { presetIdentity, newestRunFirst } from '../shared/robot-kind';
 import { withoutInactiveRise } from '../shared/config-dependencies';
 import { configSchema, D } from './rules';
@@ -246,18 +247,22 @@ export function createApp({
     return false;
   };
   let requests=0,readRequests=0,telemetryRequests=0,stopRequests=0,windowStart=Date.now();
-  app.use('/api',(req,res,next)=>{
-    if(!hosts.has(req.headers.host??''))return res.status(403).json({code:'INVALID_HOST',error:'Host no autorizado',requestId:res.getHeader('X-Request-Id')});
-    if(req.headers.origin&&!origins.has(req.headers.origin))return res.status(403).json({code:'INVALID_ORIGIN',error:'Origen no autorizado',requestId:res.getHeader('X-Request-Id')});
+  const profileRateLimit=(req:express.Request,res:express.Response)=>{
     if(Date.now()-windowStart>60_000){requests=0;readRequests=0;telemetryRequests=0;stopRequests=0;windowStart=Date.now();}
     const isTelemetry=req.method==='POST'&&req.path==='/diagnostics/client';
-    const isSafety=req.method==='POST'&&(/^\/bots\/[^/]+\/cancel$/.test(req.path)||/^\/presets\/[^/]+\/stop$/.test(req.path)||/^\/activations\/[^/]+\/cancel$/.test(req.path));
+    const isSafety=req.method==='POST'&&(req.path==='/emergency/pause'||/^\/bots\/[^/]+\/cancel$/.test(req.path)||/^\/presets\/[^/]+\/stop$/.test(req.path)||/^\/activations\/[^/]+\/cancel$/.test(req.path));
     if(isTelemetry){if(++telemetryRequests>60)return res.status(429).json({code:'RATE_LIMIT_TELEMETRY',error:'Demasiados eventos de diagnóstico; espera un minuto',requestId:res.getHeader('X-Request-Id')});}
     else if(isSafety){if(++stopRequests>300)return res.status(429).json({code:'RATE_LIMIT_SAFETY',error:'Demasiadas solicitudes de detención; espera unos segundos',requestId:res.getHeader('X-Request-Id')});}
     else if(req.method==='GET'?++readRequests>1200:++requests>180)return res.status(429).json({code:'RATE_LIMIT_EXCEEDED',error:'Demasiadas solicitudes; espera un minuto',requestId:res.getHeader('X-Request-Id')});
+  };
+  app.use('/api',(req,res,next)=>{
+    if(!hosts.has(req.headers.host??''))return res.status(403).json({code:'INVALID_HOST',error:'Host no autorizado',requestId:res.getHeader('X-Request-Id')});
+    if(req.headers.origin&&!origins.has(req.headers.origin))return res.status(403).json({code:'INVALID_ORIGIN',error:'Origen no autorizado',requestId:res.getHeader('X-Request-Id')});
     res.setHeader('Cache-Control','no-store');
+    if(!remoteAccess&&profileRateLimit(req,res))return;
     const isControlRoute=req.method==='POST'&&(req.path==='/service/drain'||req.path==='/service/resume'||req.path==='/service/shutdown');
     if(isControlRoute){
+      if(accessMode==='vps')return res.sendStatus(404);
       if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
       const token=typeof req.headers['x-spot-control-token']==='string'?req.headers['x-spot-control-token']:undefined;
       if(!lifecycle.verifyToken(token)){
@@ -289,6 +294,7 @@ export function createApp({
         return res.status(403).json({code:'INVALID_CSRF',error:'Token CSRF inválido. Recarga la página antes de repetir la acción.',requestId:res.getHeader('X-Request-Id')});
       }
       if(contextRejected(req,res))return;
+      if(profileRateLimit(req,res))return;
       if(mutating&&!auth!.touchSession(current.tokenHash)){
         return res.status(401).json({code:'SESSION_EXPIRED',error:'La sesión venció. Vuelve a iniciar sesión con Google.',requestId:res.getHeader('X-Request-Id')});
       }
@@ -752,7 +758,7 @@ export function createApp({
     const metrics=Object.fromEntries(snapshot.rows.filter(row=>row.status==='TRADING').map(row=>{const metric=bstocksReader.stats(row.symbol,days,opening,from,to);return [row.symbol,{...metric,...bstocksReader.history(row.symbol,metric.price)}];}));
     res.json({...snapshot,metrics,paused:!backgroundGate.allowed(),opening});
   });
-  app.get('/api/settings',(_req,res)=>res.json({...runtime.settings(),marketOpeningTime:marketOpeningTime(),stopProtectionProfiles:stopProfiles()}));
+  app.get('/api/settings',(_req,res)=>res.json({...runtime.settings(),vps:vpsInfo(store),marketOpeningTime:marketOpeningTime(),stopProtectionProfiles:stopProfiles()}));
   if(telegram){
     app.get('/api/settings/telegram',(_req,res)=>res.json(telegram.settings()));
     app.put('/api/settings/telegram',(req,res)=>{
@@ -1246,6 +1252,8 @@ export function createApp({
       capital:z.number().finite().positive().max(1_000_000_000).optional(),
     }).strict().refine(v=>v.sortOrder!==undefined||v.capital!==undefined,'Indica número o monto a actualizar').parse(req.body);
     const saved=await patchPresetQuickAtomic(store,id,body,{assertAvailable:assertPresetAvailable,validateMarkets:validatePresets});
+    activationQueue.updatePresetSnapshot(saved);
+    if(saved.afterSale)store.updatePresetState(id,current=>current.afterSale?{...current,afterSale:{...current.afterSale,config:{...structuredClone(saved.config),scheduledLocal:undefined}}}:current,'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED');
     res.json(saved);
   });
   app.post('/api/presets',async(req,res)=>{const body=z.object({id:z.uuid(),preset:presetSchema}).strict().parse(req.body);const {revision:_revision,...rest}=body.preset;const normalized={...rest,config:storedConfig(rest.config)};const identity=presetIdentity(normalized.config);if(store.presets().some(p=>p.id===body.id||presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);const now=new Date().toISOString();const preset:RobotPreset={id:body.id,identity,revision:0,...normalized,createdAt:now,updatedAt:now};afterSaleStarts.validateSelection(preset);const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);const saved=store.createPreset(preset);res.status(201).json({...saved,validationDeferred:deferred.length>0});});
@@ -1295,6 +1303,7 @@ export function createApp({
     }
     if(waitingActivationId&&activationQueue.list().some(job=>job.id===waitingActivationId))throw new Error('La venta ya activó la repetición. Revisa la activación en la cola.');
     const saved=savePresetConfiguration(store,preset,waitingActivationId?'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED':undefined,waitingActivationId,{expectedRevision,hasAfterSalePositionId,hasAfterSaleExternal});
+    activationQueue.updatePresetSnapshot(saved);
     res.json({...saved,validationDeferred:deferred.length>0});
   });
   app.delete('/api/presets/:id',async(req,res)=>{const id=z.uuid().parse(req.params.id);assertPresetAvailable(id);if(activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de eliminar este robot');if(store.preset(id).afterSale||store.preset(id).loopEnabled||store.liveBots().some(b=>b.presetId===id&&blocksPresetDeletion(b)))throw new Error('Detén la ejecución antes de eliminar esta configuración');store.deletePreset(id);res.json({ok:true});});

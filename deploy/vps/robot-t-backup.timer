@@ -1,0 +1,10 @@
+[Unit]
+Description=Copia diaria de robot-t
+
+[Timer]
+OnCalendar=*-*-* 03:20:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

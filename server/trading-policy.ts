@@ -32,7 +32,25 @@ export function defaultTradingPolicy():TradingPolicy {
   return {version:1,maxOrderUsdt:DEFAULT_MAX_ORDER_USDT,maxExposureUsdt:DEFAULT_MAX_EXPOSURE_USDT,updatedAt:new Date(0).toISOString()};
 }
 
+type Limits=Pick<TradingPolicy,'maxOrderUsdt'|'maxExposureUsdt'>;
+const installationLimits=new WeakMap<object,Limits>();
+
+export function applyInstallationLimits(store:Store,limits:Limits){
+  if(!validLimit(limits.maxOrderUsdt)||!validLimit(limits.maxExposureUsdt)||limits.maxOrderUsdt>limits.maxExposureUsdt){
+    throw new TradingPolicyError('INVALID_POLICY','Topes de instalación inválidos.');
+  }
+  installationLimits.set(store,{maxOrderUsdt:limits.maxOrderUsdt,maxExposureUsdt:limits.maxExposureUsdt});
+}
+
 export function readTradingPolicy(store:Pick<Store,'get'>):TradingPolicy {
+  const policy=storedPolicy(store);
+  const limits=installationLimits.get(store);
+  if(!limits)return policy;
+  return {...policy,maxOrderUsdt:Math.min(policy.maxOrderUsdt,limits.maxOrderUsdt),
+    maxExposureUsdt:Math.min(policy.maxExposureUsdt,limits.maxExposureUsdt)};
+}
+
+function storedPolicy(store:Pick<Store,'get'>):TradingPolicy {
   const raw=store.get<unknown>(TRADING_POLICY_KEY);
   if(raw===undefined)return defaultTradingPolicy();
   if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new TradingPolicyError('TRADING_POLICY_INVALID','La política de límites del motor está dañada; no se permiten entradas nuevas.');
@@ -46,6 +64,10 @@ export function readTradingPolicy(store:Pick<Store,'get'>):TradingPolicy {
 export function updateTradingPolicy(store:Store,input:{maxOrderUsdt:number;maxExposureUsdt:number},options:{confirmedByPasskey?:boolean;actorUserId?:string;now?:number}={}):TradingPolicy {
   if(!validLimit(input.maxOrderUsdt)||!validLimit(input.maxExposureUsdt))throw new TradingPolicyError('INVALID_POLICY','Los límites deben ser montos positivos y finitos en USDT.',400);
   const current=readTradingPolicy(store);
+  const limits=installationLimits.get(store);
+  if(limits&&(input.maxOrderUsdt>limits.maxOrderUsdt||input.maxExposureUsdt>limits.maxExposureUsdt)){
+    throw new TradingPolicyError('INSTALLATION_LIMIT','Los límites superan los topes aprobados del servidor.',403);
+  }
   const raising=input.maxOrderUsdt>current.maxOrderUsdt||input.maxExposureUsdt>current.maxExposureUsdt;
   if(raising&&options.confirmedByPasskey!==true){
     throw new TradingPolicyError('POLICY_ELEVATION_REQUIRES_APPROVAL','Para elevar los límites de una orden o de exposición se requiere confirmación con llave de acceso. No se modificó la política.');

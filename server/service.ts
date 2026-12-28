@@ -5,6 +5,9 @@ import type { Gateway } from './binance';
 import { diagnostics } from './diagnostics';
 import { Runtime } from './runtime';
 import { Store } from './store';
+import { BacktestWorkQueue } from './backtest-work';
+import { loginThrottle } from './vps';
+import { publicIpReader } from './public-ip';
 import { Vault, type Credentials } from './security';
 import type { ServiceLifecycle } from './service-drain';
 import type { CredentialApprovalVerifier } from './credential-rotation';
@@ -27,6 +30,8 @@ export interface ProfileResourceInput {
 }
 
 interface ServiceOptions {
+  profileKeysRoot?:string;
+  configureStore?:(store:Store)=>void;
   port:number;
   openStore:()=>Store;
   createRuntime:(store:Store)=>Runtime;
@@ -89,10 +94,14 @@ export async function startService(options:ServiceOptions){
       ? [options.publicOrigin]
       : [`http://127.0.0.1:${port}`,`http://localhost:${port}`,...(options.frontendOrigins??[]),...(options.publicOrigin?[options.publicOrigin]:[])];
     const auth=options.auth??options.createAuth?.(`http://127.0.0.1:${port}`);
+    const sharedQueue=accessMode==='vps'?new BacktestWorkQueue(6):undefined;
+    const readPublicIp=publicIpReader(options.request);
+    const sharedPriority=sharedQueue?()=>host!.priority():undefined;
     const registry=options.profileDirectoryRegistry??new ProfileDirectoryRegistry(options.profileDirectoryRoot??options.backupDirectory);
     let closing:Promise<void>|undefined;
     const shutdown=()=>closing??=(async()=>{
       options.onCoordinatedShutdown?.();
+      sharedQueue?.stop();
       try{
         await host?.stop();
         await closeListener(server);
@@ -104,12 +113,13 @@ export async function startService(options:ServiceOptions){
         throw error;
       }
     })();
-    const createProfile=(profile:{profileId:string;name:string})=>{
+    const createProfile=async(profile:{profileId:string;name:string})=>{
       const directory=registry.registerNew(profile.profileId);
       const input:ProfileResourceInput={profileId:profile.profileId,name:profile.name,directory};
       let profileVault:Vault;
       return createProfileContext({
         profileId:profile.profileId,
+        sharedQueue,sharedPriority,configureStore:options.configureStore,
         allowedOrigins,
         openStore:()=>{
           const store=options.openProfileStore?.(input)??new Store(join(directory,'spot.sqlite'));
@@ -118,7 +128,7 @@ export async function startService(options:ServiceOptions){
               const {profile:identity}=migrateProfileIdentity(store,{profileName:profile.name,profileId:profile.profileId});
               if(identity.profileId!==profile.profileId)throw new Error('La base de datos no corresponde al perfil.');
             }
-            profileVault=new Vault(join(directory,'keys'),{
+            profileVault=new Vault(options.profileKeysRoot?join(options.profileKeysRoot,'profiles',profile.profileId):join(directory,'keys'),{
               profileId:profile.profileId,allowCreate:!hasEncryptedSecrets(store),
               now:options.approvalNow?()=>new Date(options.approvalNow!()):undefined,
             });
@@ -129,11 +139,12 @@ export async function startService(options:ServiceOptions){
           ?options.createProfileRuntime({...input,store})
           :new Runtime(store,profileVault,options.credentialGateway),
         credentialGateway:options.credentialGateway,
-        backupDirectory:registry.backupDirectoryFor(profile.profileId),
+        backupDirectory:directory,
         historyDirectory:registry.historyDirectoryFor(profile.profileId),
         optimizationDirectory:registry.optimizationDirectoryFor(profile.profileId),
         staticDirectory:options.staticDirectory,
         request:options.request,
+        readPublicIp,
         backgroundTasks:options.backgroundTasks,
         openTelegramVault:options.openProfileTelegramVault
           ?()=>options.openProfileTelegramVault!(input)
@@ -153,6 +164,7 @@ export async function startService(options:ServiceOptions){
       auth,
       createPrimary:()=>createProfileContext({
         profileId:'personal',
+        sharedQueue,sharedPriority,configureStore:options.configureStore,
         allowedOrigins,
         openStore:options.openStore,
         createRuntime:options.createRuntime,
@@ -162,6 +174,7 @@ export async function startService(options:ServiceOptions){
         optimizationDirectory:options.optimizationDirectory??join(options.backupDirectory,'optimization-files'),
         staticDirectory:options.staticDirectory,
         request:options.request,
+        readPublicIp,
         backgroundTasks:options.backgroundTasks,
         openTelegramVault:options.openTelegramVault,
         verifyCredentialChange:options.verifyCredentialChange,
@@ -184,7 +197,23 @@ export async function startService(options:ServiceOptions){
     });
     const context=await host.start();
     const {app,activationQueue,lifecycle}=context;
-    handler=(req,res)=>{ void host!.handle(req,res); };
+    const permitLogin=loginThrottle();
+    handler=(req,res)=>{
+      if(accessMode==='vps'&&/^\/auth\//i.test(req.url??'')){
+        const address=req.headers['x-robot-client'];
+        if(!permitLogin(typeof address==='string'?address:req.socket.remoteAddress??'unknown')){
+          res.writeHead(429,{'Cache-Control':'no-store','Retry-After':'60'});
+          res.end();
+          return;
+        }
+      }
+      if(accessMode==='vps'&&req.method==='GET'&&req.url==='/healthz'){
+        res.writeHead(host!.ready&&!closing?204:503,{'Cache-Control':'no-store'});
+        res.end();
+        return;
+      }
+      void host!.handle(req,res);
+    };
     started=true;
     return {
       port,server,activationQueue,lifecycle,

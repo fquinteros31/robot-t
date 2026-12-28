@@ -14,7 +14,17 @@ export function Icon({name,size=20}:{name:string;size?:number}){const paths:Reco
 export function Alert({children,onClose}:{children:React.ReactNode;onClose?:()=>void}){return <div className={`alert ${onClose?'dismissible-alert':''}`} role="alert"><div>{children}</div>{onClose&&<button type="button" className="icon-button" aria-label="Cerrar error" onClick={onClose}><Icon name="close" size={16}/></button>}</div>;}
 export interface Profile {environment:'testnet'|'real';configured:boolean;apiKey:string|null;activeBots:boolean;selectionVersion?:string|null;}
 export interface ConnectionInfo {environment:Environment;configured:boolean;linked?:boolean;accountLabel:string;selectionVersion:string;}
-export interface Settings {stopProtectionProfiles?:StopProtectionProfile[];marketOpeningTime?:string;environment:Environment;configured:boolean;profiles:Profile[];availableModes:Record<Environment,boolean>;profile?:{profileId:string;name:string;role:'owner'};connections?:ConnectionInfo[];}
+export interface Settings {
+  stopProtectionProfiles?:StopProtectionProfile[];
+  marketOpeningTime?:string;
+  environment:Environment;
+  configured:boolean;
+  profiles:Profile[];
+  availableModes:Record<Environment,boolean>;
+  profile?:{profileId:string;name:string;role:'owner'};
+  connections?:ConnectionInfo[];
+  vps?:{realEnabled:boolean;maxOrderUsdt?:number;maxExposureUsdt?:number};
+}
 export const finished=(b:Bot)=>!isActiveRun(b);
 export const defaultConfig:BotConfig={symbol:'BTCUSDT',capitalMode:'amount',capital:200,reservePercent:0,startDelaySeconds:0,entryTrailingPercent:0.5,activationMode:'none',activationValue:0,cancelDropPercent:3,cancelAfterMinutes:120,exitMode:'trailing',exitPercent:1,sellPercent:100,partialConfirmed:false};
 export const repeatDefaultConfig:BotConfig={...defaultConfig,startDelaySeconds:undefined,cancelRisePercent:undefined,reservePercent:0,loop:true,loopBuyWaitMinutes:0,loopMaxBuys:2,loopEntryTimeoutSeconds:120,capital:50,entryTrailingPercent:2,activationValue:0,cancelDropPercent:undefined,exitPercent:1,cancelAfterMinutes:undefined};

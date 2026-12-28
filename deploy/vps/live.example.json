@@ -1,0 +1,6 @@
+{
+  "origin": "https://panel.example.invalid",
+  "allowReal": false,
+  "maxOrderUsdt": null,
+  "maxExposureUsdt": null
+}

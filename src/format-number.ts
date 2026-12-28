@@ -1,3 +1,5 @@
+import { roundDisplay } from '../shared/round-display';
+
 type DisplayValue=string|number|undefined;
 
 function decimalPlaces(raw:string):number{
@@ -39,22 +41,30 @@ export function displayNumber(value:DisplayValue,minimumFractionDigits=0,maximum
   return formatLocalized(value,minimumFractionDigits,maximumFractionDigits);
 }
 
-export function displayPrice(value:DisplayValue,step?:string|number){
+export function displayExactPrice(value:DisplayValue,step?:string|number){
   const max=Math.min(18,Math.max(2,decimalsForStep(step),significantDecimals(value)));
   return formatLocalized(value,0,max);
 }
 
-export function displayQuantity(value:DisplayValue,step?:string|number){
+export function displayExactQuantity(value:DisplayValue,step?:string|number){
   const max=Math.min(18,Math.max(decimalsForStep(step),significantDecimals(value)));
   return formatLocalized(value,0,max);
 }
 
-export function displayUsdt(value:DisplayValue){
-  const max=Math.min(12,Math.max(2,significantDecimals(value)));
-  return formatLocalized(value,2,max);
+function compact(value:DisplayValue,digits:number,minimum=0){
+  if(value===undefined||String(value).trim()===''||!Number.isFinite(Number(value)))return '—';
+  const rounded=roundDisplay(typeof value==='string'?value.trim():value,digits);
+  if(!rounded.isZero()&&rounded.abs().lt('1e-12'))return rounded.toExponential().replace('.',',');
+  return formatLocalized(rounded.toNumber(),minimum,Math.max(digits,rounded.decimalPlaces()));
 }
 
-export function displayPercent(value:DisplayValue,digits=2){
-  const max=Math.min(12,Math.max(digits,significantDecimals(value)));
-  return formatLocalized(value,digits,max);
+export function displayPrice(value:DisplayValue,step?:string|number){
+  return step===undefined?compact(value,4):displayExactPrice(value,step);
 }
+
+export function displayQuantity(value:DisplayValue,step?:string|number){
+  return step===undefined?compact(value,4):displayExactQuantity(value,step);
+}
+
+export const displayUsdt=(value:DisplayValue)=>compact(value,2,2);
+export const displayPercent=(value:DisplayValue,digits=2)=>compact(value,Math.max(2,digits),digits);

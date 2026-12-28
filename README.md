@@ -4,6 +4,8 @@ Aplicación local en español: React + TypeScript + Vite, Express + TypeScript y
 
 ## Documentación
 
+Para instalar, trasladar perfiles, recuperar copias y preparar la validación en Contabo, sigue el [plan del VPS](docs/PLAN_VPS.md). El primer arranque es de ensayo.
+
 El [plan de perfiles y acceso seguro al VPS](docs/PLAN_PERFILES.md) reúne las tareas pendientes, ejemplos y pruebas. El [registro histórico](docs/REGISTRO_MEJORAS.md) conserva las entregas verificadas de diciembre.
 
 - **Este README:** instalación, operación, respaldo, restauración y límites del servicio local.

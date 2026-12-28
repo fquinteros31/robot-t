@@ -224,7 +224,7 @@ export class ProductionStartupGate {
     this.evaluate = options.evaluate;
     this.now = options.now ?? Date.now;
     this.lockReason = options.lockReason ?? STARTUP_LOCK_REASON;
-    setEntryPause(this.store, true, { reason: this.lockReason, by: 'startup-lock', now: this.now() });
+    if(!entryPauseState(this.store).paused)setEntryPause(this.store, true, { reason: this.lockReason, by: 'startup-lock', now: this.now() });
   }
 
   get isLocked() { return this.locked; }

@@ -28,6 +28,20 @@ export interface ProfileHostOptions {
  */
 export class ProfileHost {
   private readonly contexts = new Map<string, ProfileContext>();
+  private readonly unavailable = new Set<string>();
+
+  get ready(){return this.contexts.has(this.options.primaryProfileId)&&this.unavailable.size===0;}
+
+  private priorityUntil=0;
+  private busy=false;
+  priority(){
+    const now=performance.now();
+    if(now>=this.priorityUntil){
+      this.busy=Array.from(this.contexts.values()).some(context=>context.runtime.priority().paused);
+      this.priorityUntil=now+100;
+    }
+    return this.busy?{paused:true,reason:'El servidor está priorizando las operaciones de trading.'}:{paused:false};
+  }
   private readonly pending = new Map<string, Promise<ProfileContext>>();
 
   constructor(private readonly options: ProfileHostOptions) {}
@@ -73,8 +87,10 @@ export class ProfileHost {
     if (!profile) throw new Error('Perfil no disponible');
     const created = this.options.createProfile(profile).then(context => {
       this.contexts.set(profileId, context);
+      this.unavailable.delete(profileId);
       return context;
-    }).finally(() => { this.pending.delete(profileId); });
+    }).catch(error=>{this.unavailable.add(profileId);throw error;})
+      .finally(() => { this.pending.delete(profileId); });
     this.pending.set(profileId, created);
     return created;
   }

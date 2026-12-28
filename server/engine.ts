@@ -498,6 +498,12 @@ export class Engine {
       const custom={id:randomUUID(),name:`${bot.config.symbol} · personalizado`,tiers:profile.tiers};
       bot.config.stopProtection=custom;
       this.store.save(bot,'STOP_PROTECTION_COIN_PROFILE_SAVED',{key:coinProtectionKey(bot.environment,bot.config.symbol),value:custom});
+      // Keep the preset in sync so following loop cycles inherit these tranches;
+      // skip if the preset was meanwhile pointed at a different profile.
+      if(bot.presetId){
+        const presetId=bot.presetId,previousId=previous.id;
+        try{this.store.updatePresetState(presetId,fresh=>fresh.config.stopProtection?.id===previousId?{...fresh,config:{...fresh.config,stopProtection:structuredClone(custom)}}:fresh);}catch{/* Preset deleted; the coin profile above still carries the tranches. */}
+      }
       return bot;
     });
   }
@@ -785,8 +791,10 @@ export class Engine {
     config={...config,nearLow:config.loop?config.nearLow:undefined,reservePercent:0,secondOpportunity:undefined,cancelDropPercent:config.pursuit?config.cancelDropPercent:undefined};
     if(config.stopProtection){
       const saved=this.store.findBot(requestId);
-      const general=!repeatSession?this.store.get<StopProtectionProfile[]>(STOP_PROFILES_KEY)?.find(profile=>profile.id===config.stopProtection?.id):undefined;
-      config.stopProtection=saved?.config.stopProtection??this.coinProtection(config.symbol)??general??config.stopProtection;
+      const general=this.store.get<StopProtectionProfile[]>(STOP_PROFILES_KEY)?.find(profile=>profile.id===config.stopProtection?.id);
+      // A repeat cycle starts from the edition chosen by the caller (restartLoop
+      // already picked preset vs. previous run); the per-coin profile must not override it.
+      config.stopProtection=saved?.config.stopProtection??(repeatSession?(general??config.stopProtection):(this.coinProtection(config.symbol)??general??config.stopProtection));
     }
     // LEGACY: second opportunity was retired. Keep rejecting new children; already-sent
     // legacy children remain in liveBots and keep their protection and exit monitoring.
@@ -1786,7 +1794,10 @@ export class Engine {
       if(resumeAt&&this.now()<Date.parse(resumeAt))return;
     }
     if(!this.admitting||entriesPaused(this.store))return;
-    try{await this.create({...preset.config,scheduledLocal:undefined,stopProtection:previous?previous.config.stopProtection:preset.config.stopProtection},randomUUID(),preset.id,previous?.generalStartedAt??previous?.startedAt,previous?{id:previous.loopSessionId??previous.id,buys:previous.loopBuyCount??0,cycle:previous.loopIteration??1,startPrice:previous.loopSessionStartPrice,pnlPercent:previous.loopCumulativePnlPercent,pnlUsdt:previous.loopCumulativePnlUsdt}:undefined);const fresh=this.store.preset(presetId);if(fresh.loopRetryAt||fresh.loopError){fresh.loopRetryAt=undefined;fresh.loopRetryCount=undefined;fresh.loopError=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_CONNECTION_RECOVERED');}}
+    // The next cycle is born from the preset as currently edited, tranches included
+    // (position-level tranche edits are synced back into the preset, see
+    // setPositionProtectionProfile). The running cycle keeps its own snapshot.
+    try{await this.create({...preset.config,scheduledLocal:undefined},randomUUID(),preset.id,previous?.generalStartedAt??previous?.startedAt,previous?{id:previous.loopSessionId??previous.id,buys:previous.loopBuyCount??0,cycle:previous.loopIteration??1,startPrice:previous.loopSessionStartPrice,pnlPercent:previous.loopCumulativePnlPercent,pnlUsdt:previous.loopCumulativePnlUsdt}:undefined);const fresh=this.store.preset(presetId);if(fresh.loopRetryAt||fresh.loopError){fresh.loopRetryAt=undefined;fresh.loopRetryCount=undefined;fresh.loopError=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_CONNECTION_RECOVERED');}}
     catch(e){
       if(isServiceDrainingError(e)||isEntryPauseError(e)||entriesPaused(this.store))return;
       diagnostics.log('error','LOOP_RESTART_ERROR',{presetId,environment:this.gateway.environment},e);if(this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b)))return;const fresh=this.store.preset(presetId);if(!fresh.loopEnabled)return;if(isTransientError(e)){fresh.loopRetryCount=(fresh.loopRetryCount??0)+1;fresh.loopRetryAt=new Date(this.now()+retryDelay(fresh.loopRetryCount)).toISOString();fresh.loopError=`Conexión temporalmente no disponible: ${this.message(e)}. Se reintentará automáticamente antes de enviar otra compra.`;this.store.savePreset(fresh,'ROBOT_LOOP_RETRY_SCHEDULED');return;}fresh.loopEnabled=false;fresh.loopError=this.message(e);fresh.loopRetryAt=undefined;this.store.savePreset(fresh,'ROBOT_LOOP_RESTART_FAILED');this.store.event(null,`LOOP_ERROR: ${this.message(e)}`);}

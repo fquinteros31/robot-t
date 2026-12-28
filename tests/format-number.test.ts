@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decimalsForStep, displayNumber, displayPercent, displayPrice, displayQuantity, displayUsdt } from '../src/format-number';
+import { decimalsForStep, displayExactPrice, displayNumber, displayPercent, displayPrice, displayQuantity, displayUsdt } from '../src/format-number';
 
-test('tiny prices and stops keep every significant digit in es-CL',()=>{
+test('tiny prices keep leading zeros and ordinary prices use four decimals at most',()=>{
   assert.equal(displayPrice('0.00000012'),'0,00000012');
   assert.equal(displayPrice('0.00000013'),'0,00000013');
   assert.notEqual(displayPrice('0.00000012'),displayPrice('0.00000013'),'two stops differing in the last digit stay distinguishable');
   assert.equal(displayPrice(0.00000012),'0,00000012');
   assert.equal(displayPrice('0.00000012','0.01'),'0,00000012','a coarse tick step never rounds away significant digits');
   assert.equal(displayPrice('0.00000012','0.00000001'),'0,00000012');
-  assert.equal(displayPrice('64250.12345678'),'64.250,12345678');
+  assert.equal(displayPrice('64250.12345678'),'64.250,1235');
   assert.equal(displayPrice('64250'),'64.250');
 });
 
@@ -18,6 +18,7 @@ test('tiny positive quantities never display as zero',()=>{
   assert.equal(displayQuantity('0.00000001','0.00000001'),'0,00000001');
   assert.equal(displayQuantity(0.00000001),'0,00000001');
   assert.equal(displayQuantity('1.2300'),'1,23');
+  assert.equal(displayQuantity('1.2345678'),'1,2346');
   assert.equal(displayQuantity('0'),'0');
 });
 
@@ -47,6 +48,9 @@ test('USDT amounts keep two decimals and es-CL grouping while preserving small v
   assert.equal(displayUsdt('1000000'),'1.000.000,00');
   assert.equal(displayUsdt('0.5'),'0,50');
   assert.equal(displayUsdt('-3'),'-3,00');
+  assert.equal(displayUsdt('12.3456'),'12,35');
+  assert.equal(displayPercent('5.123456'),'5,12');
+  assert.equal(displayPrice('0.00001234567'),'0,0000123');
 });
 
 test('step precision is extracted from decimal and exponent steps',()=>{
@@ -67,8 +71,8 @@ test('the generic formatter no longer caps requested precision at four decimals'
   assert.equal(displayPercent('2.5'),'2,50');
 });
 
-test('formatting is display-only: significant-digit strings round-trip through Number unchanged',()=>{
+test('exact price previews retain the precision of the input',()=>{
   for(const sample of ['0.00000012','0.00000013','0.00000001','-0.000012','64250.12345678']){
-    assert.equal(Number(displayPrice(sample).replace(/\./g,'').replace(',','.')),Number(sample),sample);
+    assert.equal(Number(displayExactPrice(sample).replace(/\./g,'').replace(',','.')),Number(sample),sample);
   }
 });

@@ -3,6 +3,7 @@ import test from 'node:test';
 import Decimal from 'decimal.js';
 import type { AccountTrade, Bot } from '../shared/types';
 import type { Gateway } from '../server/binance';
+import { BinanceError } from '../server/binance';
 import { crossedTelegramLevel, TelegramAlerts, telegramSettingsSchema } from '../server/telegram-alerts';
 import { localApi } from './helpers/local-api';
 import { Store } from '../server/store';
@@ -12,6 +13,76 @@ import type { TelegramAlertOutcomeKind, TelegramAlertOutcomeStatus } from '../sh
 
 const botToken = '123456789:' + 'x'.repeat(35);
 const input = telegramSettingsSchema.parse({ stepPercent: 3, chatId: '-1001234', token: botToken });
+test('Telegram connection notices use the configured chat and retain the incident after restart',async()=>{
+  const {alerts,create,advance,messages,setAllowed}=setup();
+  let reads=0,failed=true;
+  const gateway={environment:'testnet',account:async()=>{
+    reads++;
+    if(failed)throw new BinanceError(-2015);
+    return {canTrade:true,balances:[]};
+  }} as unknown as Gateway;
+  const check=(service:TelegramAlerts)=>service.checkConnection(()=>gateway,async()=>({ip:'192.0.2.128'}));
+  await check(alerts);
+  alerts.save(input);
+  setAllowed(false);
+  await check(alerts);
+  assert.equal(reads,0);
+  setAllowed(true);
+  await check(alerts);
+  const restarted=create();
+  advance();await check(restarted);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Testnet.*-2015/);
+  assert.ok(!messages[0].includes(botToken));
+  failed=false;
+  advance();await check(restarted);
+  advance();await check(restarted);
+  assert.equal(messages.length,2);
+  assert.match(messages[1],/restablecido/);
+  restarted.remove();
+  failed=true;
+  advance();await check(restarted);
+  assert.equal(messages.length,2);
+});
+test('public IP alerts retain two addresses, survive restart and retry a failed delivery', async () => {
+  const { alerts, create, rows, messages, setDelivery, advance } = setup();
+  const key = 'telegram_public_ipv4';
+  let ip = '192.0.2.10';
+  const read = async () => ({ ip });
+  await alerts.checkPublicIp(read);
+  assert.equal(rows.has(key), false);
+
+  alerts.save(input);
+  await alerts.checkPublicIp(read);
+  assert.deepEqual(rows.get(key), { current: ip });
+  assert.equal(messages.length, 0);
+  await alerts.checkPublicIp(async () => { throw new Error('Offline'); });
+  assert.deepEqual(rows.get(key), { current: ip });
+
+  const restarted = create();
+  ip = '192.0.2.20';
+  setDelivery('rejected');
+  await restarted.checkPublicIp(read);
+  assert.equal(messages.length, 0);
+  assert.deepEqual(rows.get(key), { current: ip, previous: '192.0.2.10', pending: true, retryAt: 300_000 });
+  setDelivery('ok');
+  await restarted.checkPublicIp(read);
+  assert.equal(messages.length, 0);
+  for (let i = 0; i < 5; i++) advance();
+  await restarted.checkPublicIp(read);
+  await restarted.checkPublicIp(read);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /Anterior: 192\.0\.2\.10\nNueva: 192\.0\.2\.20/);
+
+  ip = '192.0.2.30';
+  await restarted.checkPublicIp(read);
+  assert.deepEqual(rows.get(key), { current: ip, previous: '192.0.2.20' });
+  restarted.save({ ...input, chatId: '-1009999' });
+  await restarted.checkPublicIp(read);
+  assert.equal(messages.length, 2);
+  assert.deepEqual(rows.get(key), { current: ip });
+});
+
 const tier = {
   id: 'btc-tier', environment: 'real', status: 'MONITORING_ONLY', sellableQty: '2', buyCost: '200',
   config: { symbol: 'BTCUSDT', stopProtection: {} },
@@ -156,14 +227,14 @@ test('Telegram alerts include current stop percentage from purchase and the next
   f.setBot({
     averageBuyPrice: '100',
     config: { symbol: 'BTCUSDT', stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 2, mode: 'stop', gain: 1 }, { rise: 5, mode: 'stop', gain: 2 }] } },
-    exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', stopPrice: '99' },
+    exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', stopPrice: '99.12345678' },
     stopProtection: { reached: 0, applied: 0, fallback: false },
   });
   f.alerts.save(input);
   f.setPrice('107');
   await f.alerts.tick();
   const btc = f.messages.find(message => message.startsWith('BTC'))!;
-  assert.match(btc, /Stop loss: 99 USDT \(-1\.00% desde la compra\)/);
+  assert.match(btc, /Stop loss: 99\.1235 USDT \(-0\.88% desde la compra\)/);
   assert.match(btc, /Tramo actual: 1 de 2/);
   assert.match(btc, /Próximo tramo: 2 de 2 cuando suba \+5% desde la compra · stop fijo \+2%/);
   const eth = f.messages.find(message => message.startsWith('ETH'))!;

@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { VPS_DATA, VPS_KEYS, vpsSettings } from './vps';
 import { migrateProfileIdentity } from './profile-identity';
 import { join, resolve } from 'node:path';
 import { Binance } from './binance';
@@ -11,15 +12,19 @@ import { hasEncryptedSecrets } from './backup-restore';
 import { resolveAccessConfig } from './access-mode';
 import { AuthService, GoogleOidcProvider } from './auth';
 
-const directory=resolve('data');
 const port=DEFAULT_API_PORT;
 
 process.on('uncaughtExceptionMonitor',(error,origin)=>diagnostics.emergency(`PROCESS_FATAL_${origin}`,error));
 
 async function main(){
+  if(process.env.SPOT_INSTALLATION==='vps'&&process.env.CREDENTIALS_DIRECTORY){
+    process.env.SPOT_GOOGLE_CLIENT_SECRET=readFileSync(join(process.env.CREDENTIALS_DIRECTORY,'google-secret'),'utf8').trim();
+  }
   const access=resolveAccessConfig(process.env);
+  const vps=access.mode==='vps'?vpsSettings(access.remote!):undefined;
+  const directory=vps?VPS_DATA:resolve('data');
   let vault:Vault|undefined;
-  const openVault=(allowCreate=true)=>vault??=new Vault(directory,{allowCreate});
+  const openVault=(allowCreate=true)=>vault??=new Vault(vps?VPS_KEYS:directory,{allowCreate});
   const auth=access.mode==='local'?undefined:new AuthService({
     mode:access.mode,
     path:join(directory,'access.sqlite'),
@@ -32,11 +37,18 @@ async function main(){
       clientSecret:access.remote!.clientSecret,
     }),
     primaryProfile:{profileId:'personal',name:'Personal'},
+    ownerEmail:vps?.ownerEmail,
   });
+  if(vps)delete process.env.SPOT_GOOGLE_CLIENT_SECRET;
   const enrollment=access.mode!=='local'&&process.env.SPOT_PRIVATE_ENROLLMENT==='1'?auth?.createEnrollment():undefined;
-  const credentialGateway=(credentials:Credentials)=>new Binance(credentials,undefined,undefined,{keyPolicy:access.mode==='vps'?'vps-real-strict':'standard'});
+  const credentialGateway=(credentials:Credentials)=>{
+    vps?.allowCredentials(credentials.environment);
+    return new Binance(credentials,undefined,undefined,{keyPolicy:access.mode==='vps'?'vps-real-strict':'standard'});
+  };
   const service=await startService({
     port,
+    configureStore:vps?.configureStore,
+    profileKeysRoot:vps?VPS_KEYS:undefined,
     openStore:()=>{
       const path=resolve(directory,'spot.sqlite');
       const fresh=!existsSync(path);

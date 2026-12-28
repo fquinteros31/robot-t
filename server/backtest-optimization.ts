@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { BacktestWorkQueue } from './backtest-work';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { z } from 'zod';
 import type { BacktestDay, BotConfig } from '../shared/types';
@@ -149,7 +150,7 @@ export class OptimizationJobs {
   private running=false;
   private processing?:Promise<void>;
   private stopped=false;
-  constructor(private requestHistory:typeof fetch=fetch,private historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),private waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},private filesDirectory?:string){}
+  constructor(private requestHistory:typeof fetch=fetch,private historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),private waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},private filesDirectory?:string,private sharedQueue?:BacktestWorkQueue){}
   create(input:unknown):OptimizationJob{
     if(this.stopped)throw new Error('El servicio está cerrando; inicia la búsqueda cuando vuelva a estar disponible.');
     const plan=optimizationPlan(input);
@@ -180,10 +181,14 @@ export class OptimizationJobs {
     if(this.running)return;this.running=true;
     try{for(;;){
       const entry=[...this.jobs.values()].find(({job})=>job.status==='queued');if(!entry)break;
-      const {job,plan,controller}=entry;job.status='running';
+      const {job,plan,controller}=entry;
+      let release:(()=>void)|undefined;
       const dayBlocks=new Map(plan.dates.map((date,index)=>[date,Math.floor(index/10)+1]));
       let offset=0;
       try{
+        if(this.sharedQueue)release=await this.sharedQueue.acquire(controller.signal);
+        controller.signal.throwIfAborted();
+        job.status='running';
         const symbols=plan.request.symbols??[plan.request.config.symbol];
         for(const symbol of symbols){
           controller.signal.throwIfAborted();
@@ -226,6 +231,7 @@ export class OptimizationJobs {
         if(controller.signal.aborted)job.status='cancelled';
         else{job.status='failed';job.error=error instanceof Error?error.message:'No se pudo completar la búsqueda';}
       }
+      finally{release?.();}
       job.finishedAt=new Date().toISOString();
     }}finally{this.running=false;}
   }

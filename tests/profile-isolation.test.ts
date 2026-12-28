@@ -162,7 +162,7 @@ test('Telegram destination versions, masked chat views, pairing challenges and o
         account:async()=>({canTrade:true,balances:[]}),prices:async()=>[],tradeHistory:async()=>({trades:[],complete:true}),
         symbols:async()=>[],ticker:async()=>'1',order:async()=>undefined,place:async()=>{throw new Error('no');},cancel:async()=>{throw new Error('no');},fills:async()=>[],start:()=>{},stop:()=>{}};
       const messages:Array<{chatId:string;text:string}>=[];
-      let now=Date.parse('2026-12-27T12:00:00Z');
+      let now=Date.now();
       const request:typeof fetch=async (url,options)=>{
         const body=JSON.parse(String(options?.body)) as {chat_id:string;text:string};
         const chatId=String(url).split('/bot')[1]?.split('/')[0] ?? '';
@@ -198,7 +198,7 @@ test('Telegram destination versions, masked chat views, pairing challenges and o
     assert.equal(kept.stepPercent,4);assert.ok(kept.destinationVersion);
 
     // Same numeric order id in both profiles produces isolated pending rows and outcomes.
-    const ago=Date.parse('2026-12-27T11:59:00Z');
+    const ago=Date.now()-60_000;
     const trade:Order={symbol:'ETHUSDT',orderId:77,clientOrderId:'same-order',side:'BUY',type:'MARKET',status:'FILLED',origQty:'1',executedQty:'1',cummulativeQuoteQty:'100',time:ago};
     a.store.telegramTrades.record(a.scope,trade);b.store.telegramTrades.record(b.scope,trade);
     assert.equal(a.store.telegramTrades.pending(a.scope,ago-1000).length,1);

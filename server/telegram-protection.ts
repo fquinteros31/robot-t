@@ -2,9 +2,10 @@ import Decimal from 'decimal.js';
 import type { Bot } from '../shared/types';
 import { purchasePnlPercent } from '../shared/manual-stop';
 import { nextProtectionTier, trailingFloor } from '../shared/stop-protection';
+import { roundDisplay } from '../shared/round-display';
 
 const working=(status?:string)=>status==='NEW'||status==='PARTIALLY_FILLED';
-const priceText=(raw:string|number)=>{try{return new Decimal(raw).toString();}catch{return String(raw);}};
+const priceText=(raw:string|number)=>{try{return roundDisplay(raw,4).toString();}catch{return String(raw);}};
 const signedPercent=(raw:string)=>{const value=new Decimal(raw);return `${value.gt(0)?'+':''}${value.toFixed(2)}%`;};
 function safePnlPercent(average:string,level:string){
   try{return signedPercent(purchasePnlPercent(average,level));}catch{return undefined;}
@@ -42,8 +43,8 @@ export function telegramProtectionLines(bot:Bot):string[]{
     if(reached>applied)lines.push(`Tramo alcanzado: ${reached+1} de ${total} (aplicación pendiente)`);
     const next=nextProtectionTier(bot);
     if(next){
-      const detail=next.tier.mode==='stop'?` · stop fijo +${next.tier.gain}%`:next.tier.mode==='trailing'?` · trailing ${next.tier.percent}%`:' · venta a mercado';
-      lines.push(`Próximo tramo: ${next.index+1} de ${total} cuando suba +${next.tier.rise}% desde la compra${detail}`);
+      const detail=next.tier.mode==='stop'?` · stop fijo +${roundDisplay(next.tier.gain,2)}%`:next.tier.mode==='trailing'?` · trailing ${roundDisplay(next.tier.percent,2)}%`:' · venta a mercado';
+      lines.push(`Próximo tramo: ${next.index+1} de ${total} cuando suba +${roundDisplay(next.tier.rise,2)}% desde la compra${detail}`);
     }
   }
   return lines;

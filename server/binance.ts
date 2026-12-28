@@ -131,6 +131,8 @@ function localSocketPressure(error:unknown):boolean {
 }
 export interface ExitReplacement {cancelResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';newOrderResult:'SUCCESS'|'FAILURE'|'NOT_ATTEMPTED';cancelResponse?:Order;newOrderResponse?:Order;}
 export interface Gateway {
+  readonly lastThrottle?: {status:418|429; until:number};
+  readonly lastOrderFailure?: {at:number; code:number; uncertain:boolean};
   environment:Environment;streamStatus:string;streamUpdatedAt?:number;readonly accessRejected?:boolean;readonly keyPolicy?:GatewayKeyPolicy;
   apiRestrictions?():Promise<ApiRestrictions>;
   prices?(symbols?:string[]):Promise<{symbol:string;price:string}[]>;
@@ -155,6 +157,7 @@ export interface Gateway {
   start(onEvent:(clientId?:string,report?:ExecutionReport)=>void,onStream?:(connected:boolean)=>void):void;stop():void;
 }
 export class BinanceError extends Error {
+  httpStatus?:number;
   constructor(readonly code:number,readonly ambiguous:boolean=false,readonly replacement?:ExitReplacement) {
     const messages:Record<number,string>={[-2015]:'API Key, IP no autorizada o permisos incorrectos',[-2014]:'Formato de API Key incorrecto',[-1022]:'Firma incorrecta: revisa el API Secret',[-1021]:'Reloj desincronizado con Binance',[-2010]:'ORDEN RECHAZADA por Binance: revisa saldo, permisos y filtros',[-1013]:'Orden incompatible con los filtros de Binance',[-1003]:'Límite de consultas alcanzado; espera antes de reintentar',[-2013]:'Orden no encontrada en Binance',[-1007]:'Respuesta incierta de Binance; se reconciliará sin reenviar',[-1001]:'BINANCE DESCONECTADO'};
     super(messages[code]??`Binance rechazó la solicitud (código ${code})`);
@@ -162,6 +165,8 @@ export class BinanceError extends Error {
 }
 export const streamRetryMs=(failures:number)=>Math.min(60_000,5000*2**Math.min(4,failures));
 export class Binance implements Gateway {
+  lastThrottle?: {status:418|429; until:number};
+  lastOrderFailure?: {at:number; code:number; uncertain:boolean};
   readonly environment:Exclude<Environment,'demo'>;
   readonly keyPolicy:GatewayKeyPolicy;
   manualPnlScope?:string;
@@ -206,7 +211,15 @@ export class Binance implements Gateway {
   private timestamp(){return String(Math.floor(this.serverClock+performance.now()-this.syncedAt));}
   marketNow(){return Number.isFinite(this.syncedAt)?Number(this.timestamp())+250:undefined;}
   private async request<T>(method:string,path:string,params:Record<string,string>={},signed=false,retried=false,readRetried=false):Promise<T> {
-    if(method!=='GET')return this.requestAttempt<T>(method,path,params,signed,retried,readRetried);
+    if(method!=='GET'){
+      try{return await this.requestAttempt<T>(method,path,params,signed,retried,readRetried);}
+      catch(error){
+        if(!retried&&signed&&path.startsWith('/api/v3/order')&&error instanceof BinanceError){
+          this.lastOrderFailure={at:Date.now(),code:error.code,uncertain:error.ambiguous};
+        }
+        throw error;
+      }
+    }
     const started=performance.now();
     try{return await withReadBudget(25_000,()=>this.requestAttempt<T>(method,path,params,signed,retried,readRetried),12_000);}
     catch(error){if(error instanceof ReadBudgetError)diagnostics.log('warn','BINANCE_READ_BUDGET_EXHAUSTED',{environment:this.environment,method,path,symbol:params.symbol,durationMs:Math.round(performance.now()-started)},error);throw error;}
@@ -255,6 +268,7 @@ export class Binance implements Gateway {
     if(response.status===429||response.status===418){
       const nextUntil=this.rateLimiter.recordThrottle(limitScope,response.headers.get('retry-after'));
       this.throttleUntil=Math.max(this.throttleUntil,nextUntil);
+      this.lastThrottle={status:response.status,until:this.throttleUntil};
     }
     const usedWeight=response.headers.get('x-mbx-used-weight-1m');
     if(this.environment==='real'&&usedWeight!==null&&/^\d+$/.test(usedWeight)&&Date.now()-this.weightSampleAt>=60_000){
@@ -271,6 +285,11 @@ export class Binance implements Gateway {
       if(error instanceof AccountUidError){
         diagnostics.log('warn','BINANCE_ACCOUNT_UID_REJECTED',{...context,status:response.status,reason:error.message});
         throw error;
+      }
+      if(method==='GET'&&[403,418,429,451].includes(response.status)){
+        const failure=new BinanceError(response.status===418||response.status===429?-1003:-1001);
+        failure.httpStatus=response.status;
+        throw failure;
       }
       const timedOut=error instanceof Error&&error.name==='TimeoutError';diagnostics.log('error',timedOut?'BINANCE_NETWORK_ERROR':'BINANCE_INVALID_RESPONSE',{...context,status:response.status,phase:'body',durationMs:Math.round(performance.now()-started),retry:method==='GET'&&!readRetried,ambiguous:method!=='GET'},error);
       if(method==='GET'&&remainingReadMs()<=250)throw new ReadBudgetError();
@@ -289,7 +308,9 @@ export class Binance implements Gateway {
       if(publicMarket&&!readRetried&&response.status>=500&&remainingReadMs()>250)return this.request<T>(method,path,params,false,false,true);
       const ambiguous=response.status>=500||code===-1007||code===-1006;
       const replacement=path==='/api/v3/order/cancelReplace'&&!ambiguous?(data as {data?:ExitReplacement})?.data:undefined;
-      throw new BinanceError(code,ambiguous,replacement);
+      const failure=new BinanceError(code,ambiguous,replacement);
+      failure.httpStatus=response.status;
+      throw failure;
     }
     const durationMs=Math.round(performance.now()-started);
     if(signed&&method==='GET')this.deniedReads.delete(path);

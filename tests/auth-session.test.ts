@@ -276,3 +276,14 @@ test('client distinguishes local renewal from invalid remote access and never re
     assert.equal(getClientSession().mode,'vps');
   }finally{globalThis.fetch=original;}
 });
+test('VPS private enrollment is bound to the owner email and cannot reopen after signup',async()=>{
+  const provider=new FakeGoogle();
+  const auth=new AuthService({mode:'vps',path:':memory:',origin:'https://panel.example',redirectUri:'https://panel.example/auth/google/callback',issuer:'https://accounts.google.com',provider,ownerEmail:'owner@example.test'});
+  try{
+    const other=await authorize(auth,provider,'other',provider.identity({email:'other@example.test',sub:'other'}),auth.createEnrollment().code);
+    await assert.rejects(()=>auth.completeLogin(other.callback),{code:'AUTH_NOT_AUTHORIZED'});
+    const owner=await authorize(auth,provider,'owner',provider.identity(),auth.createEnrollment().code);
+    assert.equal((await auth.completeLogin(owner.callback)).session.profileId,'personal');
+    assert.throws(()=>auth.createEnrollment(),{code:'OWNER_EXISTS'});
+  }finally{auth.close();}
+});

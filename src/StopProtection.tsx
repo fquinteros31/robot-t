@@ -12,7 +12,7 @@ import { normalizeSymbol } from '../shared/symbol';
 import { api } from './api';
 import { NumericInput } from './NumericInput';
 import { CoinLink } from './CoinLink';
-import { displayPercent, displayPrice, displayQuantity, displayUsdt } from './format-number';
+import { displayExactPrice, displayPercent, displayPrice, displayQuantity, displayUsdt } from './format-number';
 import { startVisualPolling } from './visual-polling';
 import { useDialogFocus } from './useDialogFocus';
 import { UnprotectedSpotHoldings } from './UnprotectedSpotHoldings';
@@ -94,7 +94,7 @@ function ManualStopDialog({bot,stop,orderId,busy,onClose,onSave}:{bot:Bot;stop:P
         <fieldset className="modal-body" disabled={busy}>
           <label className="field">Tipo de protección<select value={mode} onChange={e=>{setMode(e.target.value==='trailing'?'trailing':'stop');setError('');}}><option value="stop">Stop Loss</option><option value="trailing">Trailing Stop</option></select></label>
           <label className="field">{mode==='stop'?'Stop desde compra (%)':'Caída desde el máximo (%)'}<NumericInput value={amount} required min={mode==='stop'?'-99.9999':'0.01'} max={mode==='stop'?'10000':'99.99'} step={mode==='stop'?'any':'0.01'} onChange={e=>{(mode==='stop'?setFixed:setDelta)(e.target.value);setError('');}}/></label>
-          {level&&<p className="hint">Stop solicitado a {displayPrice(level)} USDT. Binance ajustará el nivel al paso de precio del par.</p>}
+          {level&&<p className="hint">Stop solicitado a {displayExactPrice(level)} USDT. Binance ajustará el nivel al paso de precio del par.</p>}
           {mode==='trailing'&&<p className="hint">El nuevo trailing sigue su propio máximo desde que empieza a operar. Introduce un porcentaje positivo en pasos de 0,01 %.</p>}
           <p className="hint">El cambio reemplaza la venta activa por la misma cantidad. Los tramos siguientes solo lo reemplazarán si ofrecen un nivel de protección más alto.</p>
           {changed&&<p className="alert" role="status">La protección cambió. Vuelve a abrir el editor para ver el nivel vigente.</p>}
@@ -353,7 +353,7 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
             <p className="hint">El stop incluye {displayQuantity(extraQuantity)} unidades de tu saldo adicional. Al aceptar, se conserva la cantidad de la orden y el saldo adicional se contabiliza al precio promedio de la compra para estimar el P/L.</p>
           </>}
         </>}
-        {wantsFixedStop&&stopPreview&&!stopError&&<p>Precio del stop: <strong>{displayPrice(stopPreview)} USDT</strong> · Se ajustará al paso de precio de Binance.</p>}
+        {wantsFixedStop&&stopPreview&&!stopError&&<p>Precio del stop: <strong>{displayExactPrice(stopPreview)} USDT</strong> · Se ajustará al paso de precio de Binance.</p>}
         {wantsFixedStop&&<p className="hint">El porcentaje se mide desde el precio promedio de compra. El stop debe quedar por debajo del precio actual y se verifica antes de enviar la orden.</p>}
         {quoteError&&<p className="hint">No se pudo actualizar el precio: {quoteError}</p>}
         {wantsFixedStop&&stopError&&<p className="negative" role="alert">{stopError}</p>}
@@ -378,7 +378,7 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
   </form>;
 }
 
-export function StopPositionsPage({profiles,environment,onSettings,onConfigureRepeat,initialPosition,presets=[],activity,soundEnabled,toggleSound}:{profiles:StopProtectionProfile[];environment:Environment;onSettings:()=>void;onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;initialPosition?:Bot;presets?:RobotPresetView[];activity:ReturnType<typeof useProtectionActivity>;soundEnabled:boolean;toggleSound:()=>Promise<void>}){
+export function StopPositionsPage({profiles,environment,onSettings,onConfigureRepeat,initialPosition,presets=[],activity}:{profiles:StopProtectionProfile[];environment:Environment;onSettings:()=>void;onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;initialPosition?:Bot;presets?:RobotPresetView[];activity:ReturnType<typeof useProtectionActivity>}){
   const [positions,setPositions]=useState<Bot[]>([]);
   const [error,setError]=useState('');
   const [form,setForm]=useState<{resume?:Bot;symbol?:string;exitId?:number}|undefined>(()=>initialPosition?{resume:initialPosition}:undefined);
@@ -520,7 +520,7 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
     {form&&<PositionForm key={`${form.resume?.id??'manual'}:${environment}:${form.symbol??''}`} initialSymbol={form.symbol} initialExitId={form.exitId} resume={form.resume} environment={environment} profiles={profiles} presets={afterSalePresets??presets} onConfigureRepeat={onConfigureRepeat} onSaved={notice=>{setForm(undefined);setConfirmation(notice??'Protección guardada.');void refreshAfterSale();}} onClose={()=>setForm(undefined)}/>}
     <section className="settings-card after-sale-summary" aria-label="Robots esperando venta"><h2>Robots activos esperando una venta</h2>{(afterSalePresets??presets).filter(p=>p.afterSale).length?(afterSalePresets??presets).filter(p=>p.afterSale).map(p=><p key={p.id}><strong>#{p.sortOrder} · {p.config.symbol} · {envNames[p.environment]} · ACTIVO EN ESPERA</strong><small>Venta completa pendiente de confirmar. {p.afterSale?.error??'Al venderse se encolará una sola activación.'}</small></p>):<p className="hint">No hay ningún robot de repetición programado para iniciar después de una venta.</p>}</section>
     <UnprotectedSpotHoldings environment={environment} canProtect={!!profiles.length} onProtect={openHolding}/>
-    <ProtectionActivityPanel activity={activity} soundEnabled={soundEnabled} toggleSound={toggleSound}/>
+    <ProtectionActivityPanel activity={activity}/>
     {profilePosition&&<PositionProfileDialog initial={profilePosition} position={positions.find(bot=>bot.id===profilePosition.id)} busy={!!pendingAction} onClose={()=>setProfilePosition(undefined)} onSave={profile=>savePositionProfile(profilePosition.id,profile)}/>}
   </>;
 }

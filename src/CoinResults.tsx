@@ -1,5 +1,5 @@
 import { CoinCharts } from './CoinCharts';
-import { amount, compactAmount, precise, tone } from './coin-format';
+import { amount, compactAmount, exactAmount, precise, tone } from './coin-format';
 import { coinPageSize,matchesOrigin,type CoinStats,type CoinSource,type CoinOrigin } from '../shared/coin-stats';
 import type { ProtectionHistoryEntry,ProtectionHistoryRead } from '../shared/protection-activity';
 import { displayPrice, displayQuantity, displayUsdt } from './format-number';
@@ -15,7 +15,7 @@ const historyLabel=(entry:ProtectionHistoryEntry)=>{
     case 'tier':return `Tramo aplicado ${entry.tierIndex+1}${entry.stopPrice?' · stop '+displayPrice(entry.stopPrice)+' USDT':''} · orden #${entry.orderId}${entry.remainingQty?' · quedan '+displayQuantity(entry.remainingQty):''}`;
     case 'paused':return entry.reason==='user'?'Seguimiento pausado por ti':'Seguimiento pausado automáticamente';
     case 'resumed':return 'Seguimiento reanudado';
-    case 'sale':return `Venta de protección ejecutada · orden #${entry.orderId}${entry.pnl!==undefined?' · P/L '+(Number(entry.pnl)>0?'+':'')+precise(entry.pnl)+' USDT':''}`;
+    case 'sale':return `Venta de protección ejecutada · orden #${entry.orderId}${entry.pnl!==undefined?' · P/L '+amount(Number(entry.pnl))+' USDT':''}`;
   }
 };
 
@@ -80,10 +80,10 @@ export function CoinResults({data,origin,environment,from,selectedDay,onSelected
       {s.completed?<div className="coin-metrics">
         <div><span>Resultado neto <small>USDT</small>
           {(incomplete||estimated)&&<a href="#coin-coverage">{incomplete?'Parcial':'Estimado'}</a>}</span>
-          <strong title={amount(s.net)} className={tone(s.net)}>{compactAmount(s.net,true)}</strong></div>
+          <strong title={exactAmount(s.net)} className={tone(s.net)}>{compactAmount(s.net,true)}</strong></div>
         <div><span>Retorno sobre costo</span><strong className={s.percent!==undefined?tone(s.percent):''}>{s.percent===undefined?'—':fmt(s.percent)+'%'}</strong></div>
         <div><span>Costo vendido <small>USDT</small></span><strong title={s.missingCost?undefined:precise(s.cost)}>{s.missingCost?'—':compactAmount(s.cost)}</strong></div>
-        <div><span>Promedio <small>USDT</small></span><strong title={amount(s.net/s.completed)}>{compactAmount(s.net/s.completed,true)}</strong></div>
+        <div><span>Promedio <small>USDT</small></span><strong title={exactAmount(s.net/s.completed)}>{compactAmount(s.net/s.completed,true)}</strong></div>
         <div><span>Caída máxima <small>USDT</small></span><strong title={precise(s.maxDrop)}>{compactAmount(s.maxDrop)}</strong></div>
       </div>:<div className="coin-blank" role="status"><Icon name="chart" size={30}/>
         <div><h2>Sin resultados realizados</h2><p>Prueba otro período u origen. Las compras abiertas aún no cuentan como cierres.</p></div></div>}
@@ -105,7 +105,7 @@ export function CoinResults({data,origin,environment,from,selectedDay,onSelected
       {!!s.missingCost&&<p className="coin-warning">Falta el costo de {s.missingCost} cierres. No se calcula el retorno porcentual.</p>}
       {estimated&&<p className="coin-warning">Resultado estimado · {s.incompleteFees} con comisiones sin valorar · {s.interrupted} con costos anteriores a una reconexión.</p>}
       <details><summary>Cómo se calculan los resultados</summary>
-        {!!s.completed&&<p>Importes en USDT con mayor precisión · Neto {amount(s.net)} · Costo vendido {s.missingCost?'—':precise(s.cost)} · Promedio {amount(s.net/s.completed)} · Caída máxima {precise(s.maxDrop)}</p>}
+        {!!s.completed&&<p>Importes en USDT con mayor precisión · Neto {exactAmount(s.net)} · Costo vendido {s.missingCost?'—':precise(s.cost)} · Promedio {exactAmount(s.net/s.completed)} · Caída máxima {precise(s.maxDrop)}</p>}
         <p>Se cuenta cada venta manual directa con costo conocido y cada cierre registrado por el motor. Las compras abiertas quedan fuera. El retorno divide el resultado neto por el costo vendido. La caída máxima mide el descenso desde el mejor acumulado al cierre diario.</p>
         {origin!=='robot'&&<p>Manual reúne ventas directas, compras protegidas por tramos y ventas en observación. {since?
           'Registro manual directo desde '+date(new Date(since).toISOString())+'. Se usan primero las compras más antiguas.':
@@ -141,7 +141,7 @@ export function CoinMovements({data,onPage}:{data:CoinStats;onPage:(page:number)
           <tbody>{movements.map((m,i)=><tr key={i}>
             <td>{date(new Date(m.time).toISOString())}</td><td>{labels[m.source]}</td>
             <td>{m.kind==='BUY'?'Compra':m.kind==='SELL'?'Venta':state[m.kind]} {m.quantity&&<small> · {displayQuantity(m.quantity)} {m.kind==='SELL'?'vendidas':'compradas'}</small>}</td>
-            <td data-label="Precio compra">{displayPrice(m.buyPrice)}</td><td data-label="Precio venta">{displayPrice(m.sellPrice)}</td><td data-label="Costo vendido">{displayUsdt(m.cost)}</td>
+            <td data-label="Precio compra" title={m.buyPrice}>{displayPrice(m.buyPrice)}</td><td data-label="Precio venta" title={m.sellPrice}>{displayPrice(m.sellPrice)}</td><td data-label="Costo vendido" title={m.cost}>{displayUsdt(m.cost)}</td>
             <td data-label="P/L · USDT" className={tone(Number(m.net))}>{m.net===undefined?m.kind==='SELL'||m.kind==='COMPLETED'?'Pendiente':'—':amount(Number(m.net))}
               {(m.incompleteFees||m.interrupted)&&<small> · estimado</small>}</td>
           </tr>)}</tbody>

@@ -133,6 +133,12 @@ export function TelegramAlertSettingsCard() {
   return <section className="settings-card" aria-label="Alertas de Telegram">
     <h2>Alertas de Telegram</h2>
     <p className="hint">Recibe avisos de compras, ventas, ganancias y pérdidas, y cambios de tramo de tu cuenta Real.</p>
+    <p className="hint"><strong>Conexión a Binance · Real y Testnet</strong><br/>
+      Al vincular Telegram recibirás avisos de acceso, bloqueos, límites y errores de órdenes.
+      Un corte de red se avisa tras dos comprobaciones fallidas y la recuperación tras dos correctas.
+      Si Binance rechaza tu clave, el aviso puede incluir la IPv4 pública del servidor para que la verifiques.
+      También recibirás la dirección anterior y la nueva cuando cambie la IPv4 de salida del equipo que ejecuta el robot.
+    </p>
     {(error || settings?.error) && <Alert>{error || settings?.error}</Alert>}
     {notice && <p className="notice" role="status">{notice}</p>}
     {!settings && <button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>

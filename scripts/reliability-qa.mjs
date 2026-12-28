@@ -121,17 +121,17 @@ try{
   await page.clock.fastForward(1500);
 
   // User-requested sounds are an exception: activity alerts keep polling while hidden, positions do not.
-  await page.getByRole('button',{name:'Activar sonido de alertas',exact:true}).click();
-  await expect(page.getByRole('button',{name:'Silenciar alertas',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Activar sonido',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Sonido activado',exact:true})).toBeVisible();
   await setHidden(true);
   await page.clock.fastForward(1500);
   const soundSnapshot=snapshotCounts();
   await page.clock.fastForward(8000);
-  assert.ok(countOf('/api/stop-protection/activity')>soundSnapshot['/api/stop-protection/activity'],`activity must keep polling while hidden when sounds were requested; counts=${JSON.stringify(snapshotCounts())} soundSnapshot=${JSON.stringify(soundSnapshot)} hidden=${await page.evaluate(()=>document.hidden)} toggle=${await page.getByRole('button',{name:'Silenciar alertas',exact:true}).count()}`);
+  assert.ok(countOf('/api/stop-protection/activity')>soundSnapshot['/api/stop-protection/activity'],`activity must keep polling while hidden when sounds were requested; counts=${JSON.stringify(snapshotCounts())} soundSnapshot=${JSON.stringify(soundSnapshot)} hidden=${await page.evaluate(()=>document.hidden)} toggle=${await page.getByRole('button',{name:'Sonido activado',exact:true}).count()}`);
   assert.equal(countOf('/api/stop-protection/positions'),soundSnapshot['/api/stop-protection/positions'],'positions stay suspended while hidden even with sounds on');
   assert.equal(countOf('/api/stop-protection/unprotected'),soundSnapshot['/api/stop-protection/unprotected']);
   await setHidden(false);
-  await page.getByRole('button',{name:'Silenciar alertas',exact:true}).click();
+  await page.getByRole('button',{name:'Sonido activado',exact:true}).click();
   await page.clock.fastForward(1500);
 
   // 429 on a read: bounded progressive retry inside the poller, then cadence recovery after success.

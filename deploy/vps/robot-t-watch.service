@@ -1,0 +1,19 @@
+[Unit]
+Description=Supervisión independiente de robot-t
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=robot-watch
+EnvironmentFile=/etc/robot-t/private/watch.env
+StateDirectory=robot-t-watch
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/robot-t/watch.py
+TimeoutStartSec=55s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/var/lib/robot-t -/var/lib/robot-t-keys -/var/log/robot-t
+CapabilityBoundingSet=

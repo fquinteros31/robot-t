@@ -1,4 +1,6 @@
 import { createHash, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isIPv4 } from 'node:net';
+import { checkBinance } from './binance-notifications';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { personalProfileRecord } from './profile-identity';
@@ -43,6 +45,13 @@ export const telegramTestSchema = destinationSchema.partial().strict();
 type Destination = z.infer<typeof destinationSchema>;
 type SettingsInput = z.infer<typeof telegramSettingsSchema>;
 type SavedSettings = { stepPercent: number; destination: string; revision: string; levelsId: string };
+const publicIpKey = 'telegram_public_ipv4';
+type PublicIpState = {
+  current: string;
+  previous?: string;
+  pending?: boolean;
+  retryAt?: number;
+};
 type Level = { basis: string; index: number; tiers?: Record<string, number> };
 type Levels = { id: string; account: string; positions: Record<string, Level>;
   monitored?: Record<string, { at: number; tramos: boolean }> };
@@ -194,6 +203,7 @@ export class TelegramAlerts {
       levelsId: sameDestination && previous?.stepPercent === stepPercent ? previous.levelsId : revision,
       destination: this.vault.encryptText(JSON.stringify(destination)),
     } satisfies SavedSettings);
+    if (!sameDestination) this.store.remove(publicIpKey);
     this.error = undefined;
     this.retryAt = 0;
   }
@@ -262,6 +272,7 @@ export class TelegramAlerts {
   remove() {
     this.store.remove(pairingKey);
     this.store.remove(TELEGRAM_SETTINGS_KEY);
+    this.store.remove(publicIpKey);
     this.store.remove(levelsKey);
     this.error = undefined;
     this.retryAt = 0;
@@ -287,6 +298,48 @@ export class TelegramAlerts {
     }
     this.store.telegramTrades.recordOutcome({ scope, kind: 'test', status: 'confirmed', reason: 'ok', at: this.now(), data: {} });
     return { ok: true };
+  }
+
+  async checkPublicIp(publicIp: () => Promise<{ip: string}>) {
+    const saved = this.saved();
+    if (!saved || !this.allowed()) return;
+    const sameRevision = () => this.saved()?.revision === saved.revision;
+    let ip: string;
+    try { ({ ip } = await publicIp()); }
+    catch { return; }
+    if (!sameRevision() || !isIPv4(ip)) return;
+
+    let state = this.store.get<PublicIpState>(publicIpKey);
+    if (!state) {
+      this.store.set(publicIpKey, { current: ip } satisfies PublicIpState);
+      return;
+    }
+    if (state.current !== ip) {
+      state = { current: ip, previous: state.current, pending: true, retryAt: state.retryAt };
+      this.store.set(publicIpKey, state);
+    }
+    if (!state.pending || !state.previous || !this.allowed() || this.now() < (state.retryAt ?? 0)) return;
+    const message = `🌐 robot-t · Cambió la IPv4 pública de salida\nAnterior: ${state.previous}\nNueva: ${state.current}\nSi tu API Key de Binance usa una lista de IP permitidas, verifica que esta sea la IP de salida de tu equipo o VPS y actualiza la lista en Binance.`;
+    try {
+      await sendTelegram(this.request, this.destination(saved), message);
+      state = { current: state.current, previous: state.previous };
+    } catch (error) {
+      const retryAfter = error instanceof TelegramDeliveryError ? error.retryAfterMs : 0;
+      state = { ...state, retryAt: this.now() + Math.max(5 * 60_000, retryAfter) };
+    }
+    if (sameRevision()) this.store.set(publicIpKey, state);
+  }
+
+  async checkConnection(getGateway:()=>Gateway|undefined,publicIp:()=>Promise<{ip:string}>){
+    const saved=this.saved();
+    if(!saved||!this.allowed())return;
+    const gateway=getGateway();
+    if(!gateway)return;
+    const current=()=>this.saved()?.revision===saved.revision&&getGateway()===gateway;
+    await checkBinance({
+      store:this.store,gateway,revision:saved.revision,current,publicIp,now:this.now,
+      send:text=>sendTelegram(this.request,this.destination(saved),text),
+    });
   }
 
   async tick() {

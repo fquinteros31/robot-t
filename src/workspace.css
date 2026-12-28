@@ -52,6 +52,10 @@ body { background:#091310; color:#e6f0eb }
   font-size:13px; border-radius:8px; min-height:38px; margin:0; padding-inline:12px;
 }
 .topbar .sound-toggle { margin-left:auto; color:#b9d1c5 }
+.topbar .protection-alert-step { display:flex; align-items:center; gap:8px; margin:0 }
+.topbar .protection-alert-step .field { display:flex; align-items:center; gap:6px; margin:0; width:auto; color:#b9d1c5; font-size:13px; white-space:nowrap }
+.topbar .protection-alert-step input { width:72px; min-height:38px }
+.protection-alert-step-error { color:#efb68e; font-size:12px }
 .topbar .account-selector[data-mode=real] { background:#402b1c; color:#ffd697; border:1px solid #b87c45 }
 .horizontal-shell .content { padding:30px clamp(16px,2.2vw,40px) 56px }
 .horizontal-shell .page-heading { align-items:center; margin-bottom:24px; gap:18px }
@@ -176,6 +180,7 @@ body { background:#091310; color:#e6f0eb }
   .topbar .account-selector { order:1; max-width:55%; margin:0 }
   .topbar .sound-toggle { order:2; margin:0; font-size:12px }
   .topbar .daily-pnl { order:3; width:100%; justify-content:space-between; gap:6px; font-size:12px; padding-top:8px; border-top:1px solid var(--line) }
+  .topbar .protection-alert-step { order:4; width:100% }
   .horizontal-shell .content { padding-top:22px }
   .horizontal-shell .page-heading { align-items:flex-start; gap:14px; flex-wrap:wrap; margin-bottom:18px }
   .horizontal-shell .page-heading p { max-width:none; font-size:13px }

@@ -10,7 +10,8 @@ import type { Bot,Dashboard,Environment,RobotPresetView } from '../shared/types'
 import { api } from './api';
 import { CoinLink } from './CoinLink';
 import { CoinMovements,CoinResults,CoinTimeline } from './CoinResults';
-import { precise, shortDay } from './coin-format';
+import { shortDay } from './coin-format';
+import { displayPrice, displayQuantity } from './format-number';
 import { LivePnl } from './LivePnl';
 import { activityLabel,activityPrice } from './ProtectionActivity';
 import { PROTECTION_ACTIVITY_LIMIT, type ProtectionHistoryRead } from '../shared/protection-activity';
@@ -236,12 +237,12 @@ function LivePosition({bot}: {bot:Bot}){
     <strong>{coinSource(bot)==='robot'?bot.config.loop?'Robot de repetición':'Robot normal':bot.manualSaleWatch?'Venta en observación':'Compra manual'} · {status.label}</strong>
     <p>{status.detail}</p>
     <p>{bot.scheduledAt?'Inicio previsto '+date(bot.scheduledAt):'Creado '+date(bot.createdAt)} · {bot.buyCost?'Costo '+money(bot.buyCost):'Reserva '+money(bot.capitalReserved)}</p>
-    {bot.averageBuyPrice&&<p>Compra media {precise(bot.averageBuyPrice)} · Precio {precise(bot.price)} USDT</p>}
+    {bot.averageBuyPrice&&<p>Compra media {displayPrice(bot.averageBuyPrice)} · Precio {displayPrice(bot.price)} USDT</p>}
     {bot.config.stopProtection&&<>
       <p>{bot.config.stopProtection.name} · Tramo alcanzado {(tiers?.reached??-1)+1} · Aplicado {activeExit&&tiers&&tiers.applied>=0?tiers.applied+1:'—'}</p>
       <p>{next?'Próximo tramo '+(next.index+1)+' en +'+next.tier.rise+'%':'Sin tramos siguientes'} {tiers?.paused||tiers?.userPaused?' · Seguimiento pausado':''}</p>
     </>}
-    {bot.exitOrder&&<p>Salida {bot.exitOrder.status} · Stop {precise(bot.exitOrder.stopPrice)} · Vendido {precise(bot.exitOrder.executedQty)} de {precise(bot.exitOrder.origQty)}</p>}
+    {bot.exitOrder&&<p>Salida {bot.exitOrder.status} · Stop {displayPrice(bot.exitOrder.stopPrice)} · Vendido {displayQuantity(bot.exitOrder.executedQty)} de {displayQuantity(bot.exitOrder.origQty)}</p>}
     <LivePnl bot={bot}/>
   </article>;
 }

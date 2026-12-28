@@ -1,0 +1,38 @@
+[Unit]
+Description=robot-t privado
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=robot-t
+Group=robot-t
+WorkingDirectory=/opt/robot-t/current
+EnvironmentFile=/etc/robot-t/panel.env
+LoadCredential=google-secret:/etc/robot-t/google-secret
+ExecStart=/usr/bin/env SPOT_INSTALLATION=vps SPOT_ACCESS_MODE=vps NODE_ENV=production /usr/bin/node --import tsx server/index.ts
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=120s
+UMask=0077
+StateDirectory=robot-t robot-t-keys
+StateDirectoryMode=0700
+LogsDirectory=robot-t
+LogsDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LimitNOFILE=32768
+
+[Install]
+WantedBy=multi-user.target

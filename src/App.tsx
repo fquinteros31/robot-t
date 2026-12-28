@@ -23,7 +23,7 @@ import { api, getClientSession, markClientLoggedOut, subscribeClientSession } fr
 import { type RobotKind } from '../shared/robot-kind';
 import { DEFAULT_CHILE_START_TIME } from '../shared/schedule';
 import { useBotSounds } from './sounds';
-import { useProtectionActivity } from './ProtectionActivity';
+import { ProtectionAlertStepControl, useProtectionActivity } from './ProtectionActivity';
 import { startVisualPolling } from './visual-polling';
 import type { PurchaseRepeatEditor } from './StopProtection';
 import { fmt, money, date, environmentName, Icon, Alert, type Settings, finished, defaultConfig, repeatDefaultConfig, chileDay } from './ui-common';
@@ -131,6 +131,7 @@ export function App(){
     <main><header className="topbar">
       <DailyPnl history={history} historyVersion={dashboard?.historyVersion} environment={settings?.environment??dashboard?.environment??'demo'} loaded={!!dashboard}/>
       <button type="button" className="sound-toggle" aria-pressed={sounds.enabled} onClick={()=>void sounds.toggle()} title="Avisos de operaciones mientras esta página esté abierta">{sounds.enabled?'Sonido activado':'Activar sonido'}</button>
+      {tab==='protection'&&<ProtectionAlertStepControl activity={protectionActivity}/>}
       <select data-mode={settings?.environment??dashboard?.environment??'demo'} className="account-selector" aria-label="Cuenta mostrada" value={settings?.environment??dashboard?.environment??'demo'} disabled={busy} onChange={e=>void action(()=>api('/environment',{environment:e.target.value}))}>{(['demo','testnet','real'] as const).map(env=><option key={env} value={env} disabled={env!=='demo'&&!settings?.availableModes[env]}>{environmentName[env]}</option>)}</select>
     </header>
     <div className="content">{runtimeState.error&&<p role="status" className="hint">{runtimeState.error}</p>}{sounds.message&&<p className="sound-message" role="status">{sounds.message}</p>}{error&&<Alert onClose={()=>setError('')}>{error}</Alert>}{readError&&<Alert onClose={()=>setReadErrors({})}>{readError}{updated&&<small>Última lectura correcta: {updated}. Los datos pueden estar desactualizados.</small>}</Alert>}{notice&&<div className="notice" role="status">✓ {notice}<button className="icon-button" aria-label="Cerrar aviso" onClick={()=>setNotice('')}><Icon name="close" size={16}/></button></div>}
@@ -161,7 +162,7 @@ export function App(){
     {tab==='coin'&&<CoinStatsPage key={coinTarget?.symbol??''} initial={coinTarget} account={settings?.environment??dashboard?.environment??'demo'} dashboard={dashboard} presets={presets} jobs={activations.jobs}/>}
     {tab==='history'&&<HistoryView history={history} historyVersion={dashboard?.historyVersion} busy={busy} action={action}/>}
     {tab==='guide'&&<GuidePage/>}
-    {tab==='protection'&&<StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} soundEnabled={sounds.enabled} toggleSound={sounds.toggle} onConfigureRepeat={setPurchaseRepeat} onSettings={()=>{setTab('settings');requestAnimationFrame(()=>document.getElementById('stop-profiles')?.scrollIntoView());}}/>}
+    {tab==='protection'&&<StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} onConfigureRepeat={setPurchaseRepeat} onSettings={()=>{setTab('settings');requestAnimationFrame(()=>document.getElementById('stop-profiles')?.scrollIntoView());}}/>}
     {tab==='settings'&&<div className="workspace-settings">
       <div className="page-heading"><div><div className="eyebrow">TU PERFIL</div><h1>Configuración</h1>
         <p>Gestiona tus conexiones, permisos y preferencias de operación.</p>
@@ -368,9 +369,12 @@ function SettingsPage({settings,busy,action}:{settings?:Settings;busy:boolean;ac
   }
   return <div className="settings-grid"><section className="settings-card" aria-label="Conexión Binance">
     <h2><Icon name="settings"/>Conexión Binance</h2>
+    {settings?.vps&&<p className="test-result" role="status">{settings.vps.realEnabled
+      ?`VPS · Topes por perfil de ${settings.vps.maxOrderUsdt} USDT por orden y ${settings.vps.maxExposureUsdt} USDT de exposición. Tu perfil puede tener límites inferiores.`
+      :'VPS en ensayo · Solo puedes usar Prueba local y Testnet. Binance Real está deshabilitado en el servidor.'}</p>}
     <p className="hint">Configura Testnet y Real por separado. Las claves se guardan cifradas en el servidor. Puedes copiar su IP para limitar el acceso desde Binance.</p>
     <PublicIp/>
-  <div className="segmented">{(['testnet','real'] as const).map(value=>{const configured=settings?.profiles.find(p=>p.environment===value)?.configured;return <button type="button" key={value} className={env===value?'selected':''} disabled={busy||testing} onClick={()=>selectProfile(value)}>{environmentName[value]} {configured?'· Activa ✓':'· Sin configurar'}</button>;})}</div>
+  <div className="segmented">{(['testnet','real'] as const).map(value=>{const configured=settings?.profiles.find(p=>p.environment===value)?.configured;const blocked=value==='real'&&settings?.vps?.realEnabled===false;return <button type="button" key={value} className={env===value?'selected':''} disabled={busy||testing||blocked} onClick={()=>selectProfile(value)}>{environmentName[value]} {blocked?'· Deshabilitada':configured?'· Activa ✓':'· Sin configurar'}</button>;})}</div>
   {profile?.configured||reconnect?<>
     {profile?.configured?<div className="configured active-connection" role="status" aria-label={`Cuenta ${environmentName[env]} activa`}>
       <strong className="active-badge">✓ Cuenta activa · {environmentName[env]}</strong>

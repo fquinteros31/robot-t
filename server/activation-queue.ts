@@ -37,6 +37,12 @@ export class ActivationQueue {
   resume(){if(!this.enabled)return;this.kick();}
   list():ActivationJob[]{return this.jobs.map(({preset,...job})=>job);}
   pending(presetId:string){return this.jobs.find(job=>job.presetId===presetId&&activationPending(job));}
+  /** Refresh the frozen preset snapshot of still-queued jobs after a configuration edit. */
+  updatePresetSnapshot(preset:RobotPreset){
+    if(!this.jobs.some(job=>job.presetId===preset.id&&activationPending(job)))return;
+    this.commit(this.jobs.map(job=>job.presetId===preset.id&&activationPending(job)
+      ?{...job,symbol:preset.config.symbol,environment:preset.environment,preset:structuredClone(preset)}:job));
+  }
   start(){
     if(this.enabled||this.storageFault)return;
     this.commit(this.jobs);

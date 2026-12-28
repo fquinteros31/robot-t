@@ -65,4 +65,4 @@ export class DiagnosticLogger {
   }
   flush(){return this.tail;}
 }
-export const diagnostics=new DiagnosticLogger(resolve('.logs/diagnostics'),undefined,undefined,!process.env.NODE_TEST_CONTEXT);
+export const diagnostics=new DiagnosticLogger(process.env.SPOT_INSTALLATION==='vps'?'/var/log/robot-t/diagnostics':resolve('.logs/diagnostics'),undefined,undefined,!process.env.NODE_TEST_CONTEXT);

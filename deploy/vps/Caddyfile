@@ -1,0 +1,17 @@
+PANEL_DOMAIN {
+    @private path /api/service /api/service/*
+    respond @private 404
+    request_body {
+        max_size 1MB
+    }
+    header {
+        -Server
+        Strict-Transport-Security "max-age=86400"
+        >Referrer-Policy "no-referrer"
+        X-Content-Type-Options nosniff
+    }
+    reverse_proxy 127.0.0.1:4002 {
+        header_up X-Robot-Client {remote_host}
+        header_up -X-Spot-Control-Token
+    }
+}

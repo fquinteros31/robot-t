@@ -16,6 +16,7 @@ import type { Store } from './store';
 import { BackgroundGate } from './trading-priority';
 import { ServiceLifecycle } from './service-drain';
 import { TelegramAlerts } from './telegram-alerts';
+import { publicIpReader } from './public-ip';
 import { UnprotectedSpotReader } from './unprotected-spot';
 import { CredentialRotation, type CredentialApprovalVerifier } from './credential-rotation';
 import type { AccessMode } from './access-mode';
@@ -25,6 +26,9 @@ import { ProductionStartupGate, type ProductionReadinessReport } from './product
 import type { AccountClaimGuard } from './account-registry';
 
 export interface ProfileContextOptions {
+  sharedQueue?: BacktestWorkQueue;
+  sharedPriority?: () => ReturnType<Runtime['priority']>;
+  configureStore?: (store:Store)=>void;
   profileId: string;
   allowedOrigins: readonly string[];
   openStore: () => Store;
@@ -35,6 +39,7 @@ export interface ProfileContextOptions {
   optimizationDirectory: string;
   staticDirectory?: string;
   request: typeof fetch;
+  readPublicIp?: ReturnType<typeof publicIpReader>;
   backgroundTasks?: boolean;
   openTelegramVault?: () => Pick<Vault, 'encryptText' | 'decryptText'>;
   verifyCredentialChange?: CredentialApprovalVerifier;
@@ -69,13 +74,20 @@ export interface ProfileContext {
 export async function createProfileContext(options: ProfileContextOptions): Promise<ProfileContext> {
   mkdirSync(options.optimizationDirectory, { recursive: true });
   const store = options.openStore();
-  const runtime = options.createRuntime(store);
+  let runtime:Runtime;
+  try{
+    options.configureStore?.(store);
+    runtime=options.createRuntime(store);
+  }catch(error){store.close();throw error;}
   if (options.accountGuard) runtime.setAccountGuard(options.accountGuard, options.profileId);
   const lifecycle = options.lifecycle ?? new ServiceLifecycle({ controlToken: process.env.SPOT_CONTROL_TOKEN });
   runtime.attachLifecycle(lifecycle);
   const health = new RuntimeHealth();
   let stopping = false;
-  const backgroundGate = new BackgroundGate(() => runtime.priority(), 100, state => diagnostics.log('info', 'TRADING_PRIORITY_CHANGED', { ...state, profileId: options.profileId }));
+  const backgroundGate = new BackgroundGate(() => {
+    const own=runtime.priority();
+    return own.paused?own:options.sharedPriority?.()??own;
+  }, 100, state => diagnostics.log('info', 'TRADING_PRIORITY_CHANGED', { ...state, profileId: options.profileId }));
   const unprotectedSpot = new UnprotectedSpotReader(
     () => !stopping && backgroundGate.allowed(),
     Date.now,
@@ -93,8 +105,8 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
   const bstocksReader = new BStocksReader(store, backgroundGate.allowed, options.request);
   const probabilityReader = new ProbabilityReader(store, options.request, backgroundGate.allowed);
   const historyCache = new BacktestHistoryCache(options.historyDirectory);
-  const optimizationJobs = new OptimizationJobs(options.request, historyCache, backgroundGate.wait, options.optimizationDirectory);
-  const backtestQueue = new BacktestWorkQueue();
+  const optimizationJobs = new OptimizationJobs(options.request, historyCache, backgroundGate.wait, options.optimizationDirectory,options.sharedQueue);
+  const backtestQueue = options.sharedQueue??new BacktestWorkQueue();
   await OptimizationFiles.cleanupOrphans(options.optimizationDirectory).catch(() => {});
   const credentialRotation = new CredentialRotation({
     store,
@@ -157,7 +169,7 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     for (const timer of timers) clearInterval(timer);
     health.stop();
     backgroundGate.stop();
-    backtestQueue.stop();
+    if(!options.sharedQueue)backtestQueue.stop();
     activationQueue.stop();
     runtime.stop();
     const idle = await lifecycle.waitIdle(5000);
@@ -173,7 +185,16 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     timers.push(setInterval(() => afterSaleStarts.tick(), 1000));
     every(60_000, 'BSTOCKS_REFRESH_FAILED', async () => { await bstocksReader.refresh(); });
     every(15_000, 'PROBABILITY_REFRESH_FAILED', () => probabilityReader.refresh(store.presets().filter(preset => !preset.config.loop).map(preset => preset.config.symbol)));
-    if (telegram) every(60_000, 'TELEGRAM_ALERT_REFRESH_FAILED', () => telegram.tick());
+    if (telegram) {
+      const readIp=options.readPublicIp??publicIpReader(options.request);
+      every(60_000, 'PUBLIC_IP_CHECK_FAILED', () => telegram.checkPublicIp(readIp));
+      for(const env of ['real','testnet'] as const){
+        every(60_000,'BINANCE_CONNECTION_CHECK_FAILED',()=>telegram.checkConnection(
+          ()=>!stopping&&store.get('credentials-'+env)?runtime.get(env).gateway:undefined,readIp,
+        ));
+      }
+      every(60_000, 'TELEGRAM_ALERT_REFRESH_FAILED', () => telegram.tick());
+    }
   }
   activationQueue.start();
 

@@ -105,6 +105,7 @@ export interface AuthServiceOptions {
   idleMs?: number;
   maxAgeMs?: number;
   primaryProfile?: { profileId: string; name: string };
+  ownerEmail?: string;
   accountRegistry?: ProfileAccountRegistry;
 }
 
@@ -121,6 +122,7 @@ export class AuthService {
   private readonly issuer?: string;
   private readonly now: () => number;
   private readonly idleMs: number;
+  private readonly ownerEmail?:string;
   private readonly maxAgeMs: number;
 
   constructor(options: AuthServiceOptions) {
@@ -131,6 +133,7 @@ export class AuthService {
     this.issuer = options.issuer;
     this.now = options.now ?? Date.now;
     this.idleMs = options.idleMs ?? AUTH_IDLE_MS;
+    this.ownerEmail=options.ownerEmail?.trim().toLowerCase();
     this.maxAgeMs = options.maxAgeMs ?? AUTH_MAX_AGE_MS;
     if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true });
     this.db = new DatabaseSync(options.path);
@@ -213,6 +216,9 @@ export class AuthService {
 
   /** Private one-use enrollment window for the console owner. */
   createEnrollment(ttlMs = ENROLLMENT_TTL_MS) {
+    if(this.mode==='vps'&&this.activeProfiles().some(profile=>profile.profileId===this.primaryProfileId())){
+      throw new AuthError('OWNER_EXISTS','El propietario ya está registrado.',409);
+    }
     const now = this.now();
     const id = randomUUID();
     const code = randomBytes(24).toString('base64url');
@@ -518,12 +524,18 @@ export class AuthService {
     if (!profile) {
       const enrollmentId = typeof request.enrollment_id === 'string' ? request.enrollment_id : null;
       if (!enrollmentId) throw new AuthError('AUTH_NOT_AUTHORIZED', 'La cuenta de Google no está autorizada para acceder a este perfil.', 403);
+      if(this.ownerEmail&&this.normalizeRecipient(identity.email)!==this.ownerEmail){
+        throw new AuthError('AUTH_NOT_AUTHORIZED','La cuenta de Google no coincide con el propietario configurado.',403);
+      }
       const enrollment = this.db.prepare('SELECT expires_at,used_at FROM enrollments WHERE id=?').get(enrollmentId) as { expires_at: number; used_at: number | null } | undefined;
       if (!enrollment || enrollment.used_at !== null || enrollment.expires_at <= now) {
         throw new AuthError('AUTH_NOT_AUTHORIZED', 'El alta privada venció o ya fue utilizada.', 403);
       }
       this.db.exec('BEGIN IMMEDIATE');
       try {
+        if(this.mode==='vps'&&this.activeProfiles().some(p=>p.profileId===this.primaryProfileId())){
+          throw new AuthError('OWNER_EXISTS','El propietario ya está registrado.',409);
+        }
         const used = this.db.prepare('UPDATE enrollments SET used_at=? WHERE id=? AND used_at IS NULL').run(now, enrollmentId);
         if (Number(used.changes) !== 1) throw new AuthError('AUTH_NOT_AUTHORIZED', 'El alta privada ya fue utilizada.', 403);
         if (!user) {
