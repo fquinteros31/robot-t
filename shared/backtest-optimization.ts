@@ -87,6 +87,21 @@ export interface OptimizationJob {
   exportSummary?:{symbol:string;dateFrom:string;dateTo:string;startTime:string;endTime:string;days:number;combinations:number;exportedCombinations:number;positiveOnly:boolean;requestedDateFrom?:string;requestedDateTo?:string;missingDates?:string[]};
   coins?:OptimizationCoinJob[];currentSymbol?:string;
 }
+const OPTIMIZATION_JOB_STATUSES:ReadonlySet<string>=new Set(['queued','running','completed','cancelled','failed']);
+
+/**
+ * M42: identificador crítico de una búsqueda del optimizador. Sin un `id`
+ * válido (y un `status` conocido cuando viene), la respuesta no permite
+ * afirmar qué trabajo respondió; el cliente muestra incertidumbre.
+ */
+export function decodeOptimizationJobId(value:unknown):string|null{
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const record=value as Record<string,unknown>;
+  if(typeof record.id!=='string'||!record.id.trim())return null;
+  if(record.status!==undefined&&(typeof record.status!=='string'||!OPTIMIZATION_JOB_STATUSES.has(record.status)))return null;
+  return record.id;
+}
+
 export interface OptimizationCoinJob {
   symbol:string;status:OptimizationJob['status'];completedUnits:number;totalUnits:number;
   currentDay?:string;currentBlock?:number;error?:string;finishedAt?:string;

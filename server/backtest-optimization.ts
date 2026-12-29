@@ -12,8 +12,9 @@ import { nearLowStart } from '../shared/near-low';
 import { completeLowWarmup, fetchLowWarmup, fetchCandles, selectedBacktestDays, simulateBacktestDay } from './backtest';
 import { configSchema } from './rules';
 import { BacktestHistoryCache, completeHistory, historyCacheFor } from './backtest-history-cache';
-import { OptimizationFiles } from './optimization-files';
+import { OptimizationFiles, sanitizedCleanupId, type PinnedOptimizationFile } from './optimization-files';
 import { optimizationPeriodTotal } from '../shared/optimization-results';
+import { diagnostics } from './diagnostics';
 
 export const optimizationSchema=backtestSchema.safeExtend({
   variations:z.record(z.string(),z.array(z.number().finite()).min(1).max(20)),
@@ -145,43 +146,180 @@ export async function runOptimization(plan:ReturnType<typeof optimizationPlan>,s
   return {request,candidates:rankOptimizationCandidates(reported,request.criterion),combinations:configs.length,eligible:reported.filter(candidate=>candidate.eligible).length,trainingDates,validationDates,missingDates,costPerSidePercent:request.costPerSidePercent,criterion:request.criterion,historySource:history.description(),analysisVersion:2,marketDays,effectiveDateFrom:marketDays[0].date,effectiveDateTo:marketDays.at(-1)!.date};
 }
 
+export class OptimizationNotFoundError extends Error {
+  readonly code='OPTIMIZATION_NOT_FOUND';
+  constructor(){
+    super('Búsqueda no encontrada. El servicio pudo reiniciarse o la búsqueda ya fue retirada. Los precios guardados se conservan por separado. Puedes iniciar una nueva búsqueda.');
+  }
+}
+
+export interface OptimizationResultSummary {
+  combinations:number;eligible:number;candidateCount:number;
+  trainingDates:string[];validationDates:string[];missingDates:string[];
+  costPerSidePercent:number;criterion:OptimizationRequest['criterion'];
+  historySource?:string;analysisVersion?:number;marketDays?:number;
+  effectiveDateFrom?:string;effectiveDateTo?:string;
+}
+
+// Light polling view: same progress/export metadata as OptimizationJob but
+// never the candidate list, expanded configs or the result request. Fetch the
+// full result once with get() after the job reaches a terminal state.
+export interface OptimizationProgress extends Omit<OptimizationJob,'result'> {
+  hasResult:boolean;
+  resultSummary?:OptimizationResultSummary;
+}
+
+export interface OptimizationMemorySnapshot {
+  retainedJobs:number;activeJobs:number;terminalJobs:number;
+  planBytes:number;activePlanBytes:number;terminalPlanBytes:number;
+  resultBytes:number;manifestBytes:number;estimatedRetainedBytes:number;
+  pinnedDownloads:number;pendingCleanups:{cleanupId:string;attempts:number}[];
+}
+
+type OptimizationPlan=ReturnType<typeof optimizationPlan>;
+// Active entries own the expanded plan and controller. Terminal entries keep
+// only the public job (result/manifest) so downloads keep working after the
+// plan and controller are released.
+interface OptimizationJobEntry {
+  job:OptimizationJob;
+  defaultSymbol:string;
+  plan?:OptimizationPlan;
+  controller?:AbortController;
+  files:Map<string,OptimizationFiles>;
+  terminal:boolean;
+}
+interface PendingCleanup {files:OptimizationFiles;attempts:number;inFlight?:Promise<void>;}
+
+export const MAX_RETAINED_OPTIMIZATION_JOBS=10;
+export const MAX_ACTIVE_OPTIMIZATION_JOBS=3;
+const MAX_CLEANUP_ATTEMPTS=3;
+
+function jsonBytes(value:unknown){try{return Buffer.byteLength(JSON.stringify(value)??'');}catch{return 0;}}
+
 export class OptimizationJobs {
-  private jobs=new Map<string,{job:OptimizationJob;plan:ReturnType<typeof optimizationPlan>;controller:AbortController;files:Map<string,OptimizationFiles>}>();
+  private jobs=new Map<string,OptimizationJobEntry>();
+  private pendingCleanups=new Map<string,PendingCleanup>();
   private running=false;
   private processing?:Promise<void>;
   private stopped=false;
   constructor(private requestHistory:typeof fetch=fetch,private historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),private waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},private filesDirectory?:string,private sharedQueue?:BacktestWorkQueue){}
   create(input:unknown):OptimizationJob{
     if(this.stopped)throw new Error('El servicio está cerrando; inicia la búsqueda cuando vuelva a estar disponible.');
+    void this.retryPendingCleanups();
     const plan=optimizationPlan(input);
-    if([...this.jobs.values()].filter(({job})=>job.status==='queued'||job.status==='running').length>=3)throw new Error('Ya hay tres búsquedas pendientes; espera o cancela alguna');
-    for(const [id,entry] of this.jobs){if(this.jobs.size<10)break;if(!['queued','running'].includes(entry.job.status)){this.jobs.delete(id);for(const files of entry.files.values())void files.remove().catch(()=>{});}}
+    if([...this.jobs.values()].filter(({job})=>job.status==='queued'||job.status==='running').length>=MAX_ACTIVE_OPTIMIZATION_JOBS)throw new Error('Ya hay tres búsquedas pendientes; espera o cancela alguna');
+    while(this.jobs.size>=MAX_RETAINED_OPTIMIZATION_JOBS&&this.evictOldestTerminal()){}
     const job:OptimizationJob={id:randomUUID(),status:'queued',completedUnits:0,totalUnits:plan.dates.length*plan.configs.length,combinations:plan.configs.length,createdAt:new Date().toISOString(),exportOnly:plan.request.exportOnly,blockDays:10,totalBlocks:Math.ceil(plan.dates.length/10),currentBlock:0};
     if(plan.request.symbols){job.coins=plan.request.symbols.map(symbol=>({symbol,status:'queued',completedUnits:0,totalUnits:job.totalUnits}));job.totalUnits*=job.coins.length;}
-    this.jobs.set(job.id,{job,plan,controller:new AbortController(),files:new Map()});
+    this.jobs.set(job.id,{job,defaultSymbol:plan.request.config.symbol,plan,controller:new AbortController(),files:new Map(),terminal:false});
     if(!this.processing)this.processing=this.process().finally(()=>{this.processing=undefined;});
     return structuredClone(job);
   }
-  get(id:string):OptimizationJob{const entry=this.jobs.get(id);if(!entry)throw new Error('Búsqueda no encontrada: el servicio pudo reiniciarse o la búsqueda ya fue retirada. Los trabajos en memoria se pierden al reiniciar; si solo se conserva la caché local de velas, los cálculos no se reanudan automáticamente. Inicia una nueva búsqueda.');return structuredClone(entry.job);}
-  file(id:string,kind:'results'|'market'|'guide',symbol?:string){
+  // Full view, including results. Intended once at completion; polling should
+  // use progress(), which never clones candidates/configs.
+  get(id:string):OptimizationJob{const entry=this.jobs.get(id);if(!entry)throw new OptimizationNotFoundError();return structuredClone(entry.job);}
+  progress(id:string):OptimizationProgress{
+    const entry=this.jobs.get(id);if(!entry)throw new OptimizationNotFoundError();
+    const {result,...rest}=entry.job;
+    return {...structuredClone(rest),hasResult:!!result,...(result?{resultSummary:{
+      combinations:result.combinations,eligible:result.eligible,candidateCount:result.candidates.length,
+      trainingDates:[...result.trainingDates],validationDates:[...result.validationDates],missingDates:[...result.missingDates],
+      costPerSidePercent:result.costPerSidePercent,criterion:result.criterion,historySource:result.historySource,
+      analysisVersion:result.analysisVersion,marketDays:result.marketDays?.length,
+      effectiveDateFrom:result.effectiveDateFrom,effectiveDateTo:result.effectiveDateTo,
+    }}:{})};
+  }
+  getProgress(id:string):OptimizationProgress{return this.progress(id);}
+  // Diagnostic estimate (JSON serialized bytes, not exact heap). It serializes
+  // plans/results, so it is for maintenance/tests, never for request polling.
+  memorySnapshot():OptimizationMemorySnapshot{
+    let activeJobs=0,terminalJobs=0,planBytes=0,activePlanBytes=0,resultBytes=0,manifestBytes=0,pinnedDownloads=0;
+    for(const entry of this.jobs.values()){
+      if(entry.terminal)terminalJobs++;else activeJobs++;
+      if(entry.plan){const bytes=jsonBytes(entry.plan.request)+jsonBytes(entry.plan.configs)+jsonBytes(entry.plan.dates)+jsonBytes(entry.plan.trainingDates)+jsonBytes(entry.plan.validationDates);planBytes+=bytes;if(!entry.terminal)activePlanBytes+=bytes;}
+      if(entry.job.result)resultBytes+=jsonBytes(entry.job.result);
+      for(const files of entry.files.values()){manifestBytes+=jsonBytes(files.manifest);pinnedDownloads+=files.pinnedDownloads;}
+    }
+    return {retainedJobs:this.jobs.size,activeJobs,terminalJobs,planBytes,activePlanBytes,terminalPlanBytes:planBytes-activePlanBytes,resultBytes,manifestBytes,estimatedRetainedBytes:planBytes+resultBytes+manifestBytes,pinnedDownloads,pendingCleanups:[...this.pendingCleanups.values()].map(record=>({cleanupId:record.files.cleanupId,attempts:record.attempts}))};
+  }
+  private evictOldestTerminal(){
+    const oldest=[...this.jobs.entries()].find(([,entry])=>entry.terminal);
+    if(!oldest)return false;
+    this.jobs.delete(oldest[0]);
+    for(const files of oldest[1].files.values())void this.scheduleCleanup(files);
+    return true;
+  }
+  private evictOverflow(){while(this.jobs.size>MAX_RETAINED_OPTIMIZATION_JOBS&&this.evictOldestTerminal()){}}
+  private releaseActive(entry:OptimizationJobEntry){
+    if(entry.terminal)return;
+    entry.terminal=true;entry.plan=undefined;entry.controller=undefined;
+    this.evictOverflow();
+  }
+  private scheduleCleanup(files:OptimizationFiles){
+    const existing=this.pendingCleanups.get(files.cleanupId);
+    if(existing)return existing.inFlight??Promise.resolve();
+    const record:PendingCleanup={files,attempts:0};
+    this.pendingCleanups.set(files.cleanupId,record);
+    return this.attemptCleanup(record);
+  }
+  private attemptCleanup(record:PendingCleanup){
+    if(record.inFlight)return record.inFlight;
+    record.inFlight=(async()=>{
+      record.attempts++;
+      try{await record.files.remove();this.pendingCleanups.delete(record.files.cleanupId);}
+      catch(error){
+        diagnostics.log('warn','OPTIMIZATION_CLEANUP_FAILED',{cleanupId:sanitizedCleanupId(record.files.cleanupId),attempts:record.attempts},error);
+        if(record.attempts>=MAX_CLEANUP_ATTEMPTS)this.pendingCleanups.delete(record.files.cleanupId);
+      }
+    })().finally(()=>{record.inFlight=undefined;});
+    return record.inFlight;
+  }
+  // Bounded maintenance cycle: retry each failed removal, at most
+  // MAX_CLEANUP_ATTEMPTS times in total. Pinned downloads defer the retry
+  // without consuming an attempt. Nothing is persisted to disk.
+  async retryPendingCleanups(){
+    for(const record of [...this.pendingCleanups.values()]){
+      if(record.files.pinnedDownloads>0)continue;
+      if(record.inFlight)await record.inFlight;
+      if(this.pendingCleanups.has(record.files.cleanupId)&&record.attempts<MAX_CLEANUP_ATTEMPTS&&record.files.pinnedDownloads===0)await this.attemptCleanup(record);
+    }
+  }
+  async maintain(){this.evictOverflow();await this.retryPendingCleanups();}
+  private entryForFile(id:string,kind:'results'|'market'|'guide',symbol?:string){
     const entry=this.jobs.get(id);
-    const selected=symbol??(entry?.job.coins?.length?entry.job.coins.length===1?entry.job.coins[0].symbol:undefined:entry?.plan.request.config.symbol);
+    const selected=symbol??(entry?.job.coins?.length?entry.job.coins.length===1?entry.job.coins[0].symbol:undefined:entry?.defaultSymbol);
     const files=selected?entry?.files.get(selected):undefined;
     if(!files)throw new Error('Los archivos no están disponibles; espera a que termine esa moneda o genera otra búsqueda.');
-    return files.file(kind);
+    return files;
   }
-  cancel(id:string){const entry=this.jobs.get(id);if(!entry)throw new Error('Búsqueda no encontrada');if(['queued','running'].includes(entry.job.status)){entry.controller.abort();entry.job.status='cancelled';entry.job.finishedAt=new Date().toISOString();for(const coin of entry.job.coins??[])if(['queued','running'].includes(coin.status)){coin.status='cancelled';coin.finishedAt=entry.job.finishedAt;}}return this.get(id);}
+  file(id:string,kind:'results'|'market'|'guide',symbol?:string){return this.entryForFile(id,kind,symbol).file(kind);}
+  acquireFile(id:string,kind:'results'|'market'|'guide',symbol?:string):PinnedOptimizationFile{return this.entryForFile(id,kind,symbol).acquire(kind);}
+  cancel(id:string){
+    const entry=this.jobs.get(id);if(!entry)throw new OptimizationNotFoundError();
+    if(['queued','running'].includes(entry.job.status)){
+      const wasQueued=entry.job.status==='queued';
+      entry.controller?.abort();entry.job.status='cancelled';entry.job.finishedAt=new Date().toISOString();
+      for(const coin of entry.job.coins??[])if(['queued','running'].includes(coin.status)){coin.status='cancelled';coin.finishedAt=entry.job.finishedAt;}
+      // A never-started job uses no promise, so release it now. A running job
+      // is released by process() once its promise has unwound.
+      if(wasQueued){const cancelled=structuredClone(entry.job);this.releaseActive(entry);return cancelled;}
+    }
+    return this.get(id);
+  }
   async stop(){
     this.stopped=true;
-    for(const id of this.jobs.keys())this.cancel(id);
+    for(const id of [...this.jobs.keys()])this.cancel(id);
     await this.processing;
-    await Promise.allSettled([...this.jobs.values()].flatMap(entry=>[...entry.files.values()].map(files=>files.remove())));
+    const removals=[...this.jobs.values()].flatMap(entry=>[...entry.files.values()].map(files=>files.remove()));
+    const pending=[...this.pendingCleanups.values()].map(record=>record.inFlight).filter((value):value is Promise<void>=>!!value);
+    await Promise.allSettled([...removals,...pending]);
   }
   private async process(){
     if(this.running)return;this.running=true;
     try{for(;;){
       const entry=[...this.jobs.values()].find(({job})=>job.status==='queued');if(!entry)break;
       const {job,plan,controller}=entry;
+      if(!plan||!controller){this.releaseActive(entry);continue;}
       let release:(()=>void)|undefined;
       const dayBlocks=new Map(plan.dates.map((date,index)=>[date,Math.floor(index/10)+1]));
       let offset=0;
@@ -214,7 +352,7 @@ export class OptimizationJobs {
             }else job.result=result;
             if(coin)coin.status='completed';
           }catch(error){
-            if(prepared)await prepared.remove().catch(()=>{});
+            if(prepared)await this.scheduleCleanup(prepared);
             if(controller.signal.aborted)throw error;
             if(!coin)throw error;
             coin.status='failed';coin.error=error instanceof Error?error.message:'No se pudo completar esta moneda';
@@ -233,6 +371,9 @@ export class OptimizationJobs {
       }
       finally{release?.();}
       job.finishedAt=new Date().toISOString();
+      // Terminal: release plan/controller now that no promise uses them.
+      // job.result and entry.files stay for the download contract.
+      this.releaseActive(entry);
     }}finally{this.running=false;}
   }
 }

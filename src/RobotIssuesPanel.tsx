@@ -26,8 +26,8 @@ export function RobotIssuesPanel({presets,jobs,error,busy,onRetry,onEdit,onCance
   const dismiss=(keys:string[])=>setDismissed(previous=>[...new Set([...previous,...keys])]);
   if(!issues.length&&!error)return null;
   return <section className="robot-issues" aria-label="Robots con incidencias">
-    <div className="robot-issues-heading"><h2>Robots con incidencias <span>{issues.length}</span></h2><button type="button" className="button secondary" disabled={!dismissible.length&&!error} onClick={()=>{dismiss(dismissible.map(issue=>issue.key));onClearError();}}>Limpiar todos</button></div>
-    <p className="hint">Solo errores, como inicio omitido o fallo de conexión. Quitar una alerta no modifica órdenes ni historial; los errores de nuevas ejecuciones vuelven a aparecer.</p>
+    <div className="robot-issues-heading"><h2>Robots con incidencias <span>{issues.length}</span></h2><button type="button" className="button secondary" disabled={!dismissible.length&&!error} onClick={()=>{dismiss(dismissible.map(issue=>issue.key));onClearError();}}>Ocultar todos los avisos</button></div>
+    <p className="hint">Solo errores, como inicio omitido o fallo de conexión. Ocultar un aviso no modifica órdenes ni historial; los errores de nuevas ejecuciones vuelven a aparecer. Detener, eliminar del seguimiento y liberar configuración se hacen en la tarjeta del robot.</p>
     <div className="robot-retry-limit">
       <CheckboxLabel><input type="checkbox" checked={limit.enabled} onChange={event=>setLimit(previous=>({...previous,enabled:event.target.checked}))}/>Usar hora máxima para reintentar</CheckboxLabel>
       {limit.enabled&&<label className="field">Hora máxima de hoy (Chile)<input type="time" step="1" value={limit.time} required onChange={event=>setLimit(previous=>({...previous,time:event.target.value}))}/></label>}
@@ -35,7 +35,7 @@ export function RobotIssuesPanel({presets,jobs,error,busy,onRetry,onEdit,onCance
     </div>
     {error&&<p className="alert" role="alert">{error}<button type="button" className="button secondary" onClick={onClearError}>Quitar error</button></p>}
     <ul>{(expanded?issues:issues.slice(0,6)).map(issue=>{const context=issueContext(issue);return <li key={issue.key} data-status={issue.label}>
-      <div className="robot-issue-summary"><strong>{issue.preset.config.symbol}</strong><span>{issue.label}</span><small>Entorno: {context.environment} · Par: {context.symbol} · Última comprobación: {date(context.lastCheckedAt)} Chile · Acción válida: {context.action}</small></div>
+      <div className="robot-issue-summary"><strong>#{issue.preset.sortOrder} {issue.preset.config.symbol}</strong><span>{issue.label}</span><small>Entorno: {context.environment} · Par: {context.symbol} · Última comprobación: {date(context.lastCheckedAt)} Chile · Acción válida: {context.action}</small></div>
       <p>{issue.reason}</p>
       {issue.retryAt&&<p role="status">Próximo reintento automático: {date(issue.retryAt)} Chile.</p>}
       {issue.pending&&<p className="hint">{issue.pending.startDeadlineAt?`Hora máxima de este reintento: ${date(issue.pending.startDeadlineAt)} Chile.`:'Este reintento no tiene hora máxima adicional.'}</p>}
@@ -44,7 +44,7 @@ export function RobotIssuesPanel({presets,jobs,error,busy,onRetry,onEdit,onCance
         {issue.canRetry?<button type="button" className="button primary" disabled={busy||limit.enabled&&!limit.time} onClick={()=>void onRetry(issue.preset,limit.enabled?limit.time:undefined)}>Reintentar ahora</button>:<span className="hint">{issue.pending?'Activación pendiente; espera o cancela la cola.':issue.retryAt?'Hay un reintento automático pendiente.':issue.label===STATUS_LABELS.stopping?'Detención solicitada; usa Reintentar detención en la tabla o tarjeta del robot.':issue.label===STATUS_LABELS.reviewExit?'Revisa la posición y vuelve a protegerla; no se habilita otra compra.':issue.label===STATUS_LABELS.pendingProtection?'Espera la confirmación de protección de Binance; no se habilita otra compra.':issue.label===STATUS_LABELS.partial||issue.label===STATUS_LABELS.unconfirmed||issue.label===STATUS_LABELS.validating?'Hay una orden o validación en curso; espera la conciliación sin reenviar.':issue.label==='Reintentando lectura'?'Se mantiene el seguimiento de la misma ejecución.':'Hay una ejecución o una orden por revisar; no se habilita otra compra.'}</span>}
         {issue.pending?.status==='queued'&&!issue.pending.id.startsWith('pending-')&&<button type="button" className="button secondary" disabled={busy} aria-label={`Cancelar reintento de ${context.symbol}`} onClick={()=>void onCancel(issue.pending!)}>Cancelar reintento</button>}
         <button type="button" className="button secondary" disabled={busy||!!issue.pending} aria-label={`Configurar ${context.symbol}`} onClick={()=>onEdit(issue.preset)}>Configurar</button>
-        {!issue.unprotected&&<button type="button" className="button secondary" aria-label={`Quitar alerta de ${context.symbol}`} onClick={()=>dismiss([issue.key])}>Quitar</button>}
+        {!issue.unprotected&&<button type="button" className="button secondary" aria-label={`Ocultar aviso de ${context.symbol}`} onClick={()=>dismiss([issue.key])}>Ocultar aviso</button>}
       </div>
     </li>;})}</ul>
     {issues.length>6&&<button type="button" className="button secondary" onClick={()=>setExpanded(value=>!value)}>{expanded?'Ver menos':`Ver los ${issues.length} robots`}</button>}

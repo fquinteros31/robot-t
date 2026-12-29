@@ -5,7 +5,7 @@ import type {Store} from './store';
 import type {ActivationQueue} from './activation-queue';
 import type {Bot,Environment,ExternalSaleSource,ManualProtectionResult,RobotPreset} from '../shared/types';
 import { ServiceDrainingError, type ServiceLifecycle } from './service-drain';
-import { entriesPaused, EntryPauseError } from './entry-pause';
+import { assertEntriesAllowed, entriesPaused } from './entry-pause';
 
 // The engine marks COMPLETED only after the SELL and its complete fills are verified.
 const saleConfirmed=(position:Bot)=>position.status==='COMPLETED'&&position.exitOrder?.status==='FILLED'&&!!position.finishedAt&&position.realizedPnl!==undefined;
@@ -68,7 +68,7 @@ export class AfterSaleStarts {
     return {...preset,afterSalePositionId:undefined,config:{...preset.config,scheduledLocal:undefined}};
   }
   async armConfigured(presetId:string,expected?:RobotPreset,receipt?:WaitCommit){
-    if(entriesPaused(this.store))throw new EntryPauseError();
+    assertEntriesAllowed(this.store);
     if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId);
     if(expected)this.requireUnchanged(expected);
@@ -86,7 +86,7 @@ export class AfterSaleStarts {
     return this.arm(preset.afterSalePositionId,presetId,receipt);
   }
   arm(positionId:string,presetId:string,receipt?:WaitCommit){
-    if(entriesPaused(this.store))throw new EntryPauseError();
+    assertEntriesAllowed(this.store);
     if(!this.admitting)throw new ServiceDrainingError();
     const preset=this.store.preset(presetId),position=this.source(positionId,preset);
     if(preset.afterSale?.positionId===positionId)return preset;

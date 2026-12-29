@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { api } from './api';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { api, getClientSession } from './api';
+import { emergencyConfirmedPaused } from './emergency-state';
+import { robotPermissionText, sessionValidityText } from './settings-access';
+import type { EmergencyStateController } from './useEmergencyState';
 import { Alert, Icon } from './ui-common';
 
 interface PasskeyView {
@@ -11,58 +14,28 @@ interface PasskeyView {
   lastUsedAt?: string;
 }
 
-interface EmergencyState {
-  paused: boolean;
-  reason?: string;
-  at?: string;
-  openEntries?: number;
-  queuedActivations?: number;
-}
-function emergencyView(value: unknown): EmergencyState {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { paused: false };
-  const record = value as Record<string, unknown>;
-  return {
-    paused: record.paused === true,
-    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
-    ...(typeof record.at === 'string' ? { at: record.at } : {}),
-    ...(typeof record.openEntries === 'number' ? { openEntries: record.openEntries } : {}),
-    ...(typeof record.queuedActivations === 'number' ? { queuedActivations: record.queuedActivations } : {}),
-  };
-}
-
-export function EmergencyPauseCard() {
-  const [state, setState] = useState<EmergencyState>({ paused: false });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const load = useCallback(async () => {
-    try {
-      setState(emergencyView(await api<unknown>('/emergency')));
-    } catch { /* Secondary status card; keep settings usable if unavailable. */ }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
-  async function pause() {
-    setBusy(true); setError('');
-    try {
-      setState(emergencyView(await api<unknown>('/emergency/pause', { reason: 'Pausa de emergencia desde Configuración' }, 'POST')));
-      window.dispatchEvent(new Event('spot-robot-lock'));
-    } catch (failure) { setError((failure as Error).message); }
-    finally { setBusy(false); }
-  }
-  async function resume() {
-    setBusy(true); setError('');
-    try {
-      setState(emergencyView(await api<unknown>('/emergency/resume', {}, 'POST')));
-    } catch (failure) { setError((failure as Error).message); }
-    finally { setBusy(false); }
-  }
+export function EmergencyPauseCard({ state }: { state: EmergencyStateController }) {
+  const { read, busy, pause, resume, reload: load } = state;
+  const confirmedPaused = emergencyConfirmedPaused(read);
+  const lastValue = read.phase === 'ready' ? read.value : read.phase === 'error' ? read.last : undefined;
+  const lastReadAt = read.phase === 'ready' ? read.readAt : read.phase === 'error' ? read.readAt : undefined;
+  const statusText = read.phase === 'loading'
+    ? 'Consultando pausa…'
+    : read.phase === 'error'
+      ? 'No se pudo confirmar el estado de las entradas'
+      : read.value.paused ? 'Entradas nuevas pausadas' : 'Entradas nuevas habilitadas';
   return <section className="settings-card emergency-card" aria-label="Pausa de emergencia de entradas">
     <h2><Icon name="shield"/>Pausa de emergencia</h2>
-    <p className="hint">Bloquea nuevas entradas y compras en cola. No liquida posiciones ni cancela stops; las salidas, protecciones y conciliación siguen funcionando. Pausar solo requiere tu sesión; reanudar exige confirmación con llave de acceso cuando hay una registrada.</p>
-    <p role="status"><strong>{state.paused ? 'Entradas nuevas pausadas' : 'Entradas nuevas habilitadas'}</strong>{state.paused && state.reason ? ` · ${state.reason}` : ''}</p>
-    {state.paused && <p className="hint">Órdenes de entrada ya enviadas que aún pueden ejecutarse: {state.openEntries ?? 0} · Activaciones en cola: {state.queuedActivations ?? 0}.</p>}
-    {error && <Alert onClose={() => setError('')}>{error}</Alert>}
+    <p className="hint">Pausa de entradas de este perfil. Bloquea nuevas entradas y compras en cola. No liquida posiciones ni cancela stops; las salidas, protecciones y conciliación siguen funcionando. Pausar solo requiere tu sesión; reanudar exige confirmación con llave de acceso cuando hay una registrada. Este estado no confirma conectividad ni disponibilidad para operar.</p>
+    <p role="status"><strong>{statusText}</strong>
+      {read.phase === 'ready' && read.value.paused && read.value.reason ? ` · ${read.value.reason}` : ''}
+      {read.phase === 'error' && lastValue ? <> · Último valor conocido: {lastValue.paused ? 'pausadas' : 'habilitadas'} · Sin actualizar{lastReadAt ? ` · ${new Date(lastReadAt).toLocaleString('es-CL', { timeZone: 'America/Santiago' })}` : ''}</> : ''}
+    </p>
+    {read.phase === 'error' && <p className="hint">{read.message}. Puedes solicitar una pausa aunque la lectura haya fallado; no se repetirá una solicitud ya enviada.</p>}
+    {confirmedPaused && <p className="hint">Órdenes de entrada ya enviadas que aún pueden ejecutarse: {lastValue?.openEntries ?? 'Sin información'} · Activaciones en cola: {lastValue?.queuedActivations ?? 'Sin información'}.</p>}
     <div className="settings-actions">
-      {state.paused
+      {read.phase === 'error' && <button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>Reintentar consulta</button>}
+      {confirmedPaused
         ? <button type="button" className="button primary" disabled={busy} onClick={() => void resume()}>Reanudar entradas</button>
         : <button type="button" className="button danger" disabled={busy} onClick={() => void pause()}>Pausar nuevas entradas</button>}
     </div>
@@ -101,6 +74,14 @@ export function InvitationsSettings() {
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  // The one-time invitation link lives only in memory: never in the internal
+  // navigation URL, storage, analytics or diagnostics. Drop it on unmount
+  // or profile change.
+  useEffect(() => {
+    const clear = () => setCreated(undefined);
+    window.addEventListener('spot-profile-changed', clear);
+    return () => { window.removeEventListener('spot-profile-changed', clear); clear(); };
+  }, []);
   if (unavailable) return null;
 
   async function create(event: FormEvent) {
@@ -133,7 +114,7 @@ export function InvitationsSettings() {
 
   return <section className="settings-card invitations-card" aria-label="Invitaciones privadas">
     <h2><Icon name="shield"/>Invitaciones privadas</h2>
-    <p className="hint">El enlace dura 24 horas y se usa una sola vez. Al aceptarlo, la persona obtiene un perfil sin fecha de vencimiento con sus propios robots, historial y conexiones a Binance y Telegram.</p>
+    <p className="hint">El enlace dura 24 horas y se usa una sola vez. Al aceptarlo, la persona obtiene un perfil sin fecha de vencimiento con sus propios robots, historial y conexiones a Binance y Telegram. El enlace se muestra una sola vez en esta página: no se guarda en la URL de navegación, en analítica ni en diagnósticos; compártelo por un canal seguro y ocúltalo al terminar.</p>
     {error && <Alert onClose={() => setError('')}>{error}</Alert>}
     {notice && <p className="test-result" role="status">{notice}</p>}
     {created && <div className="test-result" role="status">
@@ -176,19 +157,38 @@ export function PasskeysSettings() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Availability of the passkey endpoint must be confirmed before offering
+  // controls — especially in local mode, where a failed check must not
+  // present register/revoke/recovery actions as if keys were manageable.
+  const [availability, setAvailability] = useState<'loading'|'ready'|'unavailable'>('loading');
+  const [loadError, setLoadError] = useState('');
+  const clientSession = getClientSession();
+  const remote = clientSession.mode === 'vps' || clientSession.mode === 'local-google';
 
   const load = useCallback(async () => {
     try {
       const value = await api<{ passkeys?: unknown; recoveryCodesRemaining?: unknown; robotUnlockUntil?:number }>('/security/passkeys');
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        setUnlockUntil(value.robotUnlockUntil??0);
-        setNow(Date.now());
-        setPasskeys(Array.isArray(value.passkeys) ? value.passkeys.filter((item): item is PasskeyView => !!item && typeof item === 'object' && typeof (item as PasskeyView).id === 'string') : []);
-        setRemaining(typeof value.recoveryCodesRemaining === 'number' ? value.recoveryCodesRemaining : 0);
-      }
-    } catch { /* Keep settings usable when the endpoint is not mocked or unavailable. */ }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('No se pudo comprobar la disponibilidad de llaves.');
+      setUnlockUntil(value.robotUnlockUntil??0);
+      setNow(Date.now());
+      setPasskeys(Array.isArray(value.passkeys) ? value.passkeys.filter((item): item is PasskeyView => !!item && typeof item === 'object' && typeof (item as PasskeyView).id === 'string') : []);
+      setRemaining(typeof value.recoveryCodesRemaining === 'number' ? value.recoveryCodesRemaining : 0);
+      setAvailability('ready');
+      setLoadError('');
+    } catch (failure) {
+      setAvailability('unavailable');
+      setLoadError((failure as Error).message || 'No se pudo comprobar la disponibilidad de llaves.');
+    }
   }, []);
   useEffect(() => { void load(); }, [load]);
+
+  // Recovery codes and the recovery-code field are sensitive one-time values
+  // kept only in memory: clear them on unmount or profile change.
+  useEffect(() => {
+    const clear = () => { setCodes([]); setRecoveryCode(''); };
+    window.addEventListener('spot-profile-changed', clear);
+    return () => { window.removeEventListener('spot-profile-changed', clear); clear(); };
+  }, []);
 
   async function register(event: FormEvent) {
     event.preventDefault();
@@ -249,10 +249,17 @@ export function PasskeysSettings() {
   return <section className="settings-card passkeys-card" aria-label="Llaves de acceso y recuperación">
     <h2><Icon name="shield"/>Llaves de acceso y recuperación</h2>
     <p className="hint">Tu llave de acceso (passkey) permite crear, editar, activar y detener robots reales durante una hora en esta sesión. Cambiar conexiones, límites o llaves requiere una verificación aparte.</p>
-    {unlockUntil>now&&<div className="robot-grant">
-      <strong>Operaciones autorizadas · {Math.ceil((unlockUntil-now)/60_000)} min restantes</strong>
-      <button type="button" className="button secondary" disabled={busy} onClick={()=>void lock()}>Bloquear ahora</button>
-    </div>}
+    <p className="hint">{sessionValidityText(remote, clientSession.remembered)}</p>
+    {availability === 'loading' && <p className="test-result" role="status">Comprobando disponibilidad de llaves…</p>}
+    {availability === 'unavailable' && <>
+      <Alert>{loadError}{remote ? '' : ' En modo local se comprueba la disponibilidad de llaves antes de ofrecer controles.'}</Alert>
+      <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>Reintentar comprobación</button></div>
+    </>}
+    {availability === 'ready' && <>
+    <div className="robot-grant">
+      <strong>{robotPermissionText(unlockUntil, now)}</strong>
+      {unlockUntil>now&&<button type="button" className="button secondary" disabled={busy} onClick={()=>void lock()}>Bloquear ahora</button>}
+    </div>
     {passkeys.length === 1 && <p className="hint">Solo tienes una llave. Registra una segunda en otro dispositivo para no depender de un solo equipo.</p>}
     {passkeys.length === 0 && remaining > 0 && <p className="hint">Puedes retirar una llave perdida con un código de recuperación y registrar una nueva llave antes de operar.</p>}
     {error && <Alert onClose={() => setError('')}>{error}</Alert>}
@@ -267,8 +274,9 @@ export function PasskeysSettings() {
     </form>
     <label className="field">Código de recuperación de un uso (solo si perdiste el dispositivo)<input type="password" value={recoveryCode} onChange={event => setRecoveryCode(event.target.value)} autoComplete="off" spellCheck={false} placeholder="XXXX-XXXX-XXXX-XXXX" disabled={busy}/></label>
     <p className="hint">Para retirar una llave perdida, llena este campo antes de pulsar «Retirar». Al usar un código se cierran las sesiones abiertas y deberás registrar una llave nueva antes de operar.</p>
-    <p className="hint">Códigos de recuperación disponibles: {remaining}. Al generar códigos nuevos se revocan los anteriores.</p>
+    <p className="hint">Códigos de recuperación disponibles: {remaining}. Al generar códigos nuevos se revocan los anteriores. Los códigos se muestran solo en esta página: no se guardan en la URL, en analítica ni en diagnósticos.</p>
     <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void generateRecovery()}>Generar códigos de recuperación</button></div>
     {codes.length > 0 && <div className="test-result" role="status"><strong>Guárdalos ahora en un lugar privado. Solo se muestran una vez.</strong><pre>{codes.join('\n')}</pre><button type="button" className="button secondary" onClick={()=>setCodes([])}>Ocultar códigos</button></div>}
+    </>}
   </section>;
 }

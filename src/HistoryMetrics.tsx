@@ -4,10 +4,10 @@ import {displayNumber} from './format-number';
 type Stats=ReturnType<typeof realizedSummary>;
 const amount=(value?:number)=>value===undefined?'—':displayNumber(value,2,4)+' USDT';
 
-export function HistoryMetrics({stats:s}:{stats:Stats}){
+export function HistoryMetrics({stats:s,scopeLabel}:{stats:Stats;scopeLabel?:string}){
   if(!s.completed&&!s.missing)return null;
   return <section className="history-metrics" aria-label="Rendimiento de operaciones finalizadas">
-    <div><strong>Operaciones con resultado · {s.completed}</strong>
+    <div><strong>Operaciones con resultado · {s.completed}</strong>{scopeLabel&&<span> {scopeLabel}</span>}
       <span>{s.wins} con ganancia · {s.losing} con pérdida · {s.flat} en cero</span>
     </div>
     {s.completed>0&&<dl>

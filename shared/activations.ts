@@ -20,6 +20,116 @@ export interface ActivationReceipt {
   jobs:ActivationJob[];
   retired?:true;
 }
+const ACTIVATION_ENVIRONMENTS:ReadonlySet<string>=new Set(['demo','testnet','real']);
+const ACTIVATION_JOB_STATUSES:ReadonlySet<string>=new Set(['queued','running','completed','failed','cancelled','expired']);
+const ACTIVATION_RECEIPT_STATES:ReadonlySet<string>=new Set(['checking','queued','waitingSale','existing','rejected']);
+const ACTIVATION_REASON_CODES:ReadonlySet<string>=new Set(['PREPARATION_INTERRUPTED','NOT_ACCEPTED']);
+
+function isRecord(value:unknown):value is Record<string,unknown>{
+  return !!value&&typeof value==='object'&&!Array.isArray(value);
+}
+function nonEmptyText(value:unknown):string|undefined{
+  return typeof value==='string'&&value.trim()?value:undefined;
+}
+function optionalText(value:unknown):string|undefined{
+  return typeof value==='string'&&value?value:undefined;
+}
+
+/** M42: adaptador runtime de un trabajo de la cola; null si falta un campo crítico. */
+export function decodeActivationJob(value:unknown):ActivationJob|null{
+  if(!isRecord(value))return null;
+  const id=nonEmptyText(value.id),presetId=nonEmptyText(value.presetId),symbol=nonEmptyText(value.symbol);
+  if(!id||!presetId||!symbol)return null;
+  if(typeof value.environment!=='string'||!ACTIVATION_ENVIRONMENTS.has(value.environment))return null;
+  if(typeof value.status!=='string'||!ACTIVATION_JOB_STATUSES.has(value.status))return null;
+  const createdAt=optionalText(value.createdAt);
+  if(!createdAt||!Number.isFinite(Date.parse(createdAt)))return null;
+  const finishedAt=optionalText(value.finishedAt);
+  const retryAt=optionalText(value.retryAt);
+  const startDeadlineAt=optionalText(value.startDeadlineAt);
+  const error=optionalText(value.error);
+  const retryCount=typeof value.retryCount==='number'&&Number.isInteger(value.retryCount)&&value.retryCount>=0?value.retryCount:undefined;
+  return {
+    id,presetId,symbol,
+    environment:value.environment as Environment,
+    status:value.status as ActivationJob['status'],
+    createdAt,
+    ...(retryAt?{retryAt}:{}),
+    ...(retryCount!==undefined?{retryCount}:{}),
+    ...(startDeadlineAt?{startDeadlineAt}:{}),
+    ...(finishedAt?{finishedAt}:{}),
+    ...(error?{error}:{}),
+  };
+}
+
+/** Lista de la cola: un cuerpo que no es lista válida no se interpreta como cola vacía. */
+export function decodeActivationJobs(value:unknown):ActivationJob[]|null{
+  if(!Array.isArray(value))return null;
+  const jobs:ActivationJob[]=[];
+  for(const entry of value){
+    const job=decodeActivationJob(entry);
+    if(!job)return null;
+    jobs.push(job);
+  }
+  return jobs;
+}
+
+function decodeActivationReceiptRow(value:unknown):ActivationReceiptRow|null{
+  if(!isRecord(value))return null;
+  const presetId=nonEmptyText(value.presetId),symbol=nonEmptyText(value.symbol),activationId=nonEmptyText(value.activationId);
+  if(!presetId||!symbol||!activationId)return null;
+  if(typeof value.environment!=='string'||!ACTIVATION_ENVIRONMENTS.has(value.environment))return null;
+  if(typeof value.state!=='string'||!ACTIVATION_RECEIPT_STATES.has(value.state))return null;
+  const positionId=optionalText(value.positionId);
+  const reason=optionalText(value.reason);
+  return {
+    presetId,symbol,activationId,
+    environment:value.environment as Environment,
+    state:value.state as ActivationReceiptRow['state'],
+    ...(positionId?{positionId}:{}),
+    ...(typeof value.reasonCode==='string'&&ACTIVATION_REASON_CODES.has(value.reasonCode)
+      ?{reasonCode:value.reasonCode as ActivationReceiptRow['reasonCode']}:{}),
+    ...(reason?{reason}:{}),
+  };
+}
+
+/**
+ * M42: adaptador runtime del recibo de activación. Exige versión, el
+ * identificador esperado cuando se pasa, fechas legibles y filas/trabajos
+ * bien formados; devuelve solo los campos públicos conocidos.
+ */
+export function decodeActivationReceipt(value:unknown,expectedOperationId?:string):ActivationReceipt|null{
+  if(!isRecord(value)||value.version!==1)return null;
+  const operationId=nonEmptyText(value.operationId);
+  if(!operationId||(expectedOperationId&&operationId!==expectedOperationId))return null;
+  const createdAt=optionalText(value.createdAt);
+  if(!createdAt||!Number.isFinite(Date.parse(createdAt)))return null;
+  if(!Array.isArray(value.rows)||!Array.isArray(value.jobs))return null;
+  const rows:ActivationReceiptRow[]=[];
+  for(const entry of value.rows){
+    const row=decodeActivationReceiptRow(entry);
+    if(!row)return null;
+    rows.push(row);
+  }
+  const jobs=decodeActivationJobs(value.jobs);
+  if(!jobs)return null;
+  return {
+    version:1,operationId,createdAt,rows,jobs,
+    ...(value.retired===true?{retired:true as const}:{}),
+  };
+}
+
+export function decodeActivationReceiptList(value:unknown):ActivationReceipt[]|null{
+  if(!Array.isArray(value))return null;
+  const receipts:ActivationReceipt[]=[];
+  for(const entry of value){
+    const receipt=decodeActivationReceipt(entry);
+    if(!receipt)return null;
+    receipts.push(receipt);
+  }
+  return receipts;
+}
+
 export interface ActivationProposal {
   id:string;
   account:string|null;

@@ -12,6 +12,38 @@ export function repeatReferencePatch(config:BotConfig,mode:NonNullable<BotConfig
   ...(mode==='attempt'&&!validRange(config.loopDropWindowMinutes,1/60,1440)?{loopDropWindowMinutes:undefined}:{}),
   ...(mode==='rolling-high'&&!validRange(config.loopEntryTimeoutSeconds,1,86400)?{loopEntryTimeoutSeconds:undefined}:{})};
 }
+/** Campos que el motor reevalúa en cada chequeo de una ejecución viva (M19). */
+export const LIVE_PROPAGATED_FIELDS=[
+  'loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopEntryTimeoutSeconds',
+  'loopActivationDropPercent','loopDropReference','loopDropWindowMinutes','nearLow','cancelDropPercent',
+  'cancelRisePercent','cancelRiseMode','cancelOpenDropPercent','cancelOpenDropMode','weaknessPercent',
+  'activationTimeoutSeconds','cancelAfterMinutes','pullback','pursuit',
+] as const;
+export type LivePropagatedField=typeof LIVE_PROPAGATED_FIELDS[number];
+const LOOP_ONLY_FIELDS=new Set<string>(['loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopEntryTimeoutSeconds','loopActivationDropPercent','loopDropReference','loopDropWindowMinutes','nearLow']);
+/**
+ * Compara el borrador contra la configuración guardada: los campos propagados
+ * pueden afectar el intento actual (los de repetición, solo si se cumplen sus
+ * condiciones); el resto aplicará en una entrada futura.
+ */
+export function liveEditEffects(original:BotConfig,draft:BotConfig):Array<{field:string;effect:'current'|'future';conditional?:boolean}>{
+  const effects:Array<{field:string;effect:'current'|'future';conditional?:boolean}>=[];
+  const propagated=new Set<string>(LIVE_PROPAGATED_FIELDS);
+  for(const field of LIVE_PROPAGATED_FIELDS){
+    if(JSON.stringify(original[field])!==JSON.stringify(draft[field])){
+      effects.push({field,effect:'current',...(LOOP_ONLY_FIELDS.has(field)?{conditional:true}:{})});
+    }
+  }
+  const keys=new Set([...Object.keys(original),...Object.keys(draft)]);
+  for(const field of keys){
+    if(propagated.has(field))continue;
+    if(JSON.stringify((original as unknown as Record<string,unknown>)[field])!==JSON.stringify((draft as unknown as Record<string,unknown>)[field])){
+      effects.push({field,effect:'future'});
+    }
+  }
+  return effects;
+}
+
 export function repeatDropPatch(config:BotConfig,enabled:boolean):Partial<BotConfig>{
  return {loopActivationDropPercent:enabled?-5:undefined,...(!enabled?{
   ...(!validRange(config.loopEntryTimeoutSeconds,1,86400)?{loopEntryTimeoutSeconds:undefined}:{}),

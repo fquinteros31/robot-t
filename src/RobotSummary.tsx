@@ -1,5 +1,6 @@
 import type {BotConfig,Environment,PursuitConfig} from '../shared/types';
 import {normalizeSymbol} from '../shared/symbol';
+import {chileScheduleLabel} from '../shared/schedule';
 
 const number=(value?:number)=>Number.isFinite(value)?String(value).replace('.',','):'—';
 const pct=(n?:number)=>number(n)+' %';
@@ -19,9 +20,9 @@ function Route({name,rule,condition}:{name:string;rule:PursuitConfig;condition?:
 
 export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;environment:Environment;afterSale:boolean}){
   const start=afterSale?'Tras confirmar la venta vinculada':c.scheduledLocal?
-    (c.scheduledLocal.split('T').pop()+' · Hora de Chile'):'Al activar el robot';
+    chileScheduleLabel(c.scheduledLocal):'Al activar el robot';
   const capital=c.capitalMode==='amount'?number(c.capital)+' USDT':pct(c.capital)+' del saldo USDT';
-  return <section className="robot-summary" tabIndex={-1} aria-label="Revisión antes de guardar">
+  return <section className="robot-summary" data-nav-section="review" tabIndex={-1} aria-label="Revisión antes de guardar">
     <h3>Revisión antes de guardar</h3>
     <p>Revisa los valores antes de guardar. Cada entrada tiene su propia salida.</p>
     <div className="summary-grid">
@@ -38,7 +39,7 @@ export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;
       {!c.loop&&c.pullback&&<Route name="Rebote desde máximo" rule={c.pullback}
         condition={'Subida mínima de '+pct(c.pullback.minRisePercent)+' y corrección mínima de '+pct(c.pullback.minDropPercent)}/>}
       <div><h4>Venta y límites</h4>
-        <p>Venta del {pct(c.sellPercent)} de la cantidad disponible</p>
+        <p>Venta del {pct(c.sellPercent)} de la cantidad disponible{c.sellPercent<100&&<> Se venderá {pct(c.sellPercent)}. El {pct(100-c.sellPercent)} restante quedará fuera de esta salida.</>}</p>
         {c.stopProtection&&<p>Protección por tramos · {c.stopProtection.name}</p>}
         {!c.loop&&c.cancelDropPercent!==undefined&&<p>Cancelar por caída del {pct(c.cancelDropPercent)}</p>}
         {c.nearLow&&<p>Distancia al mínimo · {pct(c.nearLow.distancePercent)}</p>}
@@ -50,19 +51,23 @@ export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;
   </section>;
 }
 
-export function FormNavigation({loop,real}:{loop:boolean;real:boolean}){
+export function FormNavigation({loop,real,activeSection,errorsBySection,enabledBySection}:{loop:boolean;real:boolean;activeSection?:string;errorsBySection?:Record<string,number>;enabledBySection?:Record<string,number>}){
+  void loop;
   const sections=[
-    ['.compact-basics','Cuenta y capital'],['.compact-execution','Inicio'],['.compact-strategy','Condiciones'],
-    ['.compact-exit','Salida'],['.robot-summary','Revisión']
-  ];
+    ['basics','.compact-basics','Cuenta y capital'],['execution','.compact-execution','Inicio'],['conditions','.compact-strategy','Condiciones'],
+    ['exit','.compact-exit','Salida'],['review','.robot-summary','Revisión']
+  ] as const;
   return <nav className="form-nav" aria-label="Secciones del robot">
     {real&&<strong>REAL</strong>}
-    {sections.map(([selector,label])=><button key={selector} type="button" onClick={event=>{
-      const section=event.currentTarget.form?.querySelector<HTMLElement>(selector);
-      if(!section)return;
-      section.tabIndex=-1;
-      section.focus({preventScroll:true});
-      section.scrollIntoView({block:'start',inline:'nearest'});
-    }}>{label}</button>)}
+    {sections.map(([id,selector,label])=>{
+      const errors=errorsBySection?.[id]??0,enabled=enabledBySection?.[id]??0;
+      return <button key={id} type="button" aria-current={activeSection===id?'location':undefined} onClick={event=>{
+        const section=event.currentTarget.form?.querySelector<HTMLElement>(selector);
+        if(!section)return;
+        section.tabIndex=-1;
+        section.focus({preventScroll:true});
+        section.scrollIntoView({block:'start',inline:'nearest'});
+      }}>{label}{errors>0&&<span className="negative"> · {errors} errores</span>}{enabled>0&&<span> ({enabled} activas)</span>}</button>;
+    })}
   </nav>;
 }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../server/store';
 import { BStocksReader, bstockProducts } from '../server/bstocks';
-import { visibleRetracement } from '../shared/bstocks';
+import { buildRobotIndex, compareBStockSortValues, createBStockFilterStore, formatBStockDataAge, hasAnyRobot, visibleRetracement } from '../shared/bstocks';
 
 test('catalog uses the Binance tag, retains suspended markets, and ignores misleading suffixes',()=>{
   assert.deepEqual(bstockProducts([
@@ -110,7 +110,7 @@ test('trading priority prevents catalog and statistics network reads',async()=>{
   const store=new Store(':memory:');let calls=0;
   try{
     const reader=new BStocksReader(store,()=>false,(async()=>{calls++;throw new Error('unexpected');}) as typeof fetch);
-    await reader.refresh();assert.equal(reader.stats('TSLABUSDT',7,'10:29').pending,false);assert.equal(calls,0);
+    await reader.refresh();assert.equal(reader.stats('TSLABUSDT',7,'10:29').pending,false);assert.equal(reader.stats('TSLABUSDT',7,'10:29').sessionState,'paused');assert.equal(calls,0);
   }finally{store.close();}
 });
 test('statistics use configured session opening, rolling lows and minute comparison',async t=>{
@@ -169,6 +169,7 @@ test('matching live and closed ranges use one quote and one set of session metri
       assert.fail('Session calculation still pending');
     }
     const live=await read();
+    assert.equal(live.sessionState,'live');
     assert.deepEqual(live.session,live.comparison);
     assert.equal(live.session?.fromPrice,57.65);
     assert.equal(live.price,58.90);
@@ -181,12 +182,14 @@ test('matching live and closed ranges use one quote and one set of session metri
     assert.equal(quoteReads,2);
     now=Date.parse(close)+60_000;
     const closed=await read(close);
+    assert.equal(closed.sessionState,'closed');
     assert.deepEqual(closed.session,closed.comparison);
     assert.equal(closed.session?.toPrice,58);
     assert.equal((await read()).comparison?.toPrice,59.10);
     now=Date.parse('2026-12-10T13:00:00Z');
     allowed=false;
     assert.equal(reader.stats(symbol,7,'11:29').session,undefined);
+    assert.equal(reader.stats(symbol,7,'11:29').sessionState,'out-of-session');
   }finally{store.close();}
 });
 test('retracement only appears above the chosen peak rise threshold',()=>{
@@ -194,4 +197,92 @@ test('retracement only appears above the chosen peak rise threshold',()=>{
   assert.equal(visibleRetracement(5,60,3),60);
   assert.equal(visibleRetracement(5,120,3),120);
   assert.equal(visibleRetracement(5,0,3),0);
+});
+test('filter storage validates per field and keeps applied values in memory when storage throws',()=>{
+  const keyFor=(key:string)=>`${key}.default`,today=()=>'2026-12-02';
+  const backing=new Map<string,string>([['bstocks-days.default','0'],['bstocks-start.default','25:00'],['bstocks-end.default','17:15'],['bstocks-until-now.default','false'],['bstocks-peak-threshold.default','-2']]);
+  const backend={getItem:(key:string)=>backing.get(key)??null,setItem:(key:string,value:string)=>{backing.set(key,value);}};
+  const store=createBStockFilterStore(backend,keyFor,today);
+  const loaded=store.load();assert.equal(loaded.storageUnavailable,false);
+  assert.deepEqual(loaded.filters,{days:'7',day:'2026-12-02',start:'10:30',end:'17:15',now:false,peakThreshold:'3'});
+  assert.equal(store.save({...loaded.filters,days:'14',start:'13:45',now:true}),true);
+  assert.deepEqual(store.load().filters,{days:'14',day:'2026-12-02',start:'13:45',end:'17:15',now:true,peakThreshold:'3'});
+
+  const blockedStore=createBStockFilterStore({getItem:()=>{throw new Error('blocked');},setItem:()=>{throw new Error('blocked');}},keyFor,today);
+  const blockedLoad=blockedStore.load();assert.equal(blockedLoad.storageUnavailable,true);
+  assert.deepEqual(blockedLoad.filters,{days:'7',day:'2026-12-02',start:'10:30',end:'18:00',now:true,peakThreshold:'3'});
+  assert.equal(blockedStore.save({...blockedLoad.filters,days:'21',start:'09:15'}),false);
+  const kept=blockedStore.load();assert.equal(kept.storageUnavailable,true);
+  assert.equal(kept.filters.days,'21');assert.equal(kept.filters.start,'09:15');
+
+  const partialBacking=new Map<string,string>();
+  const partialBackend={getItem:(key:string)=>partialBacking.get(key)??null,setItem:(key:string,value:string)=>{if(key.startsWith('bstocks-days'))throw new Error('blocked');partialBacking.set(key,value);}};
+  const partialStore=createBStockFilterStore(partialBackend,keyFor,today);
+  assert.equal(partialStore.save({days:'30',day:'2026-12-02',start:'08:00',end:'18:00',now:true,peakThreshold:'3'}),false);
+  assert.equal(partialStore.load().filters.days,'30');assert.equal(partialStore.load().filters.start,'08:00');
+  const fresh=createBStockFilterStore(partialBackend,keyFor,today).load();
+  assert.equal(fresh.filters.days,'7');assert.equal(fresh.filters.start,'08:00');
+});
+test('robot index groups by symbol in one pass and counts environments separately',()=>{
+  type Cfg={symbol:string;loop?:boolean;scheduledLocal?:string};
+  const preset=(id:string,environment:string,config:Cfg)=>({id,environment,sortOrder:1,config});
+  const index=buildRobotIndex([
+    preset('a','demo',{symbol:'TSLABUSDT',scheduledLocal:'2026-12-03T10:29'}),
+    preset('b','real',{symbol:'TSLABUSDT',scheduledLocal:'2026-12-03T11:00'}),
+    preset('c','demo',{symbol:'TSLABUSDT'}),
+    preset('d','testnet',{symbol:'TSLABUSDT',loop:true,scheduledLocal:'2026-12-03T10:29'}),
+    preset('e','real',{symbol:'AAPLBUSDT',loop:true}),
+  ]);
+  const tsl=index.get('TSLABUSDT')!;
+  assert.deepEqual(tsl.scheduled.map(p=>p.id),['a','b']);
+  assert.deepEqual(tsl.scheduled.map(p=>p.environment),['demo','real']);
+  assert.deepEqual(tsl.now.map(p=>p.id),['c']);
+  assert.deepEqual(tsl.repeat.map(p=>p.id),['d']);
+  assert.equal(tsl.scheduled.length+(tsl.now.length+tsl.repeat.length),4);
+  assert.equal(hasAnyRobot(tsl),true);
+  assert.equal(index.get('AAPLBUSDT')?.repeat.length,1);
+  assert.equal(hasAnyRobot(index.get('MSFTBUSDT')),false);
+});
+test('missing sort values stay last in both directions and data age reads in Chilean Spanish labels',()=>{
+  assert.ok(compareBStockSortValues(1,undefined,1)<0);
+  assert.ok(compareBStockSortValues(1,undefined,-1)<0);
+  assert.ok(compareBStockSortValues(undefined,2,1)>0);
+  assert.ok(compareBStockSortValues(undefined,2,-1)>0);
+  assert.ok(compareBStockSortValues(Number.NaN,2,-1)>0);
+  assert.ok(compareBStockSortValues(2,Number.POSITIVE_INFINITY,1)<0);
+  assert.equal(compareBStockSortValues(undefined,undefined,-1),0);
+  assert.ok(compareBStockSortValues(2,10,1)<0);
+  assert.ok(compareBStockSortValues(2,10,-1)>0);
+  assert.ok(compareBStockSortValues('B','A',1)>0);
+  const now=Date.parse('2026-12-02T15:00:00Z'),ago=(ms:number)=>new Date(now-ms).toISOString();
+  assert.equal(formatBStockDataAge(ago(0),now),'hace pocos segundos');
+  assert.equal(formatBStockDataAge(ago(30_000),now),'hace 30 s');
+  assert.equal(formatBStockDataAge(ago(5*60_000),now),'hace 5 min');
+  assert.equal(formatBStockDataAge(ago(2*3_600_000),now),'hace 2 h');
+  assert.equal(formatBStockDataAge(ago(49*3_600_000),now),'hace 2 d');
+  assert.equal(formatBStockDataAge(ago(-60_000),now),'hace pocos segundos');
+  assert.equal(formatBStockDataAge('not-a-date',now),undefined);
+  assert.equal(formatBStockDataAge(undefined,now),undefined);
+});
+test('session distinguishes provider failure from paused and out-of-session reads',async t=>{
+  let now=Date.parse('2026-12-09T15:00:01Z');t.mock.method(Date,'now',()=>now);
+  const store=new Store(':memory:'),symbol='RKLBBUSDT';
+  store.set(`bstocks-base:${symbol}:11:29`,{version:2,at:new Date(now).toISOString(),price:57.77});
+  store.set(`bstocks-low:${symbol}:7`,{at:new Date(now).toISOString(),low:55});
+  const request=(async()=>Response.json([])) as typeof fetch;
+  try{
+    const reader=new BStocksReader(store,()=>true,request);
+    const pending=reader.stats(symbol,7,'11:29');
+    assert.equal(pending.session,undefined);assert.equal(pending.sessionPending,true);assert.equal(pending.sessionState,'pending');
+    for(let i=0;i<100;i++){
+      const metric=reader.stats(symbol,7,'11:29');if(metric.sessionState==='error')break;
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    const failed=reader.stats(symbol,7,'11:29');
+    assert.equal(failed.sessionState,'error');assert.match(failed.sessionError!,/Sin precio/);assert.equal(failed.sessionPending,false);
+    const pausedReader=new BStocksReader(store,()=>false,request);
+    assert.equal(pausedReader.stats('AAPLBUSDT',7,'11:29').sessionState,'paused');
+    now=Date.parse('2026-12-12T15:00:00Z');
+    assert.equal(pausedReader.stats('AAPLBUSDT',7,'11:29').sessionState,'out-of-session');
+  }finally{store.close();}
 });

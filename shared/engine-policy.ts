@@ -68,6 +68,13 @@ export function openCancellationReason(bot:Bot,phase:'touch'|'at-start'):'rise'|
   if(openGuardEnabled(bot.config,'open-drop',phase)&&current.lte(open.mul(D(100).sub(bot.config.cancelOpenDropPercent!))))return 'open-drop';
 }
 
+// Pure session-rise math only (M40 phase 1): has the current price reached
+// reference*(1+percent/100)? Decimal comparison, equality at the limit counts.
+// Engine keeps the already-stopped case, modality/threshold/reference guards,
+// timestamp, message, persistence and loop disabling around this predicate.
+export const sessionRiseReached=(current:Decimal.Value,reference:Decimal.Value,percent:Decimal.Value)=>
+  D(current).gte(D(reference).mul(D(1).add(D(percent).div(100))));
+
 export const loopRiseMessage=(bot:Pick<Bot,'config'|'loopSessionStartPrice'>)=>
   `Nuevas compras detenidas: subida de ${bot.config.loopStopRisePercent}% desde el precio inicial de sesión ${bot.loopSessionStartPrice}. No se reanuda automáticamente; una compra existente conserva su salida.`;
 

@@ -76,6 +76,22 @@ export function estimateJsonBytes(value:unknown):number{
   return new TextEncoder().encode(json).length;
 }
 
+export interface CsvImportBody {
+  presets: PresetImportInput[];
+  expected: Array<{id?:string;revision?:number;rowNumber:number}>;
+}
+
+/** Construye una sola vez el cuerpo final del envío, incluyendo `expected`. */
+export function buildCsvImportBody(
+  rows: PresetImportInput[],
+  previewRows: ReadonlyArray<Pick<CsvImportRowPreview,'existingId'|'existingRevision'|'rowNumber'>>,
+): CsvImportBody {
+  return {
+    presets: rows,
+    expected: previewRows.map(row=>({id:row.existingId,revision:row.existingRevision,rowNumber:row.rowNumber})),
+  };
+}
+
 export function hasManualSaleSource(preset:Pick<RobotPreset,'afterSalePositionId'|'afterSaleExternal'>):boolean{
   return Boolean(preset.afterSalePositionId||preset.afterSaleExternal);
 }
@@ -166,5 +182,96 @@ export function previewPresetImport(
     conflicts:rows.filter(row=>row.action==='conflict').length,
     jsonBytes,
     limitsExceeded,
+  };
+}
+
+/**
+ * M42: resultado portable de importar configuraciones y previsualización.
+ * Solo conteos y nombres de validación diferida: ningún robot interno,
+ * ruta ni credencial viaja en estos cuerpos.
+ */
+export interface PresetImportResult {
+  created:number;
+  updated:number;
+  total:number;
+  deferred?:string[];
+  validationDeferred?:boolean;
+}
+
+function isRecord(value:unknown):value is Record<string,unknown>{
+  return !!value&&typeof value==='object'&&!Array.isArray(value);
+}
+function nonNegativeInt(value:unknown):number|undefined{
+  return typeof value==='number'&&Number.isInteger(value)&&value>=0?value:undefined;
+}
+function stringList(value:unknown):string[]|undefined{
+  return Array.isArray(value)&&value.every(item=>typeof item==='string')?[...value as string[]]:undefined;
+}
+const IMPORT_ENVIRONMENTS:ReadonlySet<string>=new Set(['demo','testnet','real']);
+const IMPORT_ACTIONS:ReadonlySet<string>=new Set(['create','update','conflict']);
+
+function decodeImportPreviewRow(value:unknown):CsvImportRowPreview|undefined{
+  if(!isRecord(value))return undefined;
+  const rowNumber=nonNegativeInt(value.rowNumber);
+  if(rowNumber===undefined||rowNumber<2)return undefined;
+  if(typeof value.identity!=='string'||!value.identity.trim())return undefined;
+  if(typeof value.symbol!=='string'||!value.symbol.trim())return undefined;
+  if(typeof value.environment!=='string'||!IMPORT_ENVIRONMENTS.has(value.environment))return undefined;
+  if(!IMPORT_ACTIONS.has(value.action as string))return undefined;
+  const changes=stringList(value.changes),conflicts=stringList(value.conflicts),warnings=stringList(value.warnings);
+  if(!changes||!conflicts||!warnings)return undefined;
+  const existingEnvironment=typeof value.existingEnvironment==='string'&&IMPORT_ENVIRONMENTS.has(value.existingEnvironment)
+    ?value.existingEnvironment as Environment:undefined;
+  const existingId=typeof value.existingId==='string'&&value.existingId.trim()?value.existingId:undefined;
+  const existingRevision=nonNegativeInt(value.existingRevision);
+  return {
+    rowNumber,
+    identity:value.identity,
+    symbol:value.symbol,
+    environment:value.environment as Environment,
+    ...(existingEnvironment?{existingEnvironment}:{}),
+    ...(existingId?{existingId}:{}),
+    ...(existingRevision!==undefined?{existingRevision}:{}),
+    action:value.action as CsvImportRowPreview['action'],
+    changes,conflicts,warnings,
+  };
+}
+
+/** Adaptador runtime de la previsualización; null si el cuerpo no la describe. */
+export function decodeCsvImportPreview(value:unknown):CsvImportPreview|null{
+  if(!isRecord(value)||!Array.isArray(value.rows))return null;
+  const rows:CsvImportRowPreview[]=[];
+  for(const entry of value.rows){
+    const row=decodeImportPreviewRow(entry);
+    if(!row)return null;
+    rows.push(row);
+  }
+  const created=nonNegativeInt(value.created),updated=nonNegativeInt(value.updated),conflicts=nonNegativeInt(value.conflicts);
+  const jsonBytes=nonNegativeInt(value.jsonBytes);
+  const limitsExceeded=stringList(value.limitsExceeded);
+  if(created===undefined||updated===undefined||conflicts===undefined||jsonBytes===undefined||!limitsExceeded)return null;
+  if(created!==rows.filter(row=>row.action==='create').length
+    ||updated!==rows.filter(row=>row.action==='update').length
+    ||conflicts!==rows.filter(row=>row.action==='conflict').length)return null;
+  return {rows,created,updated,conflicts,jsonBytes,limitsExceeded};
+}
+
+/**
+ * Adaptador runtime del resultado de importación. `total` debe ser la suma
+ * de altas y actualizaciones; un cuerpo sin esos campos no es un éxito.
+ */
+export function decodePresetImportResult(value:unknown):PresetImportResult|null{
+  if(!isRecord(value))return null;
+  const created=nonNegativeInt(value.created),updated=nonNegativeInt(value.updated),total=nonNegativeInt(value.total);
+  if(created===undefined||updated===undefined||total===undefined||total!==created+updated)return null;
+  const deferred=value.deferred===undefined?undefined:stringList(value.deferred);
+  if(value.deferred!==undefined&&!deferred)return null;
+  const validationDeferred=typeof value.validationDeferred==='boolean'?value.validationDeferred:undefined;
+  if(value.validationDeferred!==undefined&&validationDeferred===undefined)return null;
+  if(validationDeferred&&(!deferred||!deferred.length))return null;
+  return {
+    created,updated,total,
+    ...(deferred?{deferred}:{}),
+    ...(validationDeferred!==undefined?{validationDeferred}:{}),
   };
 }

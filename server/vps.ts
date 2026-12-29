@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { RemoteAccessConfig } from './access-mode';
-import { entriesPaused, setEntryPause } from './entry-pause';
+import { setPolicyConfirmationPending } from './entry-pause';
 import { applyInstallationLimits, MAX_POLICY_USDT } from './trading-policy';
 import type { Store } from './store';
 
@@ -29,6 +29,18 @@ const approvalSchema=z.object({
   maxOrderUsdt:z.number().positive().max(MAX_POLICY_USDT),
   maxExposureUsdt:z.number().positive().max(MAX_POLICY_USDT),
 }).strict();
+
+/**
+ * Marca la confirmación de la política de instalación como pendiente cuando
+ * cambia la versión aprobada del perfil (perfil nuevo o límites cambiados).
+ * Devuelve true solo cuando esta llamada dejó la política pendiente.
+ */
+export function markVpsLivePolicyPending(store:Store,version:string,now?:number):boolean{
+  if(store.get('vps-live-policy')===version)return false;
+  setPolicyConfirmationPending(store,{reason:'Confirma con tu llave la reanudación tras revisar el entorno y los límites del VPS.',now});
+  store.set('vps-live-policy',version);
+  return true;
+}
 
 export function parseLiveApproval(raw:unknown,origin:string){
   const approval=approvalSchema.parse(raw);
@@ -65,11 +77,11 @@ export function vpsSettings(remote:RemoteAccessConfig){
       }
       applyInstallationLimits(store,live);
       // A new profile or a changed installation policy needs a local, per-profile confirmation.
+      // Se registra como política pendiente independiente: ni la pausa manual
+      // ni el bloqueo de instalación la sustituyen, y reanudarla con llave no
+      // acredita la instalación.
       const version=JSON.stringify([live.origin,live.maxOrderUsdt,live.maxExposureUsdt]);
-      if(store.get('vps-live-policy')!==version){
-        if(!entriesPaused(store))setEntryPause(store,true,{by:'vps',reason:'Confirma con tu llave la reanudación tras revisar el entorno y los límites del VPS.'});
-        store.set('vps-live-policy',version);
-      }
+      markVpsLivePolicyPending(store,version);
     },
     allowCredentials(environment:string){
       if(environment==='real'&&!live)throw new Error('Binance Real está deshabilitado en el VPS de ensayo. Usa Testnet o Prueba local.');

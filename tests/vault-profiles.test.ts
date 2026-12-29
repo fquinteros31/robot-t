@@ -8,7 +8,8 @@ import { Store } from '../server/store';
 import { Vault, type VaultKeyring, type VaultKeyProvider } from '../server/security';
 import { migrateProfileIdentity, personalAccountFor } from '../server/profile-identity';
 import { verifyBackupCopy } from '../server/backup-verifier';
-import { hasEncryptedSecrets, verifyEncryptedProfiles } from '../server/backup-restore';
+import { hasEncryptedSecrets, verifyEncryptedProfiles, openVaultGuardedForStore } from '../server/backup-restore';
+import { existsSync, readFileSync } from 'node:fs';
 import { TELEGRAM_SETTINGS_KEY } from '../server/telegram-trades';
 import { safeLogValue, redactLogText } from '../shared/log-redaction';
 
@@ -178,4 +179,93 @@ test('diagnostics and audit values exclude sensitive bodies, cookies, tokens and
   }
   assert.equal(redactLogText('apiKey=abc&signature=def cookie=ghi').includes('abc'), false);
   assert.equal(redactLogText('https://api.binance.com/path?signature=xyz').includes('xyz'), false);
+});
+
+test('guarded vault opening never invents an empty key when encrypted secrets exist (including Telegram-only)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'spot-vault-guarded-'));
+  try {
+    const telegramOnly = new Store(':memory:');
+    telegramOnly.set(TELEGRAM_SETTINGS_KEY, {
+      stepPercent: 3, revision: randomUUID(), levelsId: randomUUID(),
+      destination: 'v2:1:sealed-destination',
+    });
+    assert.equal(hasEncryptedSecrets(telegramOnly), true);
+    const missingKeyDir = join(dir, 'missing-keys');
+    assert.throws(() => openVaultGuardedForStore(telegramOnly, missingKeyDir), /No se creó una clave nueva/);
+    assert.equal(existsSync(join(missingKeyDir, 'master-keys.json')), false, 'no empty keyring file may be created');
+    telegramOnly.close();
+
+    const credentialsStore = new Store(':memory:');
+    credentialsStore.set('credentials-real', 'v2:1:sealed-credentials');
+    assert.throws(() => openVaultGuardedForStore(credentialsStore, join(dir, 'missing-credentials')), /No se creó una clave nueva/);
+    credentialsStore.close();
+
+    // A genuinely empty installation may still create its first key.
+    const empty = new Store(':memory:');
+    const created = openVaultGuardedForStore(empty, join(dir, 'fresh-keys'));
+    assert.equal(created.keyInfo().active, 1);
+    assert.equal(existsSync(join(dir, 'fresh-keys', 'master-keys.json')), true);
+    empty.close();
+
+    // Production wiring: index.ts must open the primary (and Telegram) vault
+    // through the guarded helper, never with an unconditional allowCreate.
+    const indexSource = readFileSync('server/index.ts', 'utf8');
+    assert.equal(indexSource.includes('openVaultGuardedForStore(store,keysDirectory)'), true);
+    assert.equal(indexSource.includes('openTelegramVault:()=>openVault()'), true);
+    assert.equal(indexSource.includes('openVault(true)'), false);
+    assert.equal(indexSource.includes('SPOT_KEYS_DIR'), true, 'synthetic-install key directory preserved');
+    assert.equal(indexSource.includes('acquireEngineInstanceLock'), true, 'M46 instance lock preserved');
+    assert.equal(indexSource.includes('startupGate'), true, 'M48 startup gate preserved');
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('previous-version file keyring and legacy envelopes remain readable after staged rotation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'spot-vault-legacy-'));
+  try {
+    const keyDir = join(dir, 'keys');
+    const original = new Vault(keyDir);
+    const versioned = original.encryptText('material-v1');
+    // Simulate an older installation: only version 1 in the file keyring plus a
+    // legacy unversioned envelope sealed with the same version-1 key.
+    const stored = JSON.parse(readFileSync(join(keyDir, 'master-keys.json'), 'utf8')) as { format: number; active: number; versions: Array<{ version: number }> };
+    assert.equal(stored.format, 1);
+    assert.deepEqual(stored.versions.map(entry => entry.version), [1]);
+
+    const reopened = new Vault(keyDir, { allowCreate: false });
+    assert.equal(reopened.decryptText(versioned), 'material-v1');
+
+    const rotated = await reopened.rotateKeyStaged({ recoveryWindowMs: 0 });
+    assert.equal(rotated.previousVersion, 1);
+    assert.equal(rotated.activeVersion, 2);
+    assert.deepEqual(rotated.retainedVersions, [1, 2]);
+    assert.equal(reopened.decryptText(versioned), 'material-v1', 'version-1 material stays readable after rotation');
+    assert.match(reopened.encryptText('material-v2'), /^v2:2:/);
+
+    const afterRestart = new Vault(keyDir, { allowCreate: false });
+    assert.equal(afterRestart.decryptText(versioned), 'material-v1');
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('failed legacy rotation verification rolls back without rotating and writes no secrets to disk logs', async () => {
+  const provider = memoryProvider();
+  const vault = new Vault('', { keyProvider: provider, profileId: 'profile-a' });
+  const cipher = vault.encryptText('sigue-legible');
+  await assert.rejects(() => vault.rotateKey({ verify: () => false }), /verificaci/);
+  assert.equal(vault.keyInfo().active, 1);
+  assert.deepEqual(provider.peek()!.versions.map(entry => entry.version), [1]);
+  assert.equal(vault.decryptText(cipher), 'sigue-legible');
+
+  // Re-encryption failure in the legacy path must not retire the previous version.
+  await assert.rejects(
+    () => vault.rotateKey({ reencrypt: () => { throw new Error('fallo simulado'); } }),
+    /ventana de recuperación/,
+  );
+  assert.equal(vault.keyInfo().active, 2);
+  assert.deepEqual(vault.keyInfo().versions.map(entry => entry.version), [1, 2]);
+  assert.equal(vault.decryptText(cipher), 'sigue-legible');
+  assert.equal(JSON.stringify(vault.keyInfo()).includes('sigue-legible'), false);
 });

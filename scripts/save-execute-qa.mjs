@@ -24,6 +24,8 @@ try{
   const errors=[],mutations=[],putRequests=[],postPresetBodies=[],unexpected=[];
   let presets=[],failPlay=false,portfolioHits=0,positions=[],lastPutConflictAt=0;
   let putGate,onPutReached;
+  let positionsJson='',positionsVersionSeq=0,positionsVersion='qa-positions-0';
+  let marketJson='',marketVersionSeq=0,marketVersion='qa-market-0';
   const receipts=new Map();
   const backtestResult={
     symbol:'ETHUSDT',dateFrom:'2026-12-01',dateTo:'2026-12-01',startTime:'10:30:00',endTime:'10:40:00',includeWeekends:false,precision:'1m',
@@ -42,6 +44,7 @@ try{
     if(!path.startsWith('/api/')){return route.continue();}
     if(path.startsWith('/api/portfolio')){portfolioHits++;return route.fulfill({status:410,json:{error:'Retired'}});}
     if(path==='/api/session')return route.fulfill({json:{csrf:'qa-csrf-token'}});
+    if(path==='/api/emergency')return route.fulfill({json:{paused:false,openEntries:0,queuedActivations:0}});
     if(path==='/api/diagnostics/client')return route.fulfill({status:204});
     let data=[];
     if(method!=='GET'){
@@ -61,6 +64,7 @@ try{
               ?{presetId:id,symbol:preset?.config.symbol??'BTCUSDT',environment:preset?.environment??'demo',activationId:'act-'+id,state:'rejected',reason:'No hay conexión para activar'}
               :{presetId:id,symbol:preset?.config.symbol??'BTCUSDT',environment:preset?.environment??'demo',activationId:'act-'+id,state:'queued'};
           }),
+          jobs:[],
         }:undefined;
         if(receipt)receipts.set(receipt.operationId,receipt);
         data=receipt??[];
@@ -82,6 +86,12 @@ try{
     }else if(path==='/api/settings')data={environment:'demo',availableModes:{demo:true,testnet:true,real:false},profiles:[],stopProtectionProfiles:[]};
     else if(path==='/api/dashboard')data=baseDashboard();
     else if(path==='/api/presets/state')data={version:`v-${presets.length}-${presets.reduce((sum,p)=>sum+(p.revision??0),0)}`,presets};
+    else if(path==='/api/presets'&&url.searchParams.get('view')==='market'){
+      const rows=presets.map(preset=>({id:preset.id,environment:preset.environment,revision:preset.revision,updatedAt:preset.updatedAt,config:{symbol:preset.config.symbol,loop:preset.config.loop},changes:preset.changes??{},marketOpeningTime:preset.marketOpeningTime,probability:preset.probability,probabilityError:preset.probabilityError,marketError:preset.marketError}));
+      const json=JSON.stringify(rows);
+      if(json!==marketJson){marketJson=json;marketVersion='qa-market-'+(++marketVersionSeq);}
+      data=url.searchParams.get('since')===marketVersion?{version:marketVersion}:{version:marketVersion,presets:rows};
+    }
     else if(path==='/api/presets')data=presets;
     else if(path.startsWith('/api/activation-operations/')){
       const id=decodeURIComponent(path.split('/')[3]??'');
@@ -89,6 +99,11 @@ try{
       return route.fulfill({json:receipts.get(id)});
     }
     else if(path==='/api/activations'||path==='/api/activation-operations')data=[];
+    else if(path==='/api/stop-protection/positions'&&url.searchParams.get('view')==='versioned'){
+      const json=JSON.stringify(positions);
+      if(json!==positionsJson){positionsJson=json;positionsVersion='qa-positions-'+(++positionsVersionSeq);}
+      data=url.searchParams.get('since')===positionsVersion?{version:positionsVersion}:{version:positionsVersion,positions};
+    }
     else if(path==='/api/stop-protection/positions')data=positions;
     else if(path==='/api/stop-protection/unprotected')data={environment:'demo',at:new Date().toISOString(),pending:false,rows:[]};
     else if(path==='/api/symbols')data=demoSymbols;
@@ -268,12 +283,19 @@ try{
   const trailingInput=page.locator('.backtest-config label').filter({hasText:'Trailing BUY (%)'}).locator('input');
   await trailingInput.fill('1.25');
   await page.getByRole('button',{name:'Ejecutar prueba histórica'}).click();
-  await page.getByRole('button',{name:'Actualizar robot con esta configuración'}).waitFor();
+  // Current flow: review the differences before the update button exists.
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).count(),0,'update button must wait for the review step');
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).click();
+  await page.locator('.bt-review').waitFor();
+  assert.match(await page.locator('.bt-review').textContent(),/Revisa antes de actualizar/);
+  assert.match(await page.locator('.bt-review').textContent(),/Trailing BUY/);
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).waitFor();
   const simulatorActivations=mutationCount('/api/activations');
   const ethForSimulator=findPreset(ethSaved.id);
   presets=presets.map(p=>p.id===ethSaved.id?{...p,revision:(p.revision??0)+1,updatedAt:new Date().toISOString(),config:{...p.config,capital:79,entryTrailingPercent:0.8}}:p);
   const simulatorPuts=putRequests.length;
-  await page.getByRole('button',{name:'Actualizar robot con esta configuración'}).click();
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).click();
   const simulatorConflict=page.getByRole('region',{name:'Conflicto de configuración'});
   await simulatorConflict.waitFor();
   assert.equal(putRequests.at(-1).revision,ethForSimulator.revision??0);
@@ -291,13 +313,23 @@ try{
   await waitFor(async()=>await trailingInput.inputValue()==='0.8','simulator reload should restore saved trailing');
   await simulatorConflict.waitFor({state:'detached'});
   // Successful updates refresh the simulator reference for the next save.
+  // The reviewed configuration now matches the saved one, so a new difference
+  // (and a new simulation + review) is needed before updating again.
+  await trailingInput.fill('1.25');
   await page.getByRole('button',{name:'Ejecutar prueba histórica'}).click();
-  await page.getByRole('button',{name:'Actualizar robot con esta configuración'}).waitFor();
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).waitFor();
   const reloadedRevision=findPreset(ethSaved.id).revision??0;
-  await page.getByRole('button',{name:'Actualizar robot con esta configuración'}).click();
-  await page.getByText('Robot actualizado con la configuración probada.').waitFor();
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).click();
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).click();
+  await page.getByText('Robot actualizado. No se inició una ejecución.').waitFor();
   assert.equal(putRequests.at(-1).revision,reloadedRevision);
-  await page.getByRole('button',{name:'Actualizar robot con esta configuración'}).click();
+  await trailingInput.fill('0.8');
+  await page.getByRole('button',{name:'Ejecutar prueba histórica'}).click();
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Revisar cambios del robot',exact:true}).click();
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Actualizar robot con esta configuración',exact:true}).click();
   await waitFor(async()=>putRequests.at(-1).revision===reloadedRevision+1,'second successful simulator update should use returned revision');
   assert.equal(mutationCount('/api/activations'),simulatorActivations);
 

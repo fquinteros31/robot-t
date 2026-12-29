@@ -11,6 +11,17 @@ export function purchaseStopPrice(average:string,percent:number):string{
   if(!buy.isFinite()||buy.lte(0)||!gain.isFinite()||gain.lte(-100))throw new Error('El porcentaje del stop debe ser mayor que −100%');
   return buy.mul(gain.div(100).add(1)).toFixed();
 }
+/** Cantidad restante de una orden con Decimal; ausente o incoherente → undefined. */
+export function remainingOrderQty(origQty?:string,executedQty?:string):string|undefined{
+  if(origQty===undefined||executedQty===undefined)return undefined;
+  try{
+    const orig=new Decimal(origQty),executed=new Decimal(executedQty);
+    if(!orig.isFinite()||!executed.isFinite()||orig.lt(0)||executed.lt(0))return undefined;
+    const remaining=orig.sub(executed);
+    return remaining.gt(0)?remaining.toFixed():undefined;
+  }catch{return undefined;}
+}
+
 export function validateInitialStop(level:string,market:string){
   const stop=new Decimal(level),current=new Decimal(market);
   if(!stop.isFinite()||stop.lte(0))throw new Error('Indica un precio de stop positivo');

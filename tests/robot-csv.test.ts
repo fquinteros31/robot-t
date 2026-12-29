@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { Store } from '../server/store';
 import { configSchema } from '../server/rules';
 import { exportPresetsCsv, importPresetsCsv } from '../shared/robot-csv';
-import { ROBOT_CSV_HEADERS, REPEAT_CSV_HEADERS, COMBINED_ROBOT_CSV_HEADERS, robotExamplesCsv } from '../shared/robot-guide';
+import { ROBOT_CSV_HEADERS, REPEAT_CSV_HEADERS, COMBINED_ROBOT_CSV_HEADERS, robotExamplesCsv, robotCsvExamples, exampleCsvText, csvErrorGuideInfo, csvErrorCorrectionRange, filterCsvPreviewRows, csvPreviewBlocksImport } from '../shared/robot-guide';
+import { previewPresetImport } from '../shared/preset-import';
+import { Demo } from '../server/demo';
+import { validatePresetMarkets } from '../server/preset-validation';
 import { presetIdentity } from '../shared/robot-kind';
 import type { RobotPreset } from '../shared/types';
 
@@ -145,4 +148,44 @@ test('repeat CSV omits reserve and ignores the former column on import',()=>{
  assert.equal(importPresetsCsv(csv)[0].config.reservePercent,0);
  const legacy=csv.split('\r\n').map((line,i)=>`${line},"${i?25:'reserva_pct'}"`).join('\r\n');
  assert.equal(importPresetsCsv(legacy)[0].config.reservePercent,0);
+});
+
+test('pasted guide example with an invalid trailing step is detected in its row and mapped to its rule',async()=>{
+  const example=robotCsvExamples.find(item=>item.title==='1. Compra única sin cancelaciones')!;
+  const pasted=exampleCsvText(example).replace('"0.3"','"0.225"');
+  assert.equal(pasted.split('\r\n')[1],example.csv.replace('"0.3"','"0.225"'));
+  const rows=importPresetsCsv(pasted).map(row=>({...row,config:configSchema.parse(row.config)}));
+  assert.equal(rows.length,1);
+  const store=new Store(':memory:'),gateway=new Demo(store);
+  try{
+    await assert.rejects(()=>validatePresetMarkets(rows,()=>gateway.symbols(),{ticker:(_environment,symbol)=>gateway.ticker(symbol),usdtTotal:async()=>'1000'}),(err:unknown)=>{
+      const message=(err as Error).message;
+      assert.match(message,/Trailing BUY/);
+      const info=csvErrorGuideInfo(message);
+      assert.equal(info.field,'trailing_compra_pct');assert.equal(info.anchor,'guia-campo-trailing_compra_pct');
+      const range=csvErrorCorrectionRange(pasted,message)!;
+      assert.ok(pasted.slice(range.start,range.end).includes('"0.225"'),'correction range points at the pasted data row');
+      return true;
+    });
+  }finally{store.close();}
+});
+
+test('filtering a real preview away from conflicts still blocks the whole batch import',()=>{
+  const now=new Date().toISOString();
+  const repeatConfig=importPresetsCsv(robotExamplesCsv('repeat'))[0].config;
+  const singleConfig=importPresetsCsv(robotExamplesCsv('single'))[0].config;
+  const existing:RobotPreset={id:'existing-repeat',sortOrder:1,environment:'real',config:repeatConfig,createdAt:now,updatedAt:now,revision:1};
+  const preview=previewPresetImport([
+    {sortOrder:1,environment:'demo',config:repeatConfig},
+    {sortOrder:2,environment:'demo',config:singleConfig},
+  ],[existing]);
+  assert.equal(preview.rows[0].action,'conflict');
+  assert.match(preview.rows[0].conflicts[0],/Conflicto de cuenta/);
+  assert.equal(preview.conflicts,1);
+  assert.equal(preview.rows.length,2,'the full total is preserved');
+  assert.deepEqual(filterCsvPreviewRows(preview.rows,'conflicts').map(row=>row.rowNumber),[2]);
+  assert.deepEqual(filterCsvPreviewRows(preview.rows,'account').map(row=>row.rowNumber),[2]);
+  assert.ok(!filterCsvPreviewRows(preview.rows,'warnings').some(row=>row.action==='conflict'),'filtering to warnings hides the conflict');
+  assert.equal(csvPreviewBlocksImport(preview),true,'the hidden conflict still blocks importing the batch');
+  assert.deepEqual(filterCsvPreviewRows(preview.rows,'all').map(row=>row.rowNumber),[2,3]);
 });

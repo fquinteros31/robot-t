@@ -15,6 +15,7 @@ import {
   isTerminalOrderStatus,
   loopRiseMessage,
   nextCheckAt,
+  sessionRiseReached,
   openCancellationReason,
   pendingEntryBudget,
   sumFills,
@@ -35,6 +36,22 @@ test('engine policy exposes terminal order and final bot status sets',()=>{
   assert.equal(isTerminalOrderStatus('NEW'),false);
   assert.equal(isFinalBotStatus('COMPLETED'),true);
   assert.equal(isFinalBotStatus('ERROR'),false);
+});
+
+test('session rise predicate uses exact decimal comparison and equality at the limit (M40 mandatory case)',()=>{
+  // Reference 100, threshold 5%: 104.9999 below, 105 exactly at, 105.01 above.
+  assert.equal(sessionRiseReached('104.9999','100',5),false);
+  assert.equal(sessionRiseReached('105','100',5),true);
+  assert.equal(sessionRiseReached('105.01','100',5),true);
+  assert.equal(sessionRiseReached('100','100',5),false);
+  assert.equal(sessionRiseReached('90','100',5),false);
+  // Decimal (not binary float) edges that stay exact in decimal arithmetic.
+  assert.equal(sessionRiseReached('0.11','0.1',10),true);
+  assert.equal(sessionRiseReached('0.109999','0.1',10),false);
+  assert.equal(sessionRiseReached('3.3','3',10),true);
+  assert.equal(sessionRiseReached('3.2999999999999998','3',10),false);
+  assert.equal(sessionRiseReached('63000','60000',5),true);
+  assert.equal(sessionRiseReached('62999.9999','60000',5),false);
 });
 
 test('initial entry configuration removes activation for pursuit-only, repeat near-low and delayed starts',()=>{

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { openPositionPnl, openPositionValuation } from '../shared/open-pnl';
+import { openPnlCoverage, openPositionPnl, openPositionValuation } from '../shared/open-pnl';
 import type { Bot, BotConfig } from '../shared/types';
 import { Store } from '../server/store';
 import { Demo } from '../server/demo';
@@ -74,4 +74,11 @@ test('dashboard open P/L matches openPositionValuation after partial sales and m
     assert.equal(withUnpriced.openPositionsCount,2);
     assert.equal(withUnpriced.openPositionsUnpriced,1);
   }finally{await new Promise(resolve=>setImmediate(resolve));store.close();}
+});
+
+test('M14 openPnlCoverage distinguishes none, unvalued, partial and full',()=>{
+  assert.deepEqual(openPnlCoverage({}),{total:0,priced:0,unpriced:0,stale:0,kind:'none'});
+  assert.deepEqual(openPnlCoverage({openPositionsCount:3,openPositionsUnpriced:3}),{total:3,priced:0,unpriced:3,stale:0,kind:'unvalued'});
+  assert.deepEqual(openPnlCoverage({openPositionsCount:5,openPositionsUnpriced:2,openPositionsStale:1}),{total:5,priced:3,unpriced:2,stale:1,kind:'partial'});
+  assert.deepEqual(openPnlCoverage({openPositionsCount:2,openPositionsUnpriced:0}),{total:2,priced:2,unpriced:0,stale:0,kind:'full'});
 });

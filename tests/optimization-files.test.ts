@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rmdir, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { optimizationPlan, OptimizationJobs, runOptimization } from '../server/backtest-optimization';
-import { OptimizationFiles } from '../server/optimization-files';
+import { OPTIMIZATION_FILES_MARKER, OPTIMIZATION_FILES_PREFIX, OptimizationFiles } from '../server/optimization-files';
 import { optimizationResultsCsv, optimizationMarketCsv } from '../shared/optimization-export';
 import type { OptimizationJob, OptimizationRequest } from '../shared/backtest-optimization';
 
@@ -79,6 +80,65 @@ test('positive-only files retain the tested count and export only positive full-
       const guide=await readFile(jobs.file(job.id,'guide').path,'utf8');assert.match(guide,/estrictamente mayor que 0%/);assert.match(guide,/Se excluyen los totales cero y negativos/);
     }finally{await jobs.stop();}
   }
+});
+test('an admitted download finishes while removal waits, then the directory is removed once',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'spot-export-pin-'));
+  try{
+    const result=await runOptimization(optimizationPlan(request),new AbortController().signal,()=>{},history);
+    const job:OptimizationJob={id:'fixture',status:'running',completedUnits:1,totalUnits:1,combinations:result.combinations,createdAt:new Date().toISOString()};
+    const files=await OptimizationFiles.create(result,job,new AbortController().signal,root);
+    const pinned=files.acquire('guide');const expected=await readFile(pinned.path,'utf8');
+    let removalsSettled=0;
+    const first=files.remove().then(()=>{removalsSettled++;});
+    const second=files.remove().then(()=>{removalsSettled++;});
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(removalsSettled,0,'removal must wait for the pinned download');
+    assert.equal(files.isRetiring,true);assert.equal(files.pinnedDownloads,1);
+    assert.throws(()=>files.acquire('guide'),/Archivo no disponible/,'no new downloads are admitted while retiring');
+    assert.equal(await readFile(pinned.path,'utf8'),expected,'admitted download still reads the complete file');
+    pinned.release();pinned.release();
+    await Promise.all([first,second]);assert.equal(removalsSettled,2,'concurrent removals are serialized onto one cleanup');
+    assert.deepEqual(await readdir(root),[]);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('a foreign owner marker is refused and its files are preserved',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'spot-export-foreign-'));
+  try{
+    const result=await runOptimization(optimizationPlan(request),new AbortController().signal,()=>{},history);
+    const job:OptimizationJob={id:'fixture',status:'running',completedUnits:1,totalUnits:1,combinations:result.combinations,createdAt:new Date().toISOString()};
+    const files=await OptimizationFiles.create(result,job,new AbortController().signal,root);
+    const guide=files.file('guide'),directory=dirname(guide.path),markerPath=join(directory,OPTIMIZATION_FILES_MARKER);
+    const marker=JSON.parse(await readFile(markerPath,'utf8'));marker.owner=randomUUID();
+    await writeFile(markerPath,JSON.stringify(marker));await writeFile(join(directory,'ajeno.txt'),'no borrar');
+    await assert.rejects(files.remove(),/marca de propietario/);
+    assert.equal(await readFile(join(directory,'ajeno.txt'),'utf8'),'no borrar');
+    assert.match(await readFile(guide.path,'utf8'),/FILEOPTUSDT/);
+    assert.match(await readFile(markerPath,'utf8'),/owner/);
+    assert.match(files.cleanupId,/^[A-Za-z0-9_-]+$/);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('orphan cleanup respects foreign markers and unrecognized content, removing only fully recognized old bundles',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'spot-export-orphans-'));
+  const future=()=>Date.now()+3*24*60*60*1000;
+  const bundle=async(name:string,marker:unknown,extra?:string)=>{
+    const directory=join(root,name);await mkdir(directory);
+    await writeFile(join(directory,OPTIMIZATION_FILES_MARKER),JSON.stringify(marker));
+    const files=Array.isArray((marker as {files?:unknown}).files)?(marker as {files:string[]}).files:[];
+    for(const file of files)await writeFile(join(directory,file),`contenido ${file}`);
+    if(extra)await writeFile(join(directory,extra),'ajeno');
+    return directory;
+  };
+  try{
+    const owner=randomUUID();
+    const foreign=await bundle(`${OPTIMIZATION_FILES_PREFIX}foreign`,{version:1,directory:'otra-carpeta',owner,files:['informe.md']});
+    const unexpected=await bundle(`${OPTIMIZATION_FILES_PREFIX}mixed00`,{version:1,directory:`${OPTIMIZATION_FILES_PREFIX}mixed00`,owner,files:['informe.md']},'ajeno.txt');
+    const recognized=await bundle(`${OPTIMIZATION_FILES_PREFIX}recog00`,{version:1,directory:`${OPTIMIZATION_FILES_PREFIX}recog00`,owner,files:['informe.md']});
+    await OptimizationFiles.cleanupOrphans(root,{now:future});
+    assert.equal(await readFile(join(foreign,'informe.md'),'utf8'),'contenido informe.md','foreign marker directory is untouched');
+    assert.equal(await readFile(join(unexpected,'ajeno.txt'),'utf8'),'ajeno','unrecognized content is never deleted');
+    await assert.rejects(readFile(join(unexpected,'informe.md'),'utf8'),/ENOENT/,'only marker-listed files are removed');
+    await assert.rejects(stat(recognized),/ENOENT/,'fully recognized old bundle is removed');
+  }finally{await rm(root,{recursive:true,force:true});}
 });
 test('cancelled file writing cleans its private directory and exposes no incomplete bundle',async()=>{
   const root=await mkdtemp(join(tmpdir(),'spot-export-test-'));

@@ -6,6 +6,37 @@ import { isActiveRun } from '../shared/execution-state';
 import { presetIdentity } from '../shared/robot-kind';
 import type { ActivationReceipt } from '../shared/activations';
 import type { RobotPreset } from '../shared/types';
+import { collectEnvelopeVersions, envelopeVersion } from './security';
+
+/**
+ * Non-secret inventory of what a restore must be able to open (M47). It records
+ * only counts and key-version numbers parsed from envelope headers — never
+ * ciphertext bodies, destinations, tokens or decrypted material.
+ */
+export interface BackupCustodyInventory {
+  complete: boolean;
+  requiresVaultKey: boolean;
+  telegramOnly: boolean;
+  profileIds: string[];
+  credentials: number;
+  telegramEnvelopes: number;
+  verifiedUids: number;
+  proposalEnvelopes: number;
+  /** Key versions referenced by `v2:` envelopes, sorted and de-duplicated. */
+  keyVersions: number[];
+  /** Envelopes with no version header (pre-v2 legacy values). */
+  legacyUnversioned: number;
+  /** `ext1:` external envelopes, if a non-exporting custodian was used. */
+  externalEnvelopes: number;
+}
+
+function emptyCustodyInventory(): BackupCustodyInventory {
+  return {
+    complete: false, requiresVaultKey: false, telegramOnly: false, profileIds: [],
+    credentials: 0, telegramEnvelopes: 0, verifiedUids: 0, proposalEnvelopes: 0,
+    keyVersions: [], legacyUnversioned: 0, externalEnvelopes: 0,
+  };
+}
 
 export interface BackupProblem {
   code:string;
@@ -52,6 +83,7 @@ export interface BackupVerificationReport {
     legacyCredentials:boolean;
   };
   issues:string[];
+  custodyInventory:BackupCustodyInventory;
 }
 
 const REQUIRED_TABLES=['settings','bots','robot_presets','trades','activation_operations','orders','fills','events'] as const;
@@ -69,6 +101,7 @@ function emptyReport(code:string,message:string):BackupVerificationReport{
     warnings:[],
     legacy:{presetsWithoutRevision:0,botsWithDeletedPreset:0,finishedJobsBeyondRetention:0,expiredReceipts:0,legacyCredentials:false},
     issues:[message],
+    custodyInventory:emptyCustodyInventory(),
   };
 }
 
@@ -378,6 +411,57 @@ export function verifyBackupCopy(path:string,now:(()=>number)|number=Date.now):B
     }
     if(expiredReceipts&&!warnings.some(item=>item.code==='receipt-expired'))warning('receipt-expired',`${expiredReceipts} recibo(s) vencieron su retención.`);
 
+    // Custody inventory (M47): envelope headers and material kinds only.
+    const custodyInventory:BackupCustodyInventory={...emptyCustodyInventory(),complete:true};
+    try{
+      const encryptedValues:string[]=[];
+      const collect=(value:unknown)=>{
+        if(typeof value==='string'&&value.trim())encryptedValues.push(value);
+      };
+      for(const key of ['credentials','credentials-real','credentials-testnet']){
+        const parsed=readSetting(key);
+        collect(parsed);
+        if(typeof parsed==='string'&&parsed.trim())custodyInventory.credentials++;
+      }
+      for(const key of ['telegram-price-alerts','telegram-pairing-challenge']){
+        const parsed=readSetting(key) as {destination?:unknown}|undefined;
+        if(parsed&&typeof parsed==='object'&&typeof parsed.destination==='string'&&parsed.destination.trim()){
+          custodyInventory.telegramEnvelopes++;
+          collect(parsed.destination);
+        }
+      }
+      const custodyProposals=readSetting(CREDENTIAL_PROPOSALS_KEY);
+      if(Array.isArray(custodyProposals)){
+        for(const proposal of custodyProposals as Array<Record<string,unknown>>){
+          for(const field of ['candidateCiphertext','uidCiphertext']){
+            const sealed=proposal?.[field];
+            if(typeof sealed==='string'&&sealed.trim()){custodyInventory.proposalEnvelopes++;collect(sealed);}
+          }
+        }
+      }
+      if(tables.has('trading_accounts')){
+        try{
+          for(const row of db.prepare('SELECT verified_uid_ciphertext FROM trading_accounts WHERE verified_uid_ciphertext IS NOT NULL').all() as Array<{verified_uid_ciphertext:unknown}>){
+            if(typeof row.verified_uid_ciphertext==='string'&&row.verified_uid_ciphertext.trim()){
+              custodyInventory.verifiedUids++;
+              collect(row.verified_uid_ciphertext);
+            }
+          }
+        }catch{/* The identity block above already reports schema problems. */}
+      }
+      if(tables.has('profiles')){
+        try{
+          custodyInventory.profileIds=(db.prepare('SELECT profile_id FROM profiles').all() as Array<{profile_id:unknown}>)
+            .map(row=>row.profile_id).filter((id):id is string=>typeof id==='string'&&!!id.trim());
+        }catch{/* Profile shape problems are reported by the identity block. */}
+      }
+      custodyInventory.keyVersions=collectEnvelopeVersions(encryptedValues);
+      custodyInventory.externalEnvelopes=encryptedValues.filter(value=>value.startsWith('ext1:')).length;
+      custodyInventory.legacyUnversioned=encryptedValues.filter(value=>envelopeVersion(value)===undefined&&!value.startsWith('ext1:')).length;
+      custodyInventory.requiresVaultKey=encryptedValues.length>0;
+      custodyInventory.telegramOnly=custodyInventory.credentials===0&&custodyInventory.telegramEnvelopes>0;
+    }catch{/* Inventory is advisory; verification problems above remain authoritative. */}
+
     const logicalUnavailable=missingTables.length>0;
     return {
       ok:problems.length===0&&quickCheck==='ok',
@@ -394,8 +478,123 @@ export function verifyBackupCopy(path:string,now:(()=>number)|number=Date.now):B
       problems,warnings,
       legacy:{presetsWithoutRevision,botsWithDeletedPreset,finishedJobsBeyondRetention,expiredReceipts,legacyCredentials},
       issues:problems.map(item=>item.message),
+      custodyInventory,
     };
   }catch{
     return emptyReport('unreadable-copy','La copia no se pudo verificar en modo de solo lectura.');
   }finally{db.close();}
+}
+
+/**
+ * Batch manifest recorded at capture time (M49 point 2). The external backup
+ * captures `access.sqlite`, then each profile's `spot.sqlite` and encrypted
+ * keyring separately, so the copies can drift apart when a profile is created
+ * or a key rotated mid-capture. The manifest pins, per profile, only
+ * non-secret facts: referenced key versions, the active version, schema
+ * versions and row counts of the captured copies. It never contains key
+ * material, routes or credentials.
+ */
+export interface BackupBatchManifestEntry {
+  profileId: string;
+  keyVersions: number[];
+  activeKeyVersion?: number;
+  schema?: { config?: number; type?: number; profile?: number; identity?: number };
+  counts?: { presets?: number; bots?: number; trades?: number; pendingQueue?: number; finishedQueueJobs?: number };
+}
+
+export interface BackupBatchManifest {
+  version: 1;
+  capturedAt: string;
+  profiles: BackupBatchManifestEntry[];
+}
+
+export interface BatchManifestComparison {
+  ok: boolean;
+  problems: Array<{ code: string; message: string }>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function manifestEntry(value: unknown): BackupBatchManifestEntry | undefined {
+  if (!isRecord(value) || typeof value.profileId !== 'string' || !value.profileId) return undefined;
+  if (!Array.isArray(value.keyVersions) || !value.keyVersions.every(version => Number.isInteger(version) && (version as number) > 0)) return undefined;
+  const entry: BackupBatchManifestEntry = { profileId: value.profileId, keyVersions: [...new Set(value.keyVersions as number[])].sort((a, b) => a - b) };
+  if (Number.isInteger(value.activeKeyVersion) && (value.activeKeyVersion as number) > 0) entry.activeKeyVersion = value.activeKeyVersion as number;
+  if (isRecord(value.schema)) {
+    const schema: NonNullable<BackupBatchManifestEntry['schema']> = {};
+    for (const key of ['config', 'type', 'profile', 'identity'] as const) {
+      if (Number.isInteger(value.schema[key])) schema[key] = value.schema[key] as number;
+    }
+    if (Object.keys(schema).length) entry.schema = schema;
+  }
+  if (isRecord(value.counts)) {
+    const counts: NonNullable<BackupBatchManifestEntry['counts']> = {};
+    for (const key of ['presets', 'bots', 'trades', 'pendingQueue', 'finishedQueueJobs'] as const) {
+      if (Number.isInteger(value.counts[key]) && (value.counts[key] as number) >= 0) counts[key] = value.counts[key] as number;
+    }
+    if (Object.keys(counts).length) entry.counts = counts;
+  }
+  return entry;
+}
+
+/** Parses an untrusted manifest document; returns undefined when the shape is not a batch manifest. */
+export function parseBackupBatchManifest(value: unknown): BackupBatchManifest | undefined {
+  if (!isRecord(value) || value.version !== 1 || typeof value.capturedAt !== 'string' || !Array.isArray(value.profiles)) return undefined;
+  const profiles = value.profiles.flatMap(entry => {
+    const parsed = manifestEntry(entry);
+    return parsed ? [parsed] : [];
+  });
+  if (profiles.length !== value.profiles.length || !profiles.length) return undefined;
+  return { version: 1, capturedAt: value.capturedAt, profiles };
+}
+
+/**
+ * Checks one verified copy against its capture manifest. Every key version
+ * the copy actually references must be present in the manifest entry, the
+ * recorded schema versions must match, and recorded counts must match the
+ * copy — otherwise the batch was captured incoherently (concurrent profile
+ * creation or key rotation) and must not be treated as the good reference.
+ */
+export function compareBatchManifest(manifest: unknown, report: BackupVerificationReport): BatchManifestComparison {
+  const parsed = parseBackupBatchManifest(manifest);
+  if (!parsed) return { ok: false, problems: [{ code: 'manifest-invalid', message: 'El manifiesto del lote no tiene la forma esperada.' }] };
+  const inventory = report.custodyInventory;
+  const candidateIds = inventory.profileIds;
+  let entry: BackupBatchManifestEntry | undefined;
+  if (candidateIds.length === 1) entry = parsed.profiles.find(item => item.profileId === candidateIds[0]);
+  if (!entry) entry = parsed.profiles.find(item => candidateIds.includes(item.profileId));
+  if (!entry && parsed.profiles.length === 1 && candidateIds.length <= 1) entry = parsed.profiles[0];
+  if (!entry) {
+    return { ok: false, problems: [{ code: 'manifest-profile-missing', message: 'El manifiesto del lote no contiene el perfil de esta copia.' }] };
+  }
+  const problems: Array<{ code: string; message: string }> = [];
+  for (const version of inventory.keyVersions) {
+    if (!entry.keyVersions.includes(version)) {
+      problems.push({ code: 'manifest-key-version-missing', message: `La versión de clave ${version} referenciada por la copia no consta en el manifiesto del lote.` });
+    }
+  }
+  if (entry.activeKeyVersion !== undefined && !entry.keyVersions.includes(entry.activeKeyVersion)) {
+    problems.push({ code: 'manifest-active-key-missing', message: 'La versión activa registrada no consta entre las versiones del manifiesto.' });
+  }
+  if (entry.schema?.config !== undefined && entry.schema.config !== report.configVersion) {
+    problems.push({ code: 'manifest-schema-mismatch', message: 'La versión de configuración del manifiesto no coincide con la copia.' });
+  }
+  if (entry.schema?.type !== undefined && entry.schema.type !== report.typeVersion) {
+    problems.push({ code: 'manifest-schema-mismatch', message: 'La versión de tipos del manifiesto no coincide con la copia.' });
+  }
+  if (entry.counts) {
+    const expected: Record<string, number> = {
+      presets: report.counts.presets, bots: report.counts.bots, trades: report.counts.trades,
+      pendingQueue: report.counts.pendingQueue, finishedQueueJobs: report.counts.finishedQueueJobs,
+    };
+    for (const [key, actual] of Object.entries(expected)) {
+      const recorded = entry.counts[key as keyof NonNullable<BackupBatchManifestEntry['counts']>];
+      if (recorded !== undefined && recorded !== actual) {
+        problems.push({ code: 'manifest-counts-mismatch', message: `El recuento ${key} del manifiesto (${recorded}) no coincide con la copia (${actual}).` });
+      }
+    }
+  }
+  return { ok: problems.length === 0, problems };
 }

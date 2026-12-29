@@ -7,6 +7,17 @@ import { Engine } from '../server/engine';
 import type { BotConfig } from '../shared/types';
 import { blocksPresetDeletion } from '../shared/presets';
 import { deletePresetGroup } from '../server/preset-groups';
+import { remainingOrderQty } from '../shared/manual-stop';
+
+test('M22 remainingOrderQty uses decimal arithmetic and rejects incoherent quantities',()=>{
+  assert.equal(remainingOrderQty('0.3','0.1'),'0.2');
+  assert.equal(remainingOrderQty('1','0'),'1');
+  assert.equal(remainingOrderQty('0.1','0.3'),undefined);
+  assert.equal(remainingOrderQty('0.3','0.3'),undefined);
+  assert.equal(remainingOrderQty(undefined,'0.1'),undefined);
+  assert.equal(remainingOrderQty('abc','0'),undefined);
+  assert.equal(remainingOrderQty('-1','0'),undefined);
+});
 
 async function fixture(exitMode:BotConfig['exitMode']='trailing'){
   const store=new Store(':memory:');const gateway=new Demo(store);const engine=new Engine(store,gateway);
@@ -82,7 +93,7 @@ for(const bulk of [false,true])test(`stopped robot can be deleted ${bulk?'in bul
     assert.equal(blocksPresetDeletion(f.store.bot(f.bot.id)),true);
     const stopped=await f.engine.cancel(f.bot.id);assert.equal(blocksPresetDeletion(stopped),false);
     const original=await f.gateway.order('BTCUSDT',stopped.exitClientId);
-    if(bulk)assert.equal(deletePresetGroup(f.store,'repeat'),1);else f.store.deletePreset(f.presetId);
+    if(bulk)assert.equal(deletePresetGroup(f.store,'repeat',new Set(),[{id:f.presetId,revision:f.store.preset(f.presetId).revision??0}]),1);else f.store.deletePreset(f.presetId);
     assert.equal(f.store.presets().length,0);assert.equal(f.store.bots().length,1);
     assert.deepEqual(await f.gateway.order('BTCUSDT',stopped.exitClientId),original);
     await f.gateway.inject(stopped.exitClientId,'sell');await f.engine.reconcile();await new Promise(resolve=>setImmediate(resolve));

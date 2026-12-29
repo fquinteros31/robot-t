@@ -103,7 +103,7 @@ test('progress never reports complete while active or after an error, and comple
     assert.ok(optimizationJobProgress(failed).value<failed.totalUnits);
     assert.ok(optimizationJobProgress(failed).percent<100);
     assert.match(failed.error??'',/ningún día con historial completo/);
-    assert.throws(()=>jobs.get('missing'),/Búsqueda no encontrada.*reiniciarse.*caché local de velas.*no se reanudan automáticamente/is);
+    assert.throws(()=>jobs.get('missing'),/Búsqueda no encontrada.*reiniciarse.*precios guardados se conservan por separado/is);
   }finally{await jobs.stop();}
 });
 

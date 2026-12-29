@@ -115,17 +115,21 @@ export class BStocksReader {
     const weekday=new Date(day+'T12:00:00Z').getUTCDay();
     let session:BStockComparison|undefined;
     let live=false;
+    let sessionState:BStockMetric['sessionState']='out-of-session';
+    let sessionPending=false,sessionError:string|undefined;
     if(weekday>0&&weekday<6&&local.slice(11)>=opening){
       if(this.sessionWindow?.day!==day||this.sessionWindow.opening!==opening){
         this.sessionWindow={day,opening,from:chileToUtc(`${day}T${opening}`),to:chileToUtc(`${day}T${MARKET_SESSION_CLOSE}`)};
       }
       live=now<Date.parse(this.sessionWindow.to);
-      session=this.readComparison(symbol,this.sessionWindow.from,live?undefined:this.sessionWindow.to,now,!live).comparison;
+      const sessionRead=this.readComparison(symbol,this.sessionWindow.from,live?undefined:this.sessionWindow.to,now,!live);
+      session=sessionRead.comparison;sessionPending=sessionRead.comparisonPending;sessionError=sessionRead.comparisonError;
+      sessionState=session?live?'live':'closed':sessionError?'error':sessionPending?'pending':this.allowed()?'pending':'paused';
     }
     const price=live?session?.toPrice??base?.price:base?.price;
     const metric:BStockMetric={
       stats:base&&{...base,price:price??base.price,...(low?.low===undefined?{}:{low:low.low,distance:((price??base.price)/low.low-1)*100}),...(low?.warning?{warning:low.warning}:{})},
-      session,price,priceAt:live?session?.toAt??base?.at:base?.at,
+      session,sessionState,sessionPending,...(sessionError?{sessionError}:{}),price,priceAt:live?session?.toAt??base?.at:base?.at,
       error:this.errors.get(key)?.message,pending:this.pending.has(key),
       lowPending:this.pending.has(lowKey),lowError:this.errors.get(lowKey)?.message,comparisonPending:false,
     };

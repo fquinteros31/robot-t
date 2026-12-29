@@ -1,8 +1,12 @@
-import { rehearseRestore, verifyEncryptedProfiles } from '../server/backup-restore.ts';
+import { rehearseRestore, restoreRehearsalExitCode, verifyEncryptedProfiles } from '../server/backup-restore.ts';
 
 // Offline restore rehearsal. It never starts engines, orders or the service.
-// Exit codes: 0 verified (incl. key when --key-dir is given), 2 verified with key pending,
-// 3 invalid origin/destination, 4 copy failed verification, 5 incompatible key.
+// Exit codes (see restoreRehearsalExitCode in server/backup-restore.ts):
+// 0 verified (incl. key when --key-dir is given), 2 verified with key pending,
+// 3 invalid origin/destination, 4 copy failed verification, 5 wrong key,
+// 6 lost custody access, 7 temporary custody unavailability (retry later).
+// With a local --key-dir, 6 means no keyring was provided at that path; 7 is
+// produced by asynchronous/external custody checks (see rehearseRestore).
 const args=process.argv.slice(2);
 const positional=[];
 const options={};
@@ -25,9 +29,4 @@ const report=await rehearseRestore({
   ...(options.keyDir?{verifyKey:rehearsalPath=>verifyEncryptedProfiles(rehearsalPath,options.keyDir)}:{}),
 });
 console.log(JSON.stringify(report,null,2));
-const exitCode=report.code==='ok'?0
-  :report.code==='pending-key'?2
-  :report.code==='source-missing'||report.code==='source-equals-destination'||report.code==='destination-exists'?3
-  :report.code==='key-incompatible'?5
-  :4;
-process.exit(exitCode);
+process.exit(restoreRehearsalExitCode(report));

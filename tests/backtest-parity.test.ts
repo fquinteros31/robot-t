@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runBacktest } from '../server/backtest';
+import { runBacktest, simulateBacktestDay } from '../server/backtest';
 import { runOptimization } from '../server/backtest-optimization';
 import { chileToUtc } from '../shared/schedule';
 import type { BotConfig } from '../shared/types';
@@ -49,4 +49,18 @@ test('runBacktest and runOptimization match identically on complete 1s data with
   assert.ok(Math.abs(candidate.averageDailyNetPercent-single.summary.averageDailyPnlPercent)<1e-9);
   assert.equal(candidate.completedTrades,single.summary.completedTrades);
   assert.equal(candidate.openTrades,single.summary.openTrades);
+});
+
+test('simulation session-rise boundary matches the decimal predicate at reference 100 / 5%',()=>{
+  // The documented live rule (shared/engine-policy sessionRiseReached) and the
+  // simulator latch coincide on this exact boundary: 104.9999 no, 105 yes.
+  const start=Date.parse('2026-10-05T13:30:00Z');
+  const config={...base,loop:true,loopEntryTimeoutSeconds:60,loopMaxBuys:3,loopStopRisePercent:5};
+  const candles=(prices:number[])=>prices.map((p,i)=>({time:start+i*1000,closeTime:start+i*1000+999,open:p,high:p,low:p,close:p}));
+  const below=simulateBacktestDay(config,candles([100,104.9999,100]),'2026-10-05',start,start+3000);
+  assert.equal(below.events.some(e=>e.label.includes('inicio de sesión')),false);
+  const atLimit=simulateBacktestDay(config,candles([100,104.9999,105,100,99,101]),'2026-10-05',start,start+6000);
+  const latch=atLimit.events.find(e=>e.label.includes('inicio de sesión'));
+  assert.ok(latch);assert.equal(latch.time,start+2000);assert.equal(latch.price,105);
+  assert.equal(atLimit.events.filter(e=>e.label.includes('inicio de sesión')).length,1);
 });

@@ -4,7 +4,7 @@
 
 ## Persecución por caída y Solo persecución
 
-El buscador incluye **Incluir persecución por caída en la búsqueda** y **Solo persecución por caída (omitir compra principal)**. Puedes activarlas directamente en Buscar combinaciones, aunque no las hayas elegido en la configuración de la izquierda.
+El buscador incluye **Incluir persecución por caída en la búsqueda** y **Omitir compra principal (solo rebotes)**. Puedes activarlas directamente en Buscar combinaciones, aunque no las hayas elegido en la configuración de arriba.
 
 En Solo persecución se omiten los parámetros de la principal. Introduce listas como **Caídas para iniciar persecución: `1; 2; 3`**, **Trailing BUY de persecución: `0.5; 1`** y **Trailing SELL de persecución: `1; 2`**. Se probarán las 12 combinaciones (3 × 2 × 2). Cada una espera su caída desde el precio inicial y después aplica el trailing y la activación de persecución. La salida puede ser Trailing SELL o Stop Loss Market, con parámetros propios.
 
@@ -14,17 +14,19 @@ La tabla permite ver, ordenar y filtrar las caídas. En Solo persecución, BUY, 
 
 ## Uso general
 
+Para empezar con pocos valores, **Búsqueda breve** rellena tres porcentajes de compra y dos de salida. **Vaciar listas** permite partir desde cero. Necesitas al menos dos combinaciones para iniciar una búsqueda.
+
 1. Abre **Probar robot** o carga una configuración con **Probar** desde la tabla de robots.
 2. Elige moneda, fechas, horario de Chile y modo normal o repetición.
 3. Selecciona **Buscar combinaciones**.
 4. Los campos Trailing BUY, salida y Activation Price porcentual proponen `0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8; 0.9; 1` (Activation Price agrega `0` al comienzo). Puedes editarlos o restaurarlos con **Generar valores automáticamente**. El separador es punto y coma; los decimales aceptan coma o punto. Un campo vacío conserva el valor fijo de la búsqueda.
 5. Elige **Trailing SELL** o **Stop Loss Market** en **Tipo de salida a probar**. Define el costo estimado por compra y venta, la proporción de días para comprobación y el criterio para ordenar los resultados. Generar los valores iniciales conserva el tipo de salida elegido.
 6. En **Destino del reporte**, elige **Mostrar tabla y descargar informe .md** o **Solo informe .md (períodos largos)**. Pulsa **Buscar mejores combinaciones** o **Generar informe .md en segundo plano**. El progreso muestra las pruebas completadas; puedes cancelar una búsqueda.
-7. En la tabla puedes filtrar cada columna por mínimo y máximo, elegir el tipo de salida o activación y ordenar pulsando los títulos. Se muestran **todas las filas filtradas, sin paginación**. La ordenación se aplica a todas ellas, incluidas las que quedan fuera de la vista al desplazar la tabla. **Descargar informe completo (.md)** exporta todas las filas filtradas en el orden elegido. **Probar esta combinación** carga sus parámetros y ejecuta la prueba individual. Desliza la tabla horizontalmente para ver todas las columnas y acciones. Guardar en un robot cargado sigue siendo una acción explícita desde el resultado individual.
+7. En la tabla puedes filtrar cada columna por mínimo y máximo, elegir el tipo de salida o activación y ordenar pulsando los títulos. Se muestran **50 filas por página**. La ordenación, los filtros y **Descargar informe completo (.md)** abarcan todas las coincidencias. Al principio de cada fila, **Probar esta combinación** carga sus parámetros y ejecuta la simulación individual. Puedes volver al buscador para comparar otra fila. Guardar en un robot cargado sigue siendo una acción explícita desde el resultado individual.
 
-La lista inicial contiene **10 valores** para BUY y salida, de 0,1% a 1% en pasos de 0,1%. En un robot normal con Activation Price porcentual, BUY × salida × activación producen **1.100 combinaciones para la salida elegida** (10 BUY × 10 salidas × 11 activaciones, incluido 0). El selector **Activation Price de la búsqueda** permite elegir porcentaje, precio exacto o ninguna activación sin tener que habilitarlo primero en el formulario de la izquierda. Se aplica a la búsqueda y se conserva al cargar una combinación; no guarda ni activa el robot automáticamente. Los robots de repetición siguen utilizando su propia caída de activación; si habilitas caída de activación y su espera máxima, tres tiempos y tres esperas generan **900 combinaciones**. Es una lista inicial editable, no una predicción del mercado ni una búsqueda mediante un modelo de IA.
+La lista inicial contiene **10 valores** para BUY y salida, de 0,1% a 1% en pasos de 0,1%. En un robot normal con Activation Price porcentual, BUY × salida × activación producen **1.100 combinaciones para la salida elegida** (10 BUY × 10 salidas × 11 activaciones, incluido 0). El selector **Activation Price de la búsqueda** permite elegir porcentaje, precio exacto o ninguna activación sin tener que habilitarlo primero en el formulario de arriba. Se aplica a la búsqueda y se conserva al cargar una combinación; no guarda ni activa el robot automáticamente. Los robots de repetición siguen utilizando su propia caída de activación; si habilitas caída de activación y su espera máxima, tres tiempos y tres esperas generan **900 combinaciones**. Es una lista inicial editable, no una predicción del mercado ni una búsqueda mediante un modelo de IA.
 
-Los demás campos disponibles dependen de la configuración. Para variar cancelación por caída, plazo general, máximo de compras, caída de activación o espera máxima de caída, habilita primero esa opción en la configuración de la izquierda. Los robots normales abren la búsqueda con activación porcentual y los 11 valores iniciales, incluido 0. Si eliges precio exacto y el robot cargado utiliza ese modo, se recupera su precio como valor inicial. Capital, reserva y porcentaje de posición a vender se conservan; no se optimizan. Los parámetros de persecución se pueden variar con los controles propios del buscador.
+Los demás campos disponibles dependen de la configuración. Para variar cancelación por caída, plazo general, máximo de compras, caída de activación o espera máxima de caída, habilita primero esa opción en la configuración de arriba. Los robots normales abren la búsqueda con activación porcentual y los 11 valores iniciales, incluido 0. Si eliges precio exacto y el robot cargado utiliza ese modo, se recupera su precio como valor inicial. Capital, reserva y porcentaje de posición a vender se conservan; no se optimizan. Los parámetros de persecución se pueden variar con los controles propios del buscador.
 
 En la lista de **Activation Price**, **0 significa sin activación adicional**. Escribe `0; 0.1; 0.2` para comparar la entrada sin activación con las activaciones de 0,1% y 0,2% en una única búsqueda. Cada opción se combina con todos los valores de BUY y salida, usando el tipo de venta elegido. El `0` ya está incluido por defecto; junto a 0,1% hasta 1% genera **1.100 combinaciones** con los valores iniciales de BUY y salida. La tabla muestra esas filas como **Sin activación**, el filtro de modo permite separarlas y la prueba individual conserva `activationMode: none`; no se convierte el cero en un precio de activación de cero. El cero solo tiene este significado en Activation Price: BUY y salida siguen exigiendo valores positivos.
 
@@ -60,7 +62,7 @@ Al recuperar una búsqueda, la página identifica el último resultado y muestra
 
 ## Procesamiento y límites
 
-En **Solo informe .md**, el campo **Monedas para el informe .md** admite hasta **10 monedas distintas**, por ejemplo `BTC; ETH; SOL; BNB; XRP`. También acepta pares como `BTCUSDT`, comas o espacios; elimina duplicados y conserva el orden. Vacío utiliza la moneda del formulario de la izquierda. Todas usan las mismas fechas, horario, costos, parámetros y filtro de resultados positivos.
+En **Solo informe .md**, el campo **Monedas para el informe .md** admite hasta **10 monedas distintas**, por ejemplo `BTC; ETH; SOL; BNB; XRP`. También acepta pares como `BTCUSDT`, comas o espacios; elimina duplicados y conserva el orden. Vacío utiliza la moneda del formulario de arriba. Todas usan las mismas fechas, horario, costos, parámetros y filtro de resultados positivos.
 
 La lista se ejecuta en el servicio **una moneda a la vez**. Cada moneda publica su único informe .md inmediatamente después de completar su rango; puedes descargarlos mientras se procesan las siguientes. El archivo de cada moneda conserva su propio símbolo y período. Un error de historial afecta solo a esa moneda y la lista continúa. **Cancelar búsqueda** cancela la moneda actual y las pendientes, conservando los archivos ya terminados. La lista se puede recuperar en la misma pestaña al volver al buscador, incluso si la moneda del formulario cambió; reiniciar el servicio elimina los trabajos y sus archivos temporales.
 
@@ -78,24 +80,6 @@ La lista se ejecuta en el servicio **una moneda a la vez**. Cada moneda publica 
 - Solo se simulan días con historial completo de un segundo en el horario seleccionado. Los días vacíos o incompletos se omiten y se continúa buscando: no cuentan como resultados cero ni entran en los promedios. El reporte indica desde qué fecha se encontraron datos y permite ver las fechas omitidas. Los nombres de archivos y columnas desde/hasta usan la primera y última fecha realmente analizada; la guía conserva también el rango solicitado y todas las fechas omitidas. Si ningún día tiene datos completos, esa moneda informa que no se pudo generar su reporte, y la lista sigue con las demás. Los errores de conexión o del API no se convierten en días sin datos.
 - La página puede recuperar el estado de la última búsqueda de esa moneda y tipo en la misma pestaña. Las búsquedas y resultados se mantienen en memoria del servicio, hasta diez trabajos; un reinicio del backend los elimina, pero conserva el historial de precios guardado en disco.
 - El informe exportado contiene parámetros, período, costos y estadísticas de las combinaciones que coinciden con los filtros; el criterio y la configuración común están en la guía. Conserva el puesto original del ranking. Es una tabla de resultados; no es el CSV de importación de robots. El reporte Solo archivos exporta todas las combinaciones, sin filtros de tabla.
-
-## Validación del desarrollo
-
-Las pruebas cubren el optimizador, Activation Price igual a 0, filtros, ordenación y exportación. La prueba de navegador verifica el selector de una sola salida, las 1.100 combinaciones iniciales, la tabla sin paginación y la ordenación de todas las filas (también las que quedan fuera de la vista), las explicaciones del resultado diario, filtros, exportación, reutilización de precios, restauración, cancelación y diseño móvil con historial simulado. `scripts/optimization-total-qa.mjs` verifica también los totales, la descarga única, sus nombres, la recuperación y la limpieza del resultado. `scripts/optimization-files-qa.mjs` verifica el modo Solo archivos con el gestor de trabajos real y un historial de prueba, progreso por bloques, descargas, CSV compacto, separación global, recuperación y cancelación.
-
-```powershell
-npm test
-npm run build
-npm run dev:web -- --port 3012 --strictPort
-```
-
-Con esa interfaz de prueba abierta, en otra terminal:
-
-```powershell
-node --import tsx scripts/optimization-qa.mjs
-```
-
-La prueba intercepta las consultas API y utiliza el optimizador real con precios de prueba. No utiliza credenciales, base de datos de operaciones ni órdenes. Las capturas quedan en `.logs/qa/optimization-desktop.png` y `.logs/qa/optimization-mobile.png`.
 
 ## Plazo de repetición después de enviar la orden
 

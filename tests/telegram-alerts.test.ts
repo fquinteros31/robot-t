@@ -200,6 +200,9 @@ test('Telegram uses the remainder in Tramos first and falls back to reconciled S
   const settings = f.alerts.save(input);
   assert.equal(settings.configured, true);
   assert.doesNotMatch(JSON.stringify(settings), new RegExp(botToken));
+  // M28: the client summary only ever receives the masked chat label.
+  assert.equal(settings.chatId, '••••1234');
+  assert.equal(JSON.stringify(settings).includes(input.chatId), false, 'full chat id is never returned to the browser');
   assert.doesNotMatch(JSON.stringify([...f.rows]), new RegExp(botToken));
   await f.alerts.tick();
   assert.equal(f.messages.length, 2);
@@ -552,4 +555,16 @@ test('Telegram settings require the local session and only the explicit test sen
     assert.equal((await http.call(route, 'GET', undefined, headers)).body.configured, false);
     assert.equal((await http.call(route + '/test', 'POST', {}, headers)).status, 422, 'after deleting there is no saved bot to test');
   } finally { await http.close(); }
+});
+
+test('M38 public IP check failures record a health outcome and deliveryReport exposes it', async () => {
+  const { alerts, outcomes } = setup();
+  alerts.save(input);
+  await alerts.checkPublicIp(async () => { throw new Error('Offline'); });
+  const health = outcomes.filter(outcome => outcome.kind === 'health');
+  assert.equal(health.length, 1);
+  assert.equal(health[0].status, 'temporary-error');
+  assert.equal(health[0].reason, 'public-ip-unavailable');
+  const report = alerts.deliveryReport();
+  assert.equal(report?.counts['temporary-error'], 1);
 });

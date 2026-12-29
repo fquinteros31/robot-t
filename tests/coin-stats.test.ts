@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { coinStatsCacheStats, readCoinStats, resetCoinStatsCacheStats } from '../server/coin-stats';
+import { coinAggregateWeight, coinStatsCacheStats, readCoinStats, resetCoinStatsCacheStats } from '../server/coin-stats';
 import { Store } from '../server/store';
 import { configSchema } from '../server/rules';
 import type { ExecutionReport } from '../server/execution-report';
 import type { Bot } from '../shared/types';
 import { localApi } from './helpers/local-api';
+import { coinDaySpanDays } from '../shared/coin-stats';
 
 const config=configSchema.parse({
   symbol:'BTCUSDT',capitalMode:'amount',capital:50,entryTrailingPercent:1,
@@ -57,7 +58,7 @@ test('coin results reconcile manual FIFO, observed sales, tiers and partial robo
     assert.equal(all.activity.length,1);
     assert.equal(all.activity[0].at,at);
     assert.equal(all.count,6);
-    assert.deepEqual(all.days,[{day:'2026-12-01',net:6,accumulated:6,count:3},{day:'2026-12-02',net:-4,accumulated:2,count:1}]);
+    assert.deepEqual(all.days,[{day:'2026-12-01',net:6,accumulated:6,count:3,hasClosings:true},{day:'2026-12-02',net:-4,accumulated:2,count:1,hasClosings:true}]);
     assert.equal(all.summary.cost,135);
     assert.equal(all.summary.maxDrop,4);
     assert.equal(all.summary.pending,1);
@@ -74,6 +75,70 @@ test('coin results reconcile manual FIFO, observed sales, tiers and partial robo
     assert.equal(robot.summary.pending,0);
     assert.equal(robot.since,undefined);
     assert.equal(readCoinStats(store,query).summary.net,-1);
+  }finally{store.close();}
+});
+
+test('coin daily series marks a day without closings without moving totals or confusing a valid zero',()=>{
+  const store=new Store(':memory:');
+  try{
+    const at=(offsetDays:number,pnl:string)=>new Date(Date.parse(start)+offsetDays*86_400_000).toISOString();
+    store.save(run({environment:'testnet',finishedAt:at(0,'1'),realizedPnl:'1'}));
+    store.save(run({environment:'testnet',finishedAt:at(1,'0'),realizedPnl:'0'})); // valid zero on Dec 2
+    // Dec 3 has no closing at all.
+    store.save(run({environment:'testnet',finishedAt:at(3,'1'),realizedPnl:'-2'}));
+    const result=readCoinStats(store,{...query,to:'2026-12-04'});
+    assert.deepEqual(result.days,[
+      {day:'2026-12-01',net:1,accumulated:1,count:1,hasClosings:true},
+      {day:'2026-12-02',net:0,accumulated:1,count:1,hasClosings:true},
+      {day:'2026-12-03',net:0,accumulated:1,count:0,hasClosings:false},
+      {day:'2026-12-04',net:-2,accumulated:-1,count:1,hasClosings:true},
+    ]);
+    assert.equal(result.summary.net,-1);
+    assert.equal(result.summary.completed,3);
+    assert.equal(result.summary.flat,1,'the valid zero closing still counts as a flat result');
+    assert.equal(result.summary.maxDrop,2);
+    assert.equal(result.missingDayRanges,undefined,'enumerated series already carry the empty day');
+  }finally{store.close();}
+});
+
+test('coin daily series enumerates leading and trailing days without closings, and all-empty ranges',()=>{
+  const store=new Store(':memory:');
+  try{
+    store.save(run({environment:'testnet',finishedAt:'2026-12-02T15:00:00.000Z',realizedPnl:'3'}));
+    const result=readCoinStats(store,{...query,to:'2026-12-04'});
+    assert.deepEqual(result.days,[
+      {day:'2026-12-01',net:0,accumulated:0,count:0,hasClosings:false},
+      {day:'2026-12-02',net:3,accumulated:3,count:1,hasClosings:true},
+      {day:'2026-12-03',net:0,accumulated:3,count:0,hasClosings:false},
+      {day:'2026-12-04',net:0,accumulated:3,count:0,hasClosings:false},
+    ]);
+    const empty=readCoinStats(store,{symbol:'ETHUSDT',environment:'testnet',origin:'both',from:'2026-12-01',to:'2026-12-03',page:1});
+    assert.deepEqual(empty.days.map(day=>day.hasClosings),[false,false,false]);
+    assert.ok(empty.days.every(day=>day.net===0&&day.accumulated===0&&day.count===0));
+    assert.equal(empty.summary.completed,0);
+    assert.equal(empty.summary.net,0);
+  }finally{store.close();}
+});
+
+test('coin daily series over a very long range stays compact and reports missing ranges',()=>{
+  const store=new Store(':memory:');
+  try{
+    store.save(run({environment:'testnet',finishedAt:'2026-12-01T15:00:00.000Z',realizedPnl:'1'}));
+    store.save(run({environment:'testnet',finishedAt:'2037-12-10T15:00:00.000Z',realizedPnl:'3'}));
+    const range={...query,from:'2026-12-01',to:'2037-12-12'};
+    const result=readCoinStats(store,range);
+    const span=coinDaySpanDays(range.from,range.to);
+    assert.ok(span>3662);
+    assert.deepEqual(result.days,[
+      {day:'2026-12-01',net:1,accumulated:1,count:1,hasClosings:true},
+      {day:'2037-12-10',net:3,accumulated:4,count:1,hasClosings:true},
+    ]);
+    assert.deepEqual(result.missingDayRanges,[
+      {from:'2026-12-02',to:'2037-12-09',days:span-4},
+      {from:'2037-12-11',to:'2037-12-12',days:2},
+    ]);
+    assert.equal(result.summary.net,4);
+    assert.equal(result.summary.completed,2);
   }finally{store.close();}
 });
 
@@ -147,7 +212,55 @@ test('coin endpoints use local history only, validate dates, paginate movements 
     assert.equal((await get(path+'2026-12-32')).status,400);
     assert.equal((await get(path+'2026-12-01&origin=invalid')).status,400);
     assert.equal((await get(path+'2026-12-01&page=0')).status,400);
+    // M07: malformed or unsafe history cursors are rejected, never silently ignored.
+    assert.equal((await get('/stop-protection/history?environment=demo&symbol=BTCUSDT&cursor=abc')).status,400);
+    assert.equal((await get('/stop-protection/history?environment=demo&symbol=BTCUSDT&cursor=1:2:3')).status,400);
+    assert.equal((await get('/stop-protection/history?environment=demo&symbol=BTCUSDT&cursor=99999999999999999999:1')).status,400);
+    assert.equal((await get('/stop-protection/history?environment=demo&symbol=BTCUSDT&cursor=1:1')).status,200);
+    assert.equal((await get('/stop-protection/history?environment=demo&symbol=BTCUSDT&markers=2')).status,400);
     assert.deepEqual(api.outbound,[]);
     assert.equal(api.realOrders(),0);
   }finally{await api.close();}
+});
+
+test('M36b coin cache weight counts movements plus the daily series and evicts LRU aggregates by total weight',()=>{
+  assert.equal(coinAggregateWeight({rows:[1,2,3],days:[1,2]}),5,'movements + series points');
+  const store=new Store(':memory:');
+  try{
+    for(const symbol of ['BTCUSDT','ETHUSDT','SOLUSDT'])for(let i=0;i<3;i++)store.save(run({environment:'testnet',config:{...config,symbol}}));
+    resetCoinStatsCacheStats();
+    // Each aggregate: 3 movements + the enumerated two-day series (one active
+    // day, one without closings) -> weight 5. A total budget of 14 retains two
+    // aggregates; touching BTC makes ETH the least recently used.
+    const limits={maxEntries:10,maxWeight:14,maxEntryWeight:100};
+    const coin=(symbol:string)=>readCoinStats(store,{...query,symbol},undefined,undefined,limits);
+    assert.equal(coin('BTCUSDT').count,3);
+    assert.equal(coin('ETHUSDT').count,3);
+    let stats=coinStatsCacheStats(store);
+    assert.equal(stats.misses,2);
+    assert.equal(stats.weight,10,'two enumerated aggregates of weight 5');
+    assert.ok(stats.weight<=14,'total retained weight stays within the budget');
+    assert.equal(coin('BTCUSDT').summary.net,3,'a retained aggregate is a hit');
+    assert.equal(coin('SOLUSDT').count,3);
+    stats=coinStatsCacheStats(store);
+    assert.equal(stats.misses,3,'inserting SOL evicted the least-recent ETH aggregate');
+    assert.ok(stats.weight<=14);
+    assert.equal(coin('BTCUSDT').count,3);
+    assert.equal(coinStatsCacheStats(store).hits,2,'the touched BTC aggregate survived eviction');
+    assert.equal(coin('ETHUSDT').count,3);
+    assert.equal(coinStatsCacheStats(store).misses,4,'evicted ETH is recomputed with the same result');
+  }finally{store.close();}
+
+  // An aggregate that alone exceeds the entry budget is served but never retained.
+  const oversize=new Store(':memory:');
+  try{
+    for(let i=0;i<3;i++)oversize.save(run({environment:'testnet'}));
+    resetCoinStatsCacheStats();
+    const limits={maxEntries:10,maxWeight:100,maxEntryWeight:2};
+    assert.equal(readCoinStats(oversize,query,undefined,undefined,limits).count,3);
+    assert.equal(readCoinStats(oversize,query,undefined,undefined,limits).count,3);
+    const stats=coinStatsCacheStats(oversize);
+    assert.equal(stats.entries,0,'oversize aggregate is not retained');
+    assert.equal(stats.misses,2,'every read recomputes an oversize aggregate');
+  }finally{oversize.close();}
 });

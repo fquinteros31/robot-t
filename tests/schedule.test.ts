@@ -8,7 +8,7 @@ import { Store } from '../server/store';
 import { Demo } from '../server/demo';
 import { Engine } from '../server/engine';
 import { BinanceError } from '../server/binance';
-import { chileLocal, chileStartTime, chileToUtc, defaultChileSchedule, todayChileSchedule, START_GRACE_MS } from '../shared/schedule';
+import { chileLocal, chileScheduleLabel, chileStartTime, chileToUtc, defaultChileSchedule, todayChileSchedule, START_GRACE_MS } from '../shared/schedule';
 import { configSchema, D } from '../server/rules';
 import type { BotConfig } from '../shared/types';
 
@@ -179,6 +179,11 @@ test('seconds and default 10:29:50 survive Chile conversion and select the next 
   assert.equal(configSchema.safeParse({...config,scheduledLocal:'2026-02-30T10:00:00'}).success,false);
   assert.equal(configSchema.safeParse({...config,scheduledLocal:'23:59:59'}).success,true);
   assert.equal(todayChileSchedule('10:29:50',new Date('2026-10-06T12:00:00Z')),'2026-10-06T10:29:50');
+});
+
+test('M19 chileScheduleLabel renders full Chilean date and time',()=>{
+  assert.equal(chileScheduleLabel('10:29:50',new Date('2026-12-30T12:00:00Z')),'30 dic 2026 · 10:29:50 Chile');
+  assert.equal(chileScheduleLabel('2026-12-30T10:29:50'),'30 dic 2026 · 10:29:50 Chile');
 });
 
 test('second-precision start persists and never submits at the preceding second',async()=>{

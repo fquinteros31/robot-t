@@ -1,13 +1,18 @@
 // B09.1: deterministic synthetic benchmark for history + coin stats at 10k/100k closures.
 // Preparation is separated from measurement. Each scenario runs 5 warmups + 30 reads and
 // reports p50/p95, bots deserialized, manual FIFO passes and an exact-result checksum so
-// before/after runs can be compared value by value. Uses a throwaway file DB under .logs/.
+// before/after runs can be compared value by value. Uses a throwaway file DB in an
+// exclusive temp directory created for this process (never .logs/ or data/).
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { Store } from '../server/store.ts';
 import { createHistoryReader } from '../server/history.ts';
 import { coinStatsCacheStats, readCoinStats, resetCoinStatsCacheStats } from '../server/coin-stats.ts';
+import { presetStateViews } from '../server/preset-state.ts';
 
 const sizes = (process.env.BENCH_SIZES ?? '10000,100000').split(',').map(Number).filter(n => Number.isInteger(n) && n > 0);
 const SYMBOLS = ['SOLUSDT', 'BTCUSDT', 'ETHUSDT', 'XRPUSDT', 'ADAUSDT'];
@@ -115,10 +120,18 @@ function explain(store, label, sql, params) {
   console.log(`EXPLAIN ${label}: ${rows.map(r => String(r.detail)).join(' | ')}`);
 }
 
+let gitRev = process.env.BENCH_GIT_REV ?? 'unknown';
+if (gitRev === 'unknown') {
+  try { gitRev = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim() || 'unknown'; } catch { /* keep unknown */ }
+}
+const allResults = [];
 for (const n of sizes) {
-  const dbPath = resolve('.logs', `benchmark-history-${n}.db`);
-  for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
-  const store = new Store(dbPath);
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'spot-bench-'));
+  assert.ok(resolve(tmpRoot).startsWith(resolve(tmpdir())), 'benchmark DB must live under the OS temp directory');
+  const dbPath = join(tmpRoot, `benchmark-history-${n}.db`);
+  let store;
+  try {
+  store = new Store(dbPath);
   const prepMs = prepare(store, n);
   resetCoinStatsCacheStats();
 
@@ -213,7 +226,57 @@ for (const n of sizes) {
   explain(store, 'coin-history', `SELECT data FROM bots WHERE ${historyCandidate} AND ${botField('environment')}=? AND ${botField('config.symbol')}=? AND ${botClosed}>=? AND ${botClosed}<? ORDER BY ${botClosed},rowid`, ['demo', 'SOLUSDT', '2025-11-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z']);
   explain(store, 'history-candidates', `SELECT data FROM bots WHERE ${historyCandidate} ORDER BY ${botClosed} DESC,rowid`, []);
   explain(store, 'history-filtered (demo+SOL+COMPLETED)', `SELECT data FROM bots WHERE ${historyCandidate} AND ${botField('environment')}=? AND INSTR(${botField('config.symbol')},?)>0 AND ${botField('status')}=? ORDER BY ${botClosed} DESC,rowid`, ['demo', 'SOL', 'COMPLETED']);
+  allResults.push({
+    n, prepMs: Number(prepMs.toFixed(1)),
+    heapDeltaMiB: Number(((process.memoryUsage().heapUsed - heapStart) / 1048576).toFixed(1)),
+    rssMiB: Number((process.memoryUsage().rss / 1048576).toFixed(0)),
+    scenarios: results.map(r => ({ name: r.name, p50: Number(r.p50.toFixed(3)), p95: Number(r.p95.toFixed(3)), max: Number(r.max.toFixed(3)), deserialized: r.deserialized, fifoPasses: r.fifoPasses, checksum: r.checksum })),
+  });
   store.close();
-  for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+  store = undefined;
+  } finally {
+    try { store?.close(); } catch { /* already closed */ }
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 }
+// Robots + Tramos scenarios (M31): separate in-memory stores keep history counts untouched.
+const extraResults = [];
+for (const n of [50, 500, 2000]) {
+  const store = new Store(':memory:');
+  try {
+    const now = new Date().toISOString();
+    store.savePresets(Array.from({ length: n }, (_, i) => ({
+      id: `bench-preset-${i}`, sortOrder: i + 1, environment: ['demo', 'testnet', 'real'][i % 3],
+      createdAt: now, updatedAt: now,
+      config: { symbol: SYMBOLS[i % SYMBOLS.length], capitalMode: 'amount', capital: 50, reservePercent: 1, entryTrailingPercent: 2, activationMode: 'none', activationValue: 0, exitMode: 'trailing', exitPercent: 1, sellPercent: 100, partialConfirmed: false },
+    })));
+    const scenario = await measure(`robots state views ${n}`, () => {
+      const views = presetStateViews(store);
+      return `count=${views.length} first=${views[0]?.id} last=${views.at(-1)?.id}`;
+    }, { deserialized: 0, fifoPasses: 0 });
+    extraResults.push({ area: 'robots', n, ...scenario });
+    console.log(`${scenario.name}: p50=${scenario.p50.toFixed(2)}ms p95=${scenario.p95.toFixed(2)}ms max=${scenario.max.toFixed(2)}ms checksum="${scenario.checksum}"`);
+  } finally { store.close(); }
+}
+{
+  const store = new Store(':memory:');
+  try {
+    const bot = { id: 'bench-tramo', environment: 'demo', config: { symbol: 'SOLUSDT' } };
+    const day1 = Date.parse('2026-01-02T15:00:00Z');
+    store.protectionActivity.recordHistorical(bot, Array.from({ length: 200 }, (_, i) => (
+      { kind: 'tier', at: day1 + i * 1000, data: { kind: 'tier', tierIndex: 0, orderId: 1000 + i, stopPrice: '99', fallback: false } }
+    )), 'bench-prof');
+    const scenario = await measure('tramos history 200 positions page', () => {
+      const r = store.protectionActivity.history(['bench-prof'], { environment: 'demo', symbol: 'SOLUSDT', size: 200 });
+      return `count=${r.count} entries=${r.entries.length} next=${r.next ?? 'none'}`;
+    }, { deserialized: 0, fifoPasses: 0 });
+    extraResults.push({ area: 'tramos', n: 200, ...scenario });
+    console.log(`${scenario.name}: p50=${scenario.p50.toFixed(2)}ms p95=${scenario.p95.toFixed(2)}ms max=${scenario.max.toFixed(2)}ms checksum="${scenario.checksum}"`);
+  } finally { store.close(); }
+}
+
 console.log('\nBENCH DONE');
+console.log(JSON.stringify({
+  node: process.version, platform: process.platform, arch: process.arch,
+  at: new Date().toISOString(), gitRev, seed: '0xB09', sizes, results: allResults, extraScenarios: extraResults,
+}, null, 2));

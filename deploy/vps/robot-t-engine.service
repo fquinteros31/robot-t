@@ -1,0 +1,43 @@
+[Unit]
+Description=robot-t motor privado (ensayo separado M46, manual, sin arranque automático)
+# ENSAYO: proceso del motor que adquiere la instancia única antes de abrir su
+# base operativa. Solo se inicia a mano en ensayo; nunca junto al monolito
+# (Conflicts) ni en producción hasta cablear la web separada (M48). Sin
+# [Install] a propósito. Recibe solo /etc/robot-t/engine.env (secreto del
+# canal, ámbito resuelto y directorio propio): sin credenciales
+# de Google, sin panel.env y sin entorno heredado de la web. Si este proceso
+# cae, la web NO inicia otro motor a demanda: debe escalar al supervisor.
+Conflicts=robot-t.service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=robot-t-engine
+Group=robot-t-engine
+WorkingDirectory=/opt/robot-t/current
+EnvironmentFile=/etc/robot-t/engine.env
+ExecStart=/usr/bin/env SPOT_INSTALLATION=vps SPOT_ACCESS_MODE=vps NODE_ENV=production /usr/bin/node --import tsx server/engine-worker.ts
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=120s
+UMask=0077
+StateDirectory=robot-t-engine
+StateDirectoryMode=0700
+LogsDirectory=robot-t-engine
+LogsDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/var/lib/robot-t-engine
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LimitNOFILE=32768

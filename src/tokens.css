@@ -1,0 +1,36 @@
+/* Design tokens (M11). Imported first from main.tsx: later sheets still win
+   for the legacy names below, so there is no visual change until each module
+   migrates to var(--…) explicitly. New token names have no legacy override. */
+:root {
+  /* Effective values today (workspace.css is currently last and wins). */
+  --surface: #101f1c;
+  --ink: #f1faf5;
+  --muted: #aabfb6;
+  --line: #294039;
+  --accent: #83edc0;
+  --action: #99efc7;
+  --focus: #94eec7;
+  /* Environment and danger semantics. */
+  --real-bg: #402b1c;
+  --real-text: #ffd697;
+  --danger-text: #ff9c95;
+  /* Spacing scale. */
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+  /* Radii and control heights. */
+  --radius-control: 8px;
+  --radius-panel: 14px;
+  --control-h: 40px;
+  --control-h-touch: 44px;
+  /* Panel gutter follows the existing clamp. */
+  --gap-panel: clamp(16px, 2vw, 24px);
+}
+
+.amount {
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}

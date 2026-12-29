@@ -5,12 +5,14 @@ import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
 import { LoginScreen } from './LoginScreen';
 import { getClientSession, refreshClientSession, subscribeClientSession } from './api';
-import { currentProfileScope } from './profile-scope';
+import { currentProfileScope, installProfileScopeStorageSync } from './profile-scope';
+import './tokens.css';
 import './styles.css';
 import './styles-layout.css';
 import './styles-controls.css';
 import './workspace.css';
 installBrowserDiagnostics();
+installProfileScopeStorageSync();
 function Root(){
   const [failed,setFailed]=useState(false);
   const [scope,setScope]=useState(currentProfileScope);

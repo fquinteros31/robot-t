@@ -3,11 +3,11 @@ import { ActivationPriceFields } from './EntryOptionsFields';
 import { WeaknessFields } from './WeaknessFields';
 import { ActivationTimeoutFields } from './ActivationTimeoutFields';
 
-export function ActivationStrengthFields({config,onChange,info}:{config:BotConfig;onChange:(patch:Partial<BotConfig>)=>void;info?:SymbolInfo}){
+export function ActivationStrengthFields({config,onChange,info,fieldPrefix=''}:{config:BotConfig;onChange:(patch:Partial<BotConfig>)=>void;info?:SymbolInfo;fieldPrefix?:string}){
  return <div className="activation-strength-fields" role="group" aria-label="Activation Price y pérdida de fuerza">
-  <ActivationPriceFields compact hideHelp config={config} info={info} onChange={onChange}/>
-  <WeaknessFields value={config.weaknessPercent} onChange={weaknessPercent=>onChange({weaknessPercent})}/>
-  <ActivationTimeoutFields value={config.activationTimeoutSeconds} onChange={activationTimeoutSeconds=>onChange({activationTimeoutSeconds})}/>
+  <ActivationPriceFields compact hideHelp config={config} info={info} onChange={onChange} fieldPrefix={fieldPrefix}/>
+  <WeaknessFields value={config.weaknessPercent} dataField={`${fieldPrefix}weaknessPercent`} onChange={weaknessPercent=>onChange({weaknessPercent})}/>
+  <ActivationTimeoutFields value={config.activationTimeoutSeconds} dataField={`${fieldPrefix}activationTimeoutSeconds`} onChange={activationTimeoutSeconds=>onChange({activationTimeoutSeconds})}/>
  </div>;
 }
 

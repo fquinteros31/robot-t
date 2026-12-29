@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { migrateProfileIdentity } from '../server/profile-identity';
 import { Store } from '../server/store';
@@ -66,18 +67,60 @@ function setup(){
   return {store,webauthn,approvals,owner,register,advance:(ms:number)=>{now+=ms;},now:()=>now};
 }
 
-test('route inventory covers every method and route in server/app.ts',async()=>{
-  const source=await readFile('server/app.ts','utf8');
-  const declared=new Set<string>();
+function extractDeclaredRoutes(source:string):string[]{
+  const declared:string[]=[];
   for(const match of source.matchAll(/app\.(get|post|put|patch|delete)\(\s*(['"`])([^'"`]+)\2/g)){
-    declared.add(`${match[1].toUpperCase()} ${match[3]}`);
+    declared.push(`${match[1].toUpperCase()} ${match[3]}`);
   }
   for(const match of source.matchAll(/app\.get\(\[([^\]]+)\]/g)){
-    for(const path of match[1].matchAll(/['"]([^'"]+)['"]/g))declared.add(`GET ${path[1]}`);
+    for(const path of match[1].matchAll(/['"]([^'"]+)['"]/g))declared.push(`GET ${path[1]}`);
   }
-  const inventory=new Set(ROUTE_POLICIES.map(policy=>`${policy.method} ${policy.path}`));
-  for(const route of declared)assert.ok(inventory.has(route),`route without policy: ${route}`);
-  for(const route of inventory)assert.ok(declared.has(route),`policy without route: ${route}`);
+  return declared;
+}
+function routeInventoryProblems(declared:readonly string[],policies:readonly {method:string;path:string}[]):string[]{
+  const problems:string[]=[];
+  const countRoutes=(routes:readonly string[],label:string)=>{
+    const counts=new Map<string,number>();
+    for(const route of routes)counts.set(route,(counts.get(route)??0)+1);
+    for(const [route,count] of counts)if(count>1)problems.push(`duplicate ${label} route: ${route}`);
+    return new Set(counts.keys());
+  };
+  const declaredSet=countRoutes(declared,'declared');
+  const inventorySet=countRoutes(policies.map(policy=>`${policy.method} ${policy.path}`),'policy');
+  for(const route of declaredSet)if(!inventorySet.has(route))problems.push(`route without policy: ${route}`);
+  for(const route of inventorySet)if(!declaredSet.has(route))problems.push(`policy without route: ${route}`);
+  return problems;
+}
+
+test('route inventory fails for a new route without policy, an extra policy and duplicates',()=>{
+  const synthetic=extractDeclaredRoutes(`app.get('/api/history',handler);app.post('/api/nueva',handler);app.get(['/api/a','/api/b'],handler);`);
+  assert.deepEqual(synthetic,['GET /api/history','POST /api/nueva','GET /api/a','GET /api/b']);
+  const problems=routeInventoryProblems(synthetic,[
+    {method:'GET',path:'/api/history'},{method:'GET',path:'/api/a'},
+    {method:'GET',path:'/api/b'},{method:'POST',path:'/api/extra'},
+  ]);
+  assert.ok(problems.includes('route without policy: POST /api/nueva'),problems.join('; '));
+  assert.ok(problems.includes('policy without route: POST /api/extra'),problems.join('; '));
+  const duplicated=routeInventoryProblems(
+    ['GET /api/history','GET /api/history'],
+    [{method:'GET',path:'/api/history'},{method:'GET',path:'/api/history'}],
+  );
+  assert.ok(duplicated.includes('duplicate declared route: GET /api/history'),duplicated.join('; '));
+  assert.ok(duplicated.includes('duplicate policy route: GET /api/history'),duplicated.join('; '));
+});
+
+test('route inventory covers every method and route in server/app.ts and server/routes/',async()=>{
+  const files=['server/app.ts'];
+  try{
+    for(const name of (await readdir('server/routes')).sort()){
+      if(name.endsWith('.ts'))files.push(join('server','routes',name));
+    }
+  }catch(error){
+    if((error as {code?:unknown}).code!=='ENOENT')throw error;
+  }
+  const declared:string[]=[];
+  for(const file of files)declared.push(...extractDeclaredRoutes(await readFile(file,'utf8')));
+  assert.deepEqual(routeInventoryProblems(declared,ROUTE_POLICIES),[],`route inventory mismatch across: ${files.join(', ')}`);
   assert.equal(routePolicy('GET','/api/dashboard')?.access,'session');
   assert.equal(routePolicy('POST','/api/activations')?.access,'approval-real');
   assert.equal(routePolicy('PUT','/api/settings/telegram')?.access,'approval');

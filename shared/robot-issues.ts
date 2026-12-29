@@ -1,9 +1,25 @@
-import { activationPending, type ActivationJob } from './activations';
+import { activationPending, type ActivationJob, type ActivationReceipt } from './activations';
 import { hasUnsentEntryIntent, isActiveRun, requiresPositionReview } from './execution-state';
 import { STATUS_LABELS, canOfferRetry } from './status-summary';
 import type { Bot, RobotPresetView } from './types';
 
 export interface RobotIssue {key:string;preset:RobotPresetView;label:string;reason:string;at:string;retryAt?:string;canRetry:boolean;pending?:ActivationJob;unprotected?:boolean;position?:Bot;}
+
+/**
+ * Correlaciona recibos con trabajos por `activationId`. Un recibo cuyo trabajo
+ * ya no está en la ventana breve se muestra como evento independiente; dos
+ * ejecuciones del mismo par conservan filas separadas por preset/operación.
+ */
+export function correlateReceipts(jobs: readonly ActivationJob[], receipts: readonly ActivationReceipt[]) {
+  const matched = new Set<string>();
+  const recent = jobs.filter(job => !activationPending(job)).slice(-8).reverse().map(job => {
+    const receipt = receipts.find(candidate => candidate.rows.some(row => row.activationId === job.id));
+    if (receipt) matched.add(receipt.operationId);
+    return { job, receipt };
+  });
+  const unmatchedReceipts = receipts.filter(receipt => !matched.has(receipt.operationId));
+  return { recent, unmatchedReceipts };
+}
 export function robotIssues(presets:RobotPresetView[],jobs:ActivationJob[]):RobotIssue[]{
   return presets.flatMap((preset):RobotIssue[]=>{
     const related=jobs.filter(job=>job.presetId===preset.id).sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt));

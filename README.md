@@ -4,15 +4,14 @@ Aplicación local en español: React + TypeScript + Vite, Express + TypeScript y
 
 ## Documentación
 
-Para instalar, trasladar perfiles, recuperar copias y preparar la validación en Contabo, sigue el [plan del VPS](docs/PLAN_VPS.md). El primer arranque es de ensayo.
+El [plan único de mejoras](docs/PLAN_MEJORAS.md) contiene las tareas y pruebas pendientes. Retira cada ficha una vez validada.
 
-El [plan de perfiles y acceso seguro al VPS](docs/PLAN_PERFILES.md) reúne las tareas pendientes, ejemplos y pruebas. El [registro histórico](docs/REGISTRO_MEJORAS.md) conserva las entregas verificadas de diciembre.
+Para instalar, trasladar perfiles y recuperar copias en Contabo, consulta la [guía del VPS](docs/GUIA_VPS.md). El primer arranque es de ensayo.
 
 - **Este README:** instalación, operación, respaldo, restauración y límites del servicio local.
 - **[OPTIMIZADOR.md](OPTIMIZADOR.md):** búsqueda de combinaciones, informes `.md` y límites de simulación.
 - **[DIAGNOSTICOS.md](DIAGNOSTICOS.md):** registros, redacción y recorridos para recuperar una incidencia.
 - **[docs/GUIA_CSV.md](docs/GUIA_CSV.md):** ayuda en pantalla y CSV; se genera desde `shared/robot-guide.ts` con `node --import tsx scripts/export-robot-guide.mjs`.
-- **[docs/LEGADO_CARTERA.md](docs/LEGADO_CARTERA.md):** qué era la cartera retirada, qué se eliminó y qué se conserva por compatibilidad (`410`, costo de inventario para Telegram y segunda oportunidad histórica).
 
 ## Ejecutar
 
@@ -30,7 +29,13 @@ Durante los 90 segundos anteriores al horario, cada robot muestra **Comprobando 
 
 Las entradas y el monitoreo se coordinan por robot: una solicitud lenta de otra ejecución no retiene todo el lote. Las compras confirmadas pasan a protección sin esperar el envío de las demás. Las comprobaciones frecuentes consultan las ejecuciones vigentes y conservan íntegro el historial.
 
-**Nueva función:** en **Probar robot → Buscar combinaciones** puedes probar listas manuales o generar valores iniciales, comparar hasta 5.000 alternativas, combinar Activation Price porcentual, separar días de validación y filtrar, ordenar y exportar el ranking. BUY, salida y activación porcentual proponen valores de 0,1% a 1%, incluyendo 0 (sin activación) en Activation Price. Consulta [cómo usar el buscador](OPTIMIZADOR.md).
+## Probar robot
+
+Selecciona una configuración guardada o usa **Prueba independiente**. Arriba se ajustan la estrategia y el período en hora de Chile. Debajo se muestra el informe. Elige una fecha para revisar sus operaciones y eventos. Con un solo día puedes recorrer el precio segundo a segundo. **Descargar resumen CSV** incluye todos los días del informe.
+
+En modo normal, con la compra principal habilitada, puedes marcar **Cancelar por subida fuerte**, **Cancelar principal por caída desde open** o ambas. Si la espera está en 0, elige al menos 1 segundo antes de simular. Hay atajos de 5, 15, 30 y 60 segundos. Volver a 0 desactiva ambas condiciones. La repetición y la omisión de la principal tienen otras reglas.
+
+**Buscar combinaciones** abre el [buscador](OPTIMIZADOR.md). Probar una fila carga sus parámetros y ejecuta una simulación individual. Para guardar en un robot cargado, revisa la comparación y confirma la actualización explícitamente. La prueba individual calcula cambios brutos de precio. El buscador permite configurar costes por lado.
 
 El historial de estas pruebas se conserva comprimido en `data/backtest-history/`, con un límite de 256 MiB. Repetir moneda, fecha y horario utiliza la caché local, incluso tras reiniciar. Las velas descargadas se conservan entre horarios de sesión bajo un límite global de 256 MiB (se expulsan las entradas menos usadas); cambiar solo parámetros o fechas conserva los días reutilizables. La caché no contiene credenciales ni órdenes.
 
@@ -214,6 +219,65 @@ Una entrada parcialmente ejecutada no se sustituye por persecución por caída; 
 Al detener una entrada cuyo envío quedó sin respuesta, el sistema consulta su ID y el historial de órdenes, incluidas las ejecutadas. Si nunca se confirmó una orden ni una compra, cierra la ejecución y libera la reserva después de tres verificaciones satisfactorias separadas por al menos 30 segundos, una vez transcurrido un minuto desde el envío. Un fallo de consulta reinicia esa verificación; un historial truncado no confirma ausencia. Esta recuperación automática requiere una entrada de menos de tres días. Si aparece una compra, conserva su protección. Los rechazos explícitos de hora, firma, permisos o filtros cierran una entrada que no llegó a aceptarse; no dejan una compra pendiente ficticia ni reinician la repetición.
 
 Cerrar el navegador no afecta al backend. Si el backend está apagado durante BUY FILLED, no puede colocar la salida hasta reiniciar; la entrada alojada en Binance sigue operando. Una salida ya aceptada sigue alojada en Binance aunque ambos se cierren.
+
+## Modos de acceso y contratos con el servidor
+
+La misma interfaz puede hablar con el servicio de tres maneras. Lo que cambia es dónde corre el proceso y cómo se abre la sesión; los robots, la cola y los contratos de respuesta son los mismos.
+
+| Modo | Dónde está el servicio | Sesión que ve la persona | Renovación visible |
+|---|---|---|---|
+| Local | Este mismo computador (`127.0.0.1:3002` en desarrollo, `127.0.0.1:4002` compilado) | Sesión local automática del equipo | Si vence, se restablece sola antes de ejecutar la acción rechazada (`LOCAL_SESSION_EXPIRED`) |
+| Local con Google | Otro dispositivo o red, contra el servicio de este equipo | Inicio de sesión con Google; puede recordar el dispositivo | Un dispositivo recordado renueva solo lecturas. Una mutación remota nunca se reenvía sola tras renovar: la pantalla pide revisar los datos y reconfirmar |
+| VPS | Un servidor VPS (ver la [guía del VPS](docs/GUIA_VPS.md)) | Inicio de sesión con Google, igual que el modo anterior | Igual que el modo con Google; algunas superficies solo locales no están disponibles |
+
+Los contratos portables de emergencia, importación, diagnóstico público y códigos de error viven en `shared/` y se validan en tiempo de ejecución al llegar (los tipos de TypeScript no validan el JSON recibido). La respuesta pública de emergencia no incluye quién la activó ni rutas internas, y el texto copiable de **Copiar diagnóstico** solo lleva código estable, `requestId`, modo, entorno y horas.
+
+Flujo visible cuando una respuesta no basta para afirmar el resultado:
+
+- Una respuesta vacía válida (`204`) se acepta como vacía; un cuerpo inválido (por ejemplo, el HTML de un proxy) nunca se toma como éxito de una acción: se muestra incertidumbre y se consulta el estado antes de repetirla.
+- `OPTIMIZATION_NOT_FOUND` al consultar una búsqueda significa que ese trabajo ya no existe (reinicio o rotación): solo se descarta ese identificador guardado y se puede iniciar una búsqueda nueva.
+- `ACTIVATION_OPERATION_NOT_FOUND` al consultar un recibo conserva la operación pendiente: se seguirá consultando por su identificador y la activación no se reenvía. Cerrar una operación incierta solo ocurre con la confirmación explícita «Cerrar si no llegó».
+- `APPROVAL_ALREADY_USED` no repite la acción: se conserva el identificador de la confirmación para consultar su recibo.
+- El texto en español que acompaña a cada código es solo presentación: si el servidor tradujera el mismo código con otras palabras, la decisión del cliente sería la misma, porque nace del código estable.
+
+Ejemplos sintéticos (sin secretos):
+
+```http
+GET /api/activation-operations/00000000-0000-4000-8000-000000000001
+```
+```http
+HTTP 404
+{"code":"ACTIVATION_OPERATION_NOT_FOUND","error":"La solicitud todavía no figura en el servicio."}
+```
+La pantalla conserva «Comprobando la solicitud» y vuelve a consultar ese mismo identificador; no envía otra activación.
+
+```http
+GET /api/backtest/optimizations/00000000-0000-4000-8000-000000000002
+```
+```http
+HTTP 404
+{"code":"OPTIMIZATION_NOT_FOUND","error":"Búsqueda no encontrada. El servicio pudo reiniciarse o la búsqueda ya fue retirada."}
+```
+Solo se descarta ese identificador de búsqueda; el historial de precios no se toca.
+
+```http
+GET /api/emergency
+```
+```http
+HTTP 200
+{"paused":true,"reason":"Pausa de entradas","at":"2026-01-02T03:04:05.000Z","openEntries":0,"queuedActivations":0}
+```
+Sin actor, rutas ni materiales de autenticación.
+
+```http
+POST /api/presets/import
+{"presets":[...],"expected":[...]}
+```
+```http
+HTTP 200
+{"created":1,"updated":2,"total":3,"deferred":[],"validationDeferred":false}
+```
+Si este cuerpo no trae esos conteos (o no suman el total), la importación no se presenta como completada.
 
 ## Seguridad y almacenamiento
 
@@ -445,4 +509,10 @@ El supervisor sirve la interfaz compilada directamente incluso mientras la API s
 recupera. Los fallos de la API siguen mostrándose en las lecturas; no se repiten
 automáticamente las acciones de compra o activación. Diagnóstico en `.logs/stable.log`
 y `.logs/api.err.log`.
+
+## Compatibilidad de datos antiguos
+
+Las rutas `GET /api/portfolio` y `GET /api/portfolio/prices` responden 410 a pestañas antiguas. La interfaz no las consulta. Telegram utiliza `server/inventory-cost.ts` para estimar costes. `AccountTrade` también se utiliza en el historial y la protección de posiciones.
+
+La segunda oportunidad se admite al leer configuraciones y CSV antiguos. El motor rechaza nuevas ejecuciones con `secondOpportunityOf` y sigue protegiendo las órdenes hijas ya enviadas. Los CSV nuevos omiten esa columna.
 

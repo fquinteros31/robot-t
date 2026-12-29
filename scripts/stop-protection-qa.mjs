@@ -31,8 +31,25 @@ const externalStop=await gateway.place({symbol:'ETHUSDT',type:'STOP_LOSS',side:'
 const profiles=[], presets=[];
 let review;
 let sortingRow;
+let partialFixtureRow;
+let cancelledTierRow;
+let partialNextManualStop=false;
 let stalePosition;
+let positionsGate=null,releasePositions=()=>{},positionsReached=false,manualStopPosts=0,pausePosts=0;
 let holdingRefreshes=0;
+let positionsJson='',positionsVersionSeq=0,positionsVersion='qa-positions-0';
+let marketJson='',marketVersionSeq=0,marketVersion='qa-market-0';
+// M03 partial variant: when armed, the Demo replacement order is filled halfway
+// before the manual-stop POST returns it, modelling a partial execution on confirm.
+const demoReplaceExit=gateway.replaceExit.bind(gateway);
+gateway.replaceExit=async(previous,cancelId,params)=>{
+  const result=await demoReplaceExit(previous,cancelId,params);
+  if(!partialNextManualStop||!result.newOrderResponse)return result;
+  partialNextManualStop=false;
+  await gateway.inject(result.newOrderResponse.clientOrderId,'sell-partial');
+  const partiallyFilled=await gateway.orderById(result.newOrderResponse.symbol,result.newOrderResponse.orderId);
+  return partiallyFilled?{...result,newOrderResponse:partiallyFilled}:result;
+};
 const server=createServer(async(req,res)=>{
   const path=resolve(root,'.'+new URL(req.url,'http://127.0.0.1').pathname);
   if(path!==root&&!path.startsWith(root+sep)){res.writeHead(403).end();return;}
@@ -69,6 +86,12 @@ try{
         data={price:days==='3'?'156.704004':'0.00000052'};
       }
       else if(path==='/api/presets/state')data={presets:[...(review?[review]:[]),...store.presets().map(preset=>({...preset,changes:{}}))]};
+      else if(path==='/api/presets'&&method==='GET'&&url.searchParams.get('view')==='market'){
+        const rows=[...(review?[review]:[]),...store.presets()].map(preset=>({id:preset.id,environment:preset.environment,revision:preset.revision,updatedAt:preset.updatedAt,config:{symbol:preset.config.symbol,loop:preset.config.loop},changes:preset.changes??{},marketOpeningTime:preset.marketOpeningTime,probability:preset.probability,probabilityError:preset.probabilityError,marketError:preset.marketError}));
+        const json=JSON.stringify(rows);
+        if(json!==marketJson){marketJson=json;marketVersion='qa-market-'+(++marketVersionSeq);}
+        data=url.searchParams.get('since')===marketVersion?{version:marketVersion}:{version:marketVersion,presets:rows};
+      }
       else if(path==='/api/presets'&&method==='POST'){
         const {id,preset}=body(),config=configSchema.parse(preset.config),now=new Date().toISOString();
         presets.push(config);data={...preset,id,config,createdAt:now,updatedAt:now};store.savePreset(data);
@@ -92,18 +115,26 @@ try{
         const input=body();
         data=await afterSales.protectAndArm(input.environment,input.symbol,input.repeatPresetId,()=>engine.addManualProtection({...input,profile:profiles.find(profile=>profile.id===input.profileId)}));
       }else if(path==='/api/stop-protection/positions'){
-        data=[...store.liveBots().filter(bot=>bot.config.stopProtection),...(sortingRow?[sortingRow]:[]),...(stalePosition?[stalePosition]:[])];
+        const rows=[...store.liveBots().filter(bot=>bot.config.stopProtection),...(sortingRow?[sortingRow]:[]),...(partialFixtureRow?[partialFixtureRow]:[]),...(cancelledTierRow?[cancelledTierRow]:[]),...(stalePosition?[stalePosition]:[])];
+        const hadStale=!!stalePosition;
         if(stalePosition)headers={'x-qa-stale-position':'true'};
         stalePosition=undefined;
+        if(url.searchParams.get('view')==='versioned'){
+          const json=JSON.stringify(rows);
+          if(json!==positionsJson){positionsJson=json;positionsVersion='qa-positions-'+(++positionsVersionSeq);}
+          data=!hadStale&&url.searchParams.get('since')===positionsVersion?{version:positionsVersion}:{version:positionsVersion,positions:rows};
+        }else data=rows;
+        if(positionsGate){const gate=positionsGate;positionsGate=null;positionsReached=true;await gate;}
       }else if(path.endsWith('/remove-tracking')&&method==='POST'){
         assert.deepEqual(body(),{acknowledgeLocalRemoval:true});
         const id=path.split('/').at(-2);
         await engine.exclusiveBot(id,async()=>{stalePosition=store.bot(id);removeStoppedTracking(store,id);});
         data={ok:true};
       }
-      else if(path.endsWith('/pause'))data=await engine.pauseProtection(path.split('/').at(-2));
+      else if(path.endsWith('/pause')){pausePosts++;data=await engine.pauseProtection(path.split('/').at(-2));}
       else if(path.endsWith('/resume'))data=await engine.resumeProtection(path.split('/').at(-2),body());
       else if(path.endsWith('/manual-stop')&&method==='POST'){
+        manualStopPosts++;
         data=await engine.setManualProtectionStop(path.split('/').at(-2),body());
       }
       else if(path.endsWith('/profile')&&method==='PUT'){
@@ -114,11 +145,14 @@ try{
       else if(path==='/api/system')data={storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},mode:'development',uptimeSeconds:10,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:1,p99Ms:1,utilization:0},server:{responding:true,time:new Date().toISOString()},environments:[]};
       else if(path==='/api/settings/telegram')data={stepPercent:3,configured:false,chatId:''};
       else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+      else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+      else if(path==='/api/daily-pnl/manual')data=null;
+      else if(path==='/api/daily-pnl/robots')data={robot:{net:'0',cost:'0',completed:0,wins:0,losing:0,flat:0,missing:0,unverifiedFees:0},tramos:{net:'0',cost:'0',completed:0},observed:{net:'0',cost:'0',completed:0}};
       else if(path==='/api/security/passkeys')data={passkeys:[],recoveryCodesRemaining:0};
       else if(path==='/api/activations'&&method==='POST'){errors.push('Unexpected independent activation');throw new Error('Unexpected independent activation');}
       else if(!['/api/presets','/api/events','/api/activations','/api/diagnostics/client'].includes(path)){unmocked.push(`${method} ${path}`);throw new Error('Unexpected API '+path);}
-      await route.fulfill({json:data,headers});
-    }catch(error){await route.fulfill({status:400,json:{error:error.message}});}
+      try{await route.fulfill({json:data,headers});}catch{/* Aborted late responses are discarded by the page. */}
+    }catch(error){try{await route.fulfill({status:400,json:{error:error.message}});}catch{/* Aborted late responses are discarded by the page. */}}
   });
   await page.goto(qaOrigin);
   await page.getByRole('button',{name:'Configuración',exact:true}).click();
@@ -196,7 +230,7 @@ try{
   await page.getByLabel('Definir stop fijo por').selectOption('percent');
   const stopPercent=page.getByLabel('Stop desde la compra (%)'),protect=page.getByRole('button',{name:'Agregar y proteger'});
   await stopPercent.fill('-1');await expect(protect).toBeDisabled();
-  await expect(page.getByRole('alert')).toContainText('por debajo del precio actual');
+  await expect(page.getByRole('alert').filter({hasText:'por debajo del precio actual'})).toContainText('por debajo del precio actual');
   await stopPercent.fill('-2');await expect(protect).toBeDisabled();
   await stopPercent.fill('-3');await expect(protect).toBeEnabled();
   await expect(page.locator('.manual-purchase-preview')).toContainText('97 USDT');
@@ -214,7 +248,16 @@ try{
   await expect(table.getByRole('button',{name:'Eliminar del seguimiento'})).toHaveCount(0);
   await expect(table.getByRole('cell',{name:'0',exact:true})).toBeVisible();
   await expect(table.getByText('Compra manual', {exact:false})).toBeVisible();
+  // M03 variant: hold a positions snapshot, pause, then release the stale read.
+  positionsReached=false;
+  positionsGate=new Promise(resolve=>{releasePositions=resolve;});
+  await expect.poll(()=>positionsReached,{timeout:5000}).toBe(true);
   await table.getByRole('button',{name:'Pausar seguimiento'}).click();
+  await expect(table.getByRole('button',{name:'Retomar seguimiento'})).toBeVisible();
+  assert.equal(pausePosts,1,'one pause write per click');
+  releasePositions();
+  await page.waitForTimeout(1500);
+  await expect(table.getByRole('button',{name:'Retomar seguimiento'})).toBeVisible('stale snapshot must not undo the pause');
   await table.getByRole('button',{name:'Retomar seguimiento'}).click();
   await page.getByRole('button',{name:'Consultar esta moneda'}).click();
   await expect(page.getByLabel('Protección inicial')).toHaveValue(String(store.liveBots()[0].exitOrder.orderId));
@@ -228,14 +271,23 @@ try{
   const stopCell=table.locator('.position-stop-level');
   await expect(stopCell).toContainText('+0,40%');
   await expect(stopCell).toContainText('Margen');
+  // M03: hold the next positions snapshot (old stop) while a manual-stop edit
+  // confirms a new one; the stale response must never bring the old stop back.
+  positionsGate=new Promise(resolve=>{releasePositions=resolve;});
+  await expect.poll(()=>positionsReached,{timeout:5000}).toBe(true);
   const editStop=stopCell.getByRole('button',{name:'Editar stop de SOLUSDT',exact:true});
-  const stopEditor=page.getByRole('dialog',{name:'Editar protección · SOLUSDT'});
+  const stopEditor=page.getByRole('dialog',{name:/Editar protección · SOLUSDT/});
   await editStop.click();
   await expect(stopEditor.getByLabel('Tipo de protección')).toHaveValue('stop');
   await stopEditor.getByLabel('Tipo de protección').selectOption('trailing');
   await stopEditor.getByLabel('Caída desde el máximo (%)').fill('1,5');
   await stopEditor.getByRole('button',{name:'Confirmar cambio'}).click();
   await expect(stopCell).toContainText('Trailing SELL 1,5%');
+  assert.equal(manualStopPosts,1,'one manual-stop write per confirm click');
+  releasePositions();
+  await page.waitForTimeout(1500);
+  await expect(stopCell).toContainText('Trailing SELL 1,5%','stale positions snapshot must not undo the confirmed stop');
+  await expect(stopCell).not.toContainText('+0,40%');
   await editStop.click();
   await expect(stopEditor.getByLabel('Tipo de protección')).toHaveValue('trailing');
   await expect(stopEditor.getByLabel('Caída desde el máximo (%)')).toHaveValue('1.5');
@@ -244,6 +296,15 @@ try{
   await stopEditor.getByRole('button',{name:'Confirmar cambio'}).click();
   await expect(stopCell).toContainText('+0,10%');
   await expect(table.getByRole('cell',{name:/^Personalizado/})).toBeVisible();
+  // M03 variant: cancelling the stop editor sends no write and keeps the stop.
+  await editStop.click();
+  await expect(stopEditor.getByLabel('Tipo de protección')).toHaveValue('stop');
+  await stopEditor.getByLabel('Tipo de protección').selectOption('trailing');
+  await stopEditor.getByLabel('Caída desde el máximo (%)').fill('2,5');
+  await stopEditor.getByRole('button',{name:'Cancelar',exact:true}).click();
+  await expect(stopEditor).toHaveCount(0);
+  await expect(stopCell).toContainText('+0,10%');
+  assert.equal(manualStopPosts,2,'cancelled edits must not write');
   const nextTier=table.locator('.position-next-tier');
   await expect(nextTier).toContainText('Tramo 25 al subir +20%');
   await expect(nextTier).toContainText('Trailing 3% desde máximo');
@@ -277,7 +338,7 @@ try{
   await usdt.getByRole('button').click();
   await expect(usdt).toHaveAttribute('aria-sort','ascending');
   await expect(rows.nth(1)).toContainText('BTCUSDT');
-  const tier=table.getByRole('columnheader',{name:'Tramo actual',exact:true});
+  const tier=table.getByRole('columnheader',{name:'Máximo observado',exact:true});
   await tier.getByRole('button').click();
   await expect(tier).toHaveAttribute('aria-sort','descending');
   await expect(rows.nth(1).getByRole('cell',{name:/^Personalizado/})).toBeVisible();
@@ -302,18 +363,23 @@ try{
   await page.getByRole('button',{name:'Robots',exact:true}).click();
   const incidents=page.getByRole('region',{name:'Robots con incidencias'});
   await expect(incidents.getByText('Salida por revisar',{exact:true})).toBeVisible();
-  await expect(incidents.getByRole('button',{name:'Limpiar todos'})).toBeDisabled();
+  await expect(incidents.getByRole('button',{name:'Ocultar todos los avisos'})).toBeDisabled();
   await incidents.getByRole('button',{name:'Revisar y volver a proteger'}).click();
   await expect(page.getByRole('heading',{name:'Revisar y proteger SOLUSDT'})).toBeVisible();
   const remove=table.getByRole('button',{name:'Eliminar del seguimiento'});
   await remove.click();
   await table.getByRole('button',{name:'Volver',exact:true}).click();
   assert.equal(store.trackingRemoved(stopped.id),false);
+  positionsReached=false;
+  positionsGate=new Promise(resolve=>{releasePositions=resolve;});
+  await expect.poll(()=>positionsReached,{timeout:5000}).toBe(true);
   await remove.click();
   const nextRead=page.waitForResponse(response=>response.headers()['x-qa-stale-position']==='true');
   await table.getByRole('button',{name:'Sí, eliminar seguimiento'}).click();
   await expect(page.getByRole('status').filter({hasText:'Seguimiento de SOLUSDT eliminado.'})).toBeVisible();
   await nextRead;
+  releasePositions();
+  await page.waitForTimeout(1500);
   await expect(table).toHaveCount(0);
   await expect(page.getByRole('heading',{name:'Revisar y proteger SOLUSDT'})).toHaveCount(0);
   assert.equal(store.trackingRemoved(stopped.id),true);
@@ -412,9 +478,11 @@ try{
   assert.equal((await gateway.orderById('BTCUSDT',btcOld.orderId)).status,'CANCELED');
   const activity=page.getByRole('region',{name:'Historial de tramos'});
   await expect(page.getByLabel('Avisar cada (%)')).toHaveValue('5');
+  await page.locator('.topbar-more').evaluate(element=>{if(element instanceof HTMLDetailsElement)element.open=true;});
   await page.getByLabel('Avisar cada (%)').fill('2,5');
   await page.getByRole('button',{name:'Guardar porcentaje'}).click();
   await expect.poll(()=>store.protectionActivity.snapshot().stepPercent).toBe(2.5);
+  await page.locator('.topbar-more').evaluate(element=>{if(element instanceof HTMLDetailsElement)element.open=true;});
   await page.getByRole('button',{name:'Activar sonido'}).click();
   await expect(page.getByRole('button',{name:'Sonido activado'})).toHaveAttribute('aria-pressed','true');
   await gateway.inject(protectedBtc.exitClientId,'sell');
@@ -425,6 +493,79 @@ try{
   await expect(page.getByRole('status').filter({hasText:'BTCUSDT · Venta de protección ejecutada'})).toBeVisible();
   afterSales.tick();
   assert.equal(queue.list().length,1);
+  // M03 variant (partial sale): hold a pre-edit positions snapshot (gate) during
+  // the stop edit; the POST confirms the replacement order already partially
+  // filled (armed just above). The stale snapshot must not restore the old stop.
+  const solBeforePartial=store.liveBots().find(bot=>bot.config.symbol==='SOLUSDT'&&bot.exitOrder?.orderId===reincorporated.exitOrder.orderId);
+  assert.ok(solBeforePartial,'live SOL position required for the M03 partial variant');
+  const manualStopPostsBeforePartial=manualStopPosts;
+  const solRowForPartial=table.getByRole('row',{name:/SOLUSDT/});
+  const partialStopCell=solRowForPartial.locator('.position-stop-level');
+  const solProtectionCell=solRowForPartial.getByRole('cell').nth(7);
+  positionsReached=false;
+  positionsGate=new Promise(resolve=>{releasePositions=resolve;});
+  await expect.poll(()=>positionsReached,{timeout:5000}).toBe(true);
+  partialNextManualStop=true;
+  await partialStopCell.getByRole('button',{name:'Editar stop de SOLUSDT',exact:true}).click();
+  const partialEditor=page.getByRole('dialog',{name:/Editar protección · SOLUSDT/});
+  await expect(partialEditor.getByLabel('Tipo de protección')).toHaveValue('stop');
+  await partialEditor.getByLabel('Tipo de protección').selectOption('trailing');
+  await partialEditor.getByLabel('Caída desde el máximo (%)').fill('1,5');
+  await partialEditor.getByRole('button',{name:'Confirmar cambio'}).click();
+  await expect(partialStopCell).toContainText('Trailing SELL 1,5%');
+  assert.equal(manualStopPosts,manualStopPostsBeforePartial+1,'one manual-stop write for the partial variant');
+  const solAfterPartial=store.liveBots().find(bot=>bot.config.symbol==='SOLUSDT'&&bot.exitOrder?.orderId!==solBeforePartial.exitOrder.orderId&&bot.exitOrder?.status==='PARTIALLY_FILLED');
+  assert.ok(solAfterPartial,'manual-stop POST must confirm the partially filled replacement order');
+  assert.equal(solAfterPartial.exitOrder.origQty,'1');
+  assert.equal(solAfterPartial.exitOrder.executedQty,'0.5');
+  assert.equal((await gateway.orderById(symbol,solAfterPartial.exitOrder.orderId)).status,'PARTIALLY_FILLED');
+  assert.equal((await gateway.orderById(symbol,solAfterPartial.exitOrder.orderId)).executedQty,'0.5');
+  await expect(solProtectionCell).toContainText(/Cantidad 0,5/);
+  await expect(solProtectionCell).toContainText('#'+solAfterPartial.exitOrder.orderId);
+  await expect(page.getByRole('status').filter({hasText:'Stop personalizado de SOLUSDT confirmado'})).toBeVisible();
+  releasePositions();
+  await page.waitForTimeout(1500);
+  await expect(partialStopCell).toContainText('Trailing SELL 1,5%','stale snapshot must not undo the partially filled stop');
+  await expect(solProtectionCell).not.toContainText('Stop 97 USDT');
+  await expect(solProtectionCell).toContainText(/Cantidad 0,5/,'stale snapshot must not restore the pre-edit quantity');
+  await expect(solRowForPartial).toContainText('En seguimiento');
+  // M22: exact remaining quantity on a partially filled order (0,3 - 0,1 = 0,2)
+  // and a reached tier whose exit was cancelled must never read as protected now.
+  const partialSource=solAfterPartial;
+  partialFixtureRow={
+    ...partialSource,id:'m22-partial-fixture',
+    config:{...partialSource.config,symbol:'BNBUSDT'},
+    price:'600',externalExit:false,manualSaleWatch:false,userStopRequested:false,
+    exitClientId:'m22-partial-fixture-exit',
+    exitParams:{type:'STOP_LOSS',quantity:'0.3',stopPrice:'590',newClientOrderId:'m22-partial-fixture-exit'},
+    exitOrder:{...partialSource.exitOrder,orderId:990001,clientOrderId:'m22-partial-fixture-exit',symbol:'BNBUSDT',status:'PARTIALLY_FILLED',origQty:'0.3',executedQty:'0.1',stopPrice:'590',trailingDelta:undefined},
+    stopProtection:{reached:0,applied:0,fallback:false},
+  };
+  cancelledTierRow={
+    ...partialSource,id:'m22-cancelled-tier-fixture',
+    config:{...partialSource.config,symbol:'XRPUSDT'},
+    price:'2',externalExit:false,manualSaleWatch:false,userStopRequested:false,
+    exitClientId:'m22-cancelled-tier-exit',
+    exitParams:{type:'STOP_LOSS',quantity:'0.3',stopPrice:'1.9',newClientOrderId:'m22-cancelled-tier-exit'},
+    exitOrder:{...partialSource.exitOrder,orderId:990002,clientOrderId:'m22-cancelled-tier-exit',symbol:'XRPUSDT',status:'CANCELED',origQty:'0.3',executedQty:'0',stopPrice:'1.9',trailingDelta:undefined},
+    stopProtection:{reached:0,applied:0,fallback:false},
+  };
+  const partialFixtureProtectionCell=table.getByRole('row',{name:/BNBUSDT/}).getByRole('cell').nth(7);
+  await expect(partialFixtureProtectionCell).toContainText(/Cantidad 0,2/);
+  await expect(partialFixtureProtectionCell).toContainText('#990001');
+  await expect(partialFixtureProtectionCell).toContainText('Tramo 1 confirmado');
+  const cancelledTierRowLocator=table.getByRole('row',{name:/XRPUSDT/});
+  const cancelledTierProtectionCell=cancelledTierRowLocator.getByRole('cell').nth(7);
+  await expect(cancelledTierProtectionCell).toContainText('Tramo 1 confirmado antes');
+  await expect(cancelledTierProtectionCell).toContainText('Cobertura actual incierta');
+  await expect(cancelledTierProtectionCell).not.toContainText('Stop 1,9 USDT');
+  assert.doesNotMatch((await cancelledTierProtectionCell.textContent())??'',/Tramo 1 confirmado(?! antes)/,'cancelled tier must not be announced as currently protected');
+  await expect(cancelledTierRowLocator).toContainText('Salida por revisar');
+  await expect(cancelledTierRowLocator).not.toContainText('En seguimiento');
+  partialFixtureRow=undefined;
+  cancelledTierRow=undefined;
+  await expect(table.getByRole('row',{name:/BNBUSDT/})).toHaveCount(0);
+  await expect(table.getByRole('row',{name:/XRPUSDT/})).toHaveCount(0);
   if(errors.length)throw new Error(errors.join('\n'));
   assert.deepEqual(rejected,[],'external requests must be rejected');
   assert.deepEqual(unmocked,[],'unmocked API routes must fail explicitly');

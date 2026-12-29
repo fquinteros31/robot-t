@@ -2,14 +2,14 @@ import { createContext, useContext, type ReactNode } from 'react';
 import type { Environment } from '../shared/types';
 import { Icon } from './ui-common';
 
-export const CoinNavigation=createContext<((symbol:string,environment?:Environment)=>void)|undefined>(undefined);
+export const CoinNavigation=createContext<((symbol:string,environment?:Environment,origin?:{focusId?:string})=>void)|undefined>(undefined);
 
-export function CoinStatsButton({symbol,environment}:{symbol:string;environment?:Environment}){
+export function CoinStatsButton({symbol,environment,navFocusId}:{symbol:string;environment?:Environment;navFocusId?:string}){
   const open=useContext(CoinNavigation);
   if(!open)return null;
   const label='Ver estadísticas de '+symbol;
   return <button type="button" className="coin-stats-link" title={label} aria-label={label}
-    onClick={event=>{event.stopPropagation();open(symbol,environment);}}><Icon name="chart" size={16}/></button>;
+    onClick={event=>{event.stopPropagation();open(symbol,environment,navFocusId?{focusId:navFocusId}:undefined);}}><Icon name="chart" size={16}/></button>;
 }
 
 export function CoinLink({symbol, children,environment,stats=true}: {symbol:string; children?:ReactNode;environment?:Environment;stats?:boolean}) {

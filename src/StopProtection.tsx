@@ -18,7 +18,52 @@ import { useDialogFocus } from './useDialogFocus';
 import { UnprotectedSpotHoldings } from './UnprotectedSpotHoldings';
 import { ProtectionActivityPanel, type useProtectionActivity } from './ProtectionActivity';
 import Decimal from 'decimal.js';
-import { purchasePnlPercent, purchaseStopPrice, validateInitialStop } from '../shared/manual-stop';
+import { purchasePnlPercent, purchaseStopPrice, remainingOrderQty, validateInitialStop } from '../shared/manual-stop';
+import { StatusMessage } from './ui-common';
+import { currentProfileScope } from './profile-scope';
+
+export interface HeldPositionsVersion { profile: string; version: string }
+export type VersionedPositionsDecision =
+  | { action: 'keep'; held: HeldPositionsVersion }
+  | { action: 'replace'; held: HeldPositionsVersion | undefined; positions: Bot[] }
+  | { action: 'reload'; held: undefined };
+
+export function versionedPositionsPath(held: HeldPositionsVersion | undefined, profile: string): string {
+  const base = '/stop-protection/positions?view=versioned';
+  return held && held.profile === profile ? `${base}&since=${encodeURIComponent(held.version)}` : base;
+}
+
+/**
+ * Decisión ante una respuesta versionada de posiciones. Sin filas solo se
+ * conserva lo retenido con la misma versión y el mismo perfil (sin tocar el
+ * estado: la antigüedad del precio sigue su curso). Una lista presente,
+ * aunque esté vacía, reemplaza las filas. La API anterior envía una lista
+ * directa sin versión. Sin filas con versión desconocida o de otro perfil,
+ * se solicita la lista completa.
+ */
+export function applyVersionedPositions(
+  held: HeldPositionsVersion | undefined,
+  profile: string,
+  result: unknown,
+): VersionedPositionsDecision {
+  if (Array.isArray(result)) {
+    if (!result.every(row => typeof row?.id === 'string' && typeof row.environment === 'string' &&
+      Object.hasOwn(envNames, row.environment) && typeof row.status === 'string' && typeof row.config?.symbol === 'string')) {
+      return { action: 'reload', held: undefined };
+    }
+    return { action: 'replace', held: undefined, positions: result };
+  }
+  if (!result || typeof result !== 'object') return { action: 'reload', held: undefined };
+  const version = (result as { version?: unknown }).version;
+  if (typeof version !== 'string' || version.length < 1 || version.length > 256) return { action: 'reload', held: undefined };
+  const positions = (result as { positions?: unknown }).positions;
+  if (positions !== undefined) {
+    if (!Array.isArray(positions)) return { action: 'reload', held: undefined };
+    return { action: 'replace', held: { profile, version }, positions: positions as Bot[] };
+  }
+  if (held && held.profile === profile && held.version === version) return { action: 'keep', held };
+  return { action: 'reload', held: undefined };
+}
 
 const envNames:Record<Environment,string>={demo:'Prueba local',testnet:'Binance Testnet',real:'Binance Real'};
 const working=(order?:Order)=>!!order&&['NEW','PARTIALLY_FILLED'].includes(order.status);
@@ -48,7 +93,7 @@ const positionColumns:{key:string;label:string;get:(row:PositionRow)=>string|num
   {key:'usdt',label:'P/L (USDT)',get:({valuation})=>valuation?.market&&Number(valuation.market.pnl)},
   {key:'stopPercent',label:'Stop desde compra (%)',get:({stop})=>stop?.percent},
   {key:'marketValue',label:'Valor de la posición (USDT)',get:({valuation})=>valuation?.market&&Number(valuation.market.value)},
-  {key:'tier',label:'Tramo actual',get:({currentTier})=>currentTier},
+  {key:'tier',label:'Máximo observado',get:({currentTier})=>currentTier},
   {key:'nextTier',label:'Próximo tramo',get:({bot})=>nextProtectionTier(bot)?.tier.rise},
   {key:'protection',label:'Protección confirmada',get:({bot})=>working(bot.exitOrder)?(bot.stopProtection?.applied??-1):undefined},
   {key:'loopPercent',label:'Repetición (%)',get:({bot})=>bot.config.loop?Number(bot.loopCumulativePnlPercent??0):undefined},
@@ -89,7 +134,7 @@ function ManualStopDialog({bot,stop,orderId,busy,onClose,onSave}:{bot:Bot;stop:P
   }
   return createPortal(<div className="modal-backdrop manual-stop-backdrop">
     <section ref={dialogRef} tabIndex={-1} className="robot-modal manual-stop-dialog" role="dialog" aria-modal="true" aria-labelledby="manual-stop-title">
-      <div className="modal-heading"><h2 id="manual-stop-title">Editar protección · {bot.config.symbol}</h2><button type="button" className="icon-button" aria-label="Cerrar" disabled={busy} onClick={onClose}>×</button></div>
+      <div className="modal-heading"><h2 id="manual-stop-title">Editar protección · {bot.config.symbol} ({envNames[bot.environment]})</h2><button type="button" className="icon-button" aria-label="Cerrar" disabled={busy} onClick={onClose}>×</button></div>
       <form onSubmit={submit}>
         <fieldset className="modal-body" disabled={busy}>
           <label className="field">Tipo de protección<select value={mode} onChange={e=>{setMode(e.target.value==='trailing'?'trailing':'stop');setError('');}}><option value="stop">Stop Loss</option><option value="trailing">Trailing Stop</option></select></label>
@@ -106,8 +151,7 @@ function ManualStopDialog({bot,stop,orderId,busy,onClose,onSave}:{bot:Bot;stop:P
   </div>,document.body);
 }
 
-function PositionStopCell({bot,stop,busy,onSave}:{bot:Bot;stop:PositionRow['stop'];busy:boolean;onSave:SaveStop}){
-  const [orderId,setOrderId]=useState<number>();
+function PositionStopCell({bot,stop,busy,onSave,confirming=false,editorOpen,onOpenEditor,onCloseEditor}:{bot:Bot;stop:PositionRow['stop'];busy:boolean;onSave:SaveStop;confirming?:boolean;editorOpen:boolean;onOpenEditor:()=>void;onCloseEditor:()=>void}){
   const price=Number(bot.price),fresh=price>0&&Date.now()-Date.parse(bot.priceUpdatedAt??'')<8000;
   const margin=stop&&fresh?(1-Number(stop.level)/price)*100:undefined;
   const state=bot.stopProtection;
@@ -118,7 +162,7 @@ function PositionStopCell({bot,stop,busy,onSave}:{bot:Bot;stop:PositionRow['stop
   return <td className="position-stop-level">
     <div className="position-stop-summary">
       {stop?<strong className={stop.percent<0?'negative':stop.percent>0?'positive':''}>{stop.percent>0?'+':''}{value(stop.percent)}%</strong>:'—'}
-      {canSetManualStop(bot)&&<button type="button" className="icon-button" aria-label={`Editar stop de ${bot.config.symbol}`} title="Editar stop" disabled={busy} onClick={()=>setOrderId(bot.exitOrder!.orderId)}>
+      {canSetManualStop(bot)&&<button type="button" className="icon-button" aria-label={`Editar stop de ${bot.config.symbol}`} title="Editar stop" disabled={busy} onClick={()=>onOpenEditor()}>
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m4 16 12-12 4 4L8 20H4zM14 6l4 4"/></svg>
       </button>}
     </div>
@@ -126,7 +170,8 @@ function PositionStopCell({bot,stop,busy,onSave}:{bot:Bot;stop:PositionRow['stop
     {fixedTarget!==undefined&&<small title="El precio de la orden se ajusta al paso de precio del par">Objetivo del tramo {fixedTarget>0?'+':''}{displayPercent(fixedTarget,0)}%</small>}
     {margin!==undefined&&<small title="Caída desde el precio actual hasta el stop">{margin>0?`Margen ${value(margin)}%`:'Nivel del stop alcanzado'}</small>}
     {bot.stopProtection?.pending?.manualStopTier!==undefined&&<small>Confirmando ajuste…</small>}
-    {orderId!==undefined&&<ManualStopDialog bot={bot} stop={stop} orderId={orderId} busy={busy} onClose={()=>setOrderId(undefined)} onSave={onSave}/>}
+    {confirming&&<small>Confirmando…</small>}
+    {editorOpen&&bot.exitOrder&&<ManualStopDialog bot={bot} stop={stop} orderId={bot.exitOrder.orderId} busy={busy} onClose={onCloseEditor} onSave={onSave}/>}
   </td>;
 }
 function compareValues(a:string|number|undefined,b:string|number|undefined,direction:number){
@@ -169,7 +214,7 @@ export interface PurchaseRepeatEditor {
   onSaved:(preset:RobotPresetView)=>void;
 }
 
-function PositionForm({resume,initialSymbol='',initialExitId,environment,profiles,presets,onConfigureRepeat,onSaved,onClose}:{resume?:Bot;initialSymbol?:string;initialExitId?:number;environment:Environment;profiles:StopProtectionProfile[];presets:RobotPresetView[];onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;onSaved:(notice?:string)=>void;onClose:()=>void}){
+function PositionForm({resume,initialSymbol='',initialExitId,environment,profiles,presets,onConfigureRepeat,onSaved,onClose,onInvalidatePositions}:{resume?:Bot;initialSymbol?:string;initialExitId?:number;environment:Environment;profiles:StopProtectionProfile[];presets:RobotPresetView[];onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;onSaved:(notice?:string)=>void;onClose:()=>void;onInvalidatePositions?:()=>void}){
   const [symbol,setSymbol]=useState(resume?.config.symbol??initialSymbol);
   const [env,setEnv]=useState(resume?.environment??environment);
   const [profileId,setProfileId]=useState(resume?.config.stopProtection?.id??profiles[0]?.id??'');
@@ -271,12 +316,13 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
       try{validateInitialStop(stopPreview,freshQuote.price);}catch(reason){setError((reason as Error).message);return;}
     }
     const repeat=!resume&&afterSaleChoice==='repeat'?selectedRepeat:undefined;
-    if(repeat&&!confirmExecution([repeat],false,true))return;
     setBusy(true);
+    if(repeat&&!(await confirmExecution([repeat],false,true))){setBusy(false);return;}
     const fixed=stopMode==='percent'?{initialStopPercent:stopPercent}:{initialStop:stop};
     const exits=replaceExit?{...fixed,existingExitId:Number(exitId),replaceExistingExit:true}:
       exit?{existingExitId:Number(exitId),acceptExistingQuantity}:fixed;
     try{
+      onInvalidatePositions?.();
       if(resume){
         const result=await api<Bot>('/stop-protection/positions/'+resume.id+'/resume',{...exits,...(resume.config.stopProtection?{}:{profileId})});
         onSaved(result.stopProtection?.pending?'Binance aún está confirmando el nuevo stop.':
@@ -304,9 +350,11 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
   }
   async function retryWait(){
     const repeat=selectedRepeat;
-    if(!savedPositionId||!repeat||!confirmExecution([repeat],false,true))return;
+    if(!savedPositionId||!repeat)return;
     setBusy(true);
+    if(!(await confirmExecution([repeat],false,true))){setBusy(false);return;}
     try{
+      onInvalidatePositions?.();
       const confirmedVersion=repeat.environment==='real'?repeat.updatedAt:undefined;
       const proposal=repeat.environment==='real'?await api<{id:string}>('/after-sale/prepare',{kind:'afterSale',presetId:repeat.id,positionId:savedPositionId,confirmedVersion}):undefined;
       await api(`/presets/${repeat.id}/after-sale`,{positionId:savedPositionId,confirmedVersion,...(proposal?{proposalId:proposal.id}:{})});
@@ -380,18 +428,81 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
 
 export function StopPositionsPage({profiles,environment,onSettings,onConfigureRepeat,initialPosition,presets=[],activity}:{profiles:StopProtectionProfile[];environment:Environment;onSettings:()=>void;onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;initialPosition?:Bot;presets?:RobotPresetView[];activity:ReturnType<typeof useProtectionActivity>}){
   const [positions,setPositions]=useState<Bot[]>([]);
+  const [positionsLoaded,setPositionsLoaded]=useState(false);
   const [error,setError]=useState('');
   const [form,setForm]=useState<{resume?:Bot;symbol?:string;exitId?:number}|undefined>(()=>initialPosition?{resume:initialPosition}:undefined);
   const [profilePosition,setProfilePosition]=useState<Bot>();
   const [pendingAction,setPendingAction]=useState<string>();
   const [removeConfirm,setRemoveConfirm]=useState<string>();
   const removedPositions=useRef(new Set<string>());
+  const generationRef=useRef(0);
+  const controllerRef=useRef<AbortController|undefined>(undefined);
+  const inflightRef=useRef<Promise<boolean>|undefined>(undefined);
+  const heldPositions=useRef<HeldPositionsVersion|undefined>(undefined);
+  const mutatingRef=useRef<string|undefined>(undefined);
+  const [editingStopOrderId,setEditingStopOrderId]=useState<number|undefined>(undefined);
   const [actionError,setActionError]=useState('');
   const [confirmation,setConfirmation]=useState('');
   const [afterSalePresets,setAfterSalePresets]=useState<RobotPresetView[]|undefined>();
   useEffect(()=>{setAfterSalePresets(undefined);},[presets]);
   async function refreshAfterSale(){
     try{const data=await api<{presets:RobotPresetView[]}>('/presets/state');setAfterSalePresets(data.presets);}catch(error){setActionError((error as Error).message);}
+  }
+  function invalidatePositions(){
+    generationRef.current++;
+    controllerRef.current?.abort();
+    inflightRef.current=undefined;
+    heldPositions.current=undefined;
+  }
+  async function fetchPositions(force=false):Promise<boolean>{
+    if(inflightRef.current&&!force)return inflightRef.current;
+    if(inflightRef.current&&force)invalidatePositions();
+    if(force)heldPositions.current=undefined;
+    const generation=++generationRef.current;
+    const controller=new AbortController();controllerRef.current=controller;
+    const run=async():Promise<boolean>=>{
+      try{
+        for(let attempt=0;attempt<2;attempt++){
+          const profile=currentProfileScope();
+          const path=attempt===0?versionedPositionsPath(heldPositions.current,profile):'/stop-protection/positions?view=versioned';
+          const result=await api<unknown>(path,undefined,'GET',undefined,controller.signal);
+          if(generation!==generationRef.current||controller.signal.aborted)return true;
+          const decision=applyVersionedPositions(heldPositions.current,profile,result);
+          if(decision.action==='keep'){setError('');return true;}
+          if(decision.action==='replace'){
+            heldPositions.current=decision.held;
+            setPositions(decision.positions.filter(row=>!removedPositions.current.has(row.id)));
+            setPositionsLoaded(true);setError('');return true;
+          }
+          heldPositions.current=undefined;
+          if(attempt===1){setError('Respuesta de posiciones incompleta.');return false;}
+        }
+        return false;
+      }catch(reason){
+        if(generation!==generationRef.current||controller.signal.aborted||(reason as Error).name==='AbortError')return true;
+        setError((reason as Error).message);return false;
+      }finally{if(generation===generationRef.current)inflightRef.current=undefined;}
+    };
+    inflightRef.current=run();
+    return inflightRef.current;
+  }
+  async function runMutation<T>(id:string,fn:()=>Promise<T>,apply:(result:T)=>void,report=true):Promise<T>{
+    if(mutatingRef.current)throw new Error('Espera a que termine el cambio en curso antes de intentar otro.');
+    mutatingRef.current=id;
+    invalidatePositions();
+    setPendingAction(id);setActionError('');
+    try{
+      const result=await fn();
+      apply(result);
+      return result;
+    }catch(error){
+      if(report)setActionError((error as Error).message);
+      throw error;
+    }finally{
+      mutatingRef.current=undefined;setPendingAction(undefined);
+      generationRef.current++;
+      void fetchPositions(true);
+    }
   }
   function editWaitingRepeat(preset:RobotPresetView){
     setActionError('');
@@ -401,7 +512,21 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
     }});
   }
   const [sort,setSort]=useState({key:'symbol',direction:1,rank:new Map<string,number>()});
-  const rows=positions.map(positionRow).sort((a,b)=>
+  const [positionEnvFilter,setPositionEnvFilter]=useState('');
+  const [positionSearch,setPositionSearch]=useState('');
+  const [positionStatusGroup,setPositionStatusGroup]=useState('');
+  const allRows=positions.map(positionRow);
+  const statusCounts={
+    review:allRows.filter(row=>row.status==='Salida por revisar').length,
+    pending:allRows.filter(row=>row.status==='Protección pendiente').length,
+    observing:allRows.filter(row=>row.status==='Solo observación').length,
+    tracking:allRows.filter(row=>row.status==='En seguimiento').length,
+  };
+  const positionQuery=positionSearch.trim().toUpperCase();
+  const rows=allRows.filter(row=>
+    (!positionEnvFilter||row.bot.environment===positionEnvFilter)&&
+    (!positionQuery||row.bot.config.symbol.includes(positionQuery))&&
+    (!positionStatusGroup||(positionStatusGroup==='review'?row.status==='Salida por revisar':positionStatusGroup==='pending'?row.status==='Protección pendiente':positionStatusGroup==='observing'?row.status==='Solo observación':row.status==='En seguimiento'))).sort((a,b)=>
     (sort.rank.get(a.bot.id)??Infinity)-(sort.rank.get(b.bot.id)??Infinity)||bySymbol(a,b));
   function sortPositions(column:typeof positionColumns[number]){
     const direction=sort.key===column.key?-sort.direction:column.key==='symbol'||column.key==='status'?1:-1;
@@ -409,66 +534,70 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
     setSort({key:column.key,direction,rank:new Map(ordered.map(({bot},index)=>[bot.id,index]))});
   }
   async function pause(id:string){
-    setPendingAction(id);setActionError('');
-    try{
-      const bot=await api<Bot>('/stop-protection/positions/'+id+'/pause',{});
-      setPositions(current=>current.map(row=>row.id===id?bot:row));
-    }catch(error){setActionError((error as Error).message);}finally{setPendingAction(undefined);}
+    try{await runMutation(id,()=>api<Bot>('/stop-protection/positions/'+id+'/pause',{}),bot=>setPositions(current=>current.map(row=>row.id===id?bot:row)));}
+    catch{/* runMutation already reported the failure. */}
   }
   async function stopRobot(id:string){
-    setPendingAction(id);setActionError('');setConfirmation('');
-    try{
-      await api(`/bots/${id}/cancel`,{});
-      setConfirmation('Detención solicitada. Binance confirmará la cancelación de la entrada y conservará la salida si ya compró.');
-    }catch(error){setActionError((error as Error).message);}finally{setPendingAction(undefined);}
+    setConfirmation('');
+    try{await runMutation(id,()=>api(`/bots/${id}/cancel`,{}),()=>setConfirmation('Detención solicitada. Binance confirmará la cancelación de la entrada y conservará la salida si ya compró.'));}
+    catch{/* runMutation already reported the failure. */}
   }
   async function saveManualStop(id:string,change:ManualStopChange){
-    setPendingAction(id);setConfirmation('');
-    try{
-      const bot=await api<Bot>('/stop-protection/positions/'+id+'/manual-stop',change);
+    setConfirmation('');
+    await runMutation(id,()=>api<Bot>('/stop-protection/positions/'+id+'/manual-stop',change),bot=>{
       setPositions(current=>current.map(row=>row.id===id?bot:row));
       setConfirmation(bot.stopProtection?.pending?`Binance aún está confirmando el cambio de ${bot.config.symbol}.`:
         bot.exitOrder?.status==='FILLED'?`La nueva venta de ${bot.config.symbol} ya se ejecutó.`:`Stop personalizado de ${bot.config.symbol} confirmado.`);
-    }finally{setPendingAction(undefined);}
+    },false);
   }
   async function savePositionProfile(id:string,profile:StopProtectionProfile){
-    setPendingAction(id);setConfirmation('');
-    try{
-      const updated=await api<Bot>('/stop-protection/positions/'+id+'/profile',profile,'PUT');
+    setConfirmation('');
+    await runMutation(id,()=>api<Bot>('/stop-protection/positions/'+id+'/profile',profile,'PUT'),updated=>{
       setPositions(current=>current.map(row=>row.id===id?updated:row));
       setConfirmation(`Tramos personalizados de ${updated.config.symbol} guardados.`);
-    }finally{setPendingAction(undefined);}
+    },false);
   }
   function openHolding(holding:UnprotectedHolding){
     setForm({resume:holding.position,symbol:holding.symbol,exitId:holding.existingExitId});
   }
   async function removeTracking(bot:Bot){
-    setPendingAction(bot.id);setActionError('');setConfirmation('');
+    setConfirmation('');
     try{
-      await api(`/bots/${bot.id}/remove-tracking`,{acknowledgeLocalRemoval:true});
-      removedPositions.current.add(bot.id);
-      setPositions(current=>current.filter(row=>row.id!==bot.id));
-      setForm(current=>current?.resume?.id===bot.id?undefined:current);
-      setRemoveConfirm(undefined);
-      setConfirmation(`Seguimiento de ${bot.config.symbol} eliminado.`);
-    }catch(error){setActionError((error as Error).message);}finally{setPendingAction(undefined);}
+      await runMutation(bot.id,()=>api(`/bots/${bot.id}/remove-tracking`,{acknowledgeLocalRemoval:true}),()=>{
+        removedPositions.current.add(bot.id);
+        setPositions(current=>current.filter(row=>row.id!==bot.id));
+        setForm(current=>current?.resume?.id===bot.id?undefined:current);
+        setProfilePosition(current=>current?.id===bot.id?undefined:current);
+        setEditingStopOrderId(current=>current===bot.exitOrder?.orderId?undefined:current);
+        setRemoveConfirm(undefined);
+        setConfirmation(`Seguimiento de ${bot.config.symbol} eliminado.`);
+      });
+    }catch{/* runMutation already reported the failure. */}
   }
   useEffect(()=>{
-    let alive=true,reading=false;
-    const stopPolling=startVisualPolling({intervalMs:1000,run:async()=>{
-      if(reading)return true;reading=true;
-      try{const rows=await api<Bot[]>('/stop-protection/positions');if(alive){setPositions(rows.filter(row=>!removedPositions.current.has(row.id)));setError('');}return true;}
-      catch(reason){if(alive)setError((reason as Error).message);return false;}finally{reading=false;}
-    }});
-    return()=>{alive=false;stopPolling();};
+    let alive=true;
+    const stopPolling=startVisualPolling({intervalMs:1000,run:async()=>alive?fetchPositions():true});
+    return()=>{alive=false;stopPolling();controllerRef.current?.abort();};
   },[]);
+  useEffect(()=>{
+    if(!positionsLoaded)return;
+    if(form?.resume&&!positions.some(bot=>bot.id===form.resume!.id)){setForm(undefined);setActionError('La posición ya no está disponible.');}
+    if(profilePosition&&!positions.some(bot=>bot.id===profilePosition.id)){setProfilePosition(undefined);setActionError('La posición ya no está disponible.');}
+    if(editingStopOrderId!==undefined&&!positions.some(bot=>bot.exitOrder?.orderId===editingStopOrderId)){setEditingStopOrderId(undefined);setActionError('La posición ya no está disponible.');}
+  },[positions,positionsLoaded,form,profilePosition,editingStopOrderId]);
   return <>
     <div className="page-heading"><div><h1>Asegurar tramos</h1><p>Protección por tramos de compras de robots y compras manuales.</p></div><div className="guide-actions"><button className="button secondary" onClick={onSettings}>Configurar perfiles</button><button className="button primary" disabled={!profiles.length} onClick={()=>setForm({})}>Agregar compra manual</button></div></div>
     {!profiles.length&&<p className="hint">Crea un perfil para agregar una compra manual.</p>}
     {confirmation&&<div className="notice" role="status">{confirmation}</div>}
-    {error&&<div className="alert" role="alert">{error}</div>}
-    {actionError&&<div className="alert" role="alert">{actionError}</div>}
-    {positions.length===0?<p className="hint active-empty">Aún no hay posiciones con seguimiento de tramos.</p>:<><p className="hint">Pulsa un encabezado para ordenar. El orden se conserva mientras se actualizan los valores.</p><div className="presets-scroll stop-positions-scroll" role="region" aria-label="Posiciones con Asegurar tramos"><table className="stop-table stop-positions-table">
+    {error&&<div className="alert" role="alert">{error}{positions.length>0&&<small>Se muestran las posiciones de la última lectura válida.</small>}<button type="button" className="button secondary" onClick={()=>void fetchPositions(true)}>Consultar de nuevo</button></div>}
+    {actionError&&<div className="alert" role="alert">{actionError}<button type="button" className="button secondary" onClick={()=>void fetchPositions(true)}>Consultar de nuevo</button></div>}
+    {!positionsLoaded&&!error&&<StatusMessage variant="loading" title="Consultando posiciones…"/>}
+    {positionsLoaded&&!error&&positions.length===0&&<StatusMessage variant="empty" title="Aún no hay posiciones con seguimiento de tramos."/>}
+    {positions.length>0&&<><div className="stop-position-filters" role="group" aria-label="Filtros de posiciones">
+      <label>Buscar<input type="search" value={positionSearch} placeholder="Moneda" onChange={event=>setPositionSearch(event.target.value)}/></label>
+      <label>Cuenta<select value={positionEnvFilter} onChange={event=>setPositionEnvFilter(event.target.value)}><option value="">Todas las cuentas</option>{(['demo','testnet','real'] as const).map(env=><option key={env} value={env}>{envNames[env]}</option>)}</select></label>
+      {([['',`Todas ${allRows.length}`],['review',`Salida por revisar ${statusCounts.review}`],['pending',`Protección pendiente ${statusCounts.pending}`],['observing',`Solo observación ${statusCounts.observing}`],['tracking',`En seguimiento ${statusCounts.tracking}`]] as const).map(([value,label])=><button key={value} type="button" aria-pressed={positionStatusGroup===value} className={positionStatusGroup===value?'button primary':'button secondary'} onClick={()=>setPositionStatusGroup(value)}>{label}</button>)}
+    </div>{rows.length===0&&<p className="hint" role="status">Sin posiciones para estos filtros.</p>}<p className="hint">Pulsa un encabezado para ordenar. El orden se conserva mientras se actualizan los valores.</p><div className="presets-scroll stop-positions-scroll" role="region" aria-label="Posiciones con Asegurar tramos"><table className="stop-table stop-positions-table">
       <thead><tr>{positionColumns.map(column=>{
         const active=sort.key===column.key;
         return <th key={column.key} scope="col" aria-sort={active?(sort.direction===1?'ascending':'descending'):undefined}>
@@ -482,14 +611,14 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
         const paused=pausedPosition(bot);
         const at=Date.parse(bot.priceUpdatedAt??'');
         const stale=!Number.isFinite(at)||Date.now()-at>8000;
-        const qty=order&&working(order)?Number(order.origQty)-Number(order.executedQty):undefined;
+        const qty=order&&working(order)?remainingOrderQty(order.origQty,order.executedQty):undefined;
         const peak=state?.peakPrice&&Number(bot.averageBuyPrice)>0?(Number(state.peakPrice)/Number(bot.averageBuyPrice)-1)*100:undefined;
         const pnl=valuation?.market,pnlClass=pnl&&Number(pnl.pnl)<0?'negative':'positive';
         const contextId=`position-context-${bot.id}`;
         return <tr key={bot.id} data-status={status}><td><span id={contextId} className="sr-only">{bot.config.symbol} · {envNames[bot.environment]} · {status}</span><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayPrice(bot.averageBuyPrice)} USDT</small><small className="mobile-row-status table-status" aria-hidden="true">{status}</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
           <td>{pnl?<strong className={pnlClass}>{value(pnl.percent)}%</strong>:'—'}</td>
           <td>{pnl?<strong className={pnlClass}>{displayUsdt(pnl.pnl)} USDT</strong>:'—'}<small>{stale?'Precio sin actualizar':displayPrice(bot.price)+' USDT · '+readableTime(at)}</small></td>
-          <PositionStopCell bot={bot} stop={stop} busy={!!pendingAction} onSave={saveManualStop}/>
+          <PositionStopCell bot={bot} stop={stop} busy={!!pendingAction} confirming={pendingAction===bot.id} editorOpen={editingStopOrderId!==undefined&&bot.exitOrder?.orderId===editingStopOrderId} onOpenEditor={()=>bot.exitOrder&&setEditingStopOrderId(bot.exitOrder.orderId)} onCloseEditor={()=>setEditingStopOrderId(undefined)} onSave={saveManualStop}/>
           <td className="position-valuation">{valuation?<>
             <div>Invertido <strong>{displayUsdt(valuation.invested)}</strong></div>
             <small>Valor actual {pnl?<strong>{displayUsdt(pnl.value)}</strong>:'—'}</small>
@@ -502,7 +631,7 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
             </>:<small>{profile?'Sin tramo pendiente':'Sin perfil de tramos'}</small>}
             {profile&&<button className="button secondary" type="button" disabled={!!pendingAction} aria-describedby={contextId} aria-label={`Ver y editar tramos de ${bot.config.symbol}`} onClick={()=>setProfilePosition(bot)}>Ver tramos</button>}
           </td>
-          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayPercent(trailingDistance(bot),0)+'%':'Stop '+displayPrice(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayQuantity(qty)} · #{order!.orderId}</small></>:'Sin venta activa confirmada'}</td>
+          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayPercent(trailingDistance(bot),0)+'%':'Stop '+displayPrice(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayQuantity(qty)} · #{order!.orderId}</small></>:bot.manualSaleWatch||bot.externalExit?<>Venta en observación, no administrada<small>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin protección administrada'} · Cobertura actual incierta</small></>:<>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin venta activa confirmada'}<small>Cobertura actual incierta</small></>}</td>
           <td>{bot.config.loop?value(bot.loopCumulativePnlPercent??'0')+'%':'—'}</td>
           <td>{bot.config.loop?displayUsdt(bot.loopCumulativePnlUsdt??'0')+' USDT':'—'}</td>
           <td>{status}{peak!==undefined&&<small>Máximo desde compra {peak>=0?'+':''}{value(peak)}%</small>}{bot.error&&<small>{bot.error}</small>}{bot.priceError&&<small>{bot.priceError}</small>}{state?.recovering&&!state.pending&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar recuperación</button>}{bot.manualSaleWatch?<button type="button" className="button primary" disabled={!profiles.length||!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Activar tramos sin perder la espera</button>:!state?.pending&&!state?.recovering&&(paused||!working(order)?<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Retomar seguimiento</button>:<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar seguimiento</button>)}
@@ -517,7 +646,7 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
           </td></tr>;
       })}</tbody>
     </table></div></>}
-    {form&&<PositionForm key={`${form.resume?.id??'manual'}:${environment}:${form.symbol??''}`} initialSymbol={form.symbol} initialExitId={form.exitId} resume={form.resume} environment={environment} profiles={profiles} presets={afterSalePresets??presets} onConfigureRepeat={onConfigureRepeat} onSaved={notice=>{setForm(undefined);setConfirmation(notice??'Protección guardada.');void refreshAfterSale();}} onClose={()=>setForm(undefined)}/>}
+    {form&&<PositionForm key={`${form.resume?.id??'manual'}:${environment}:${form.symbol??''}`} initialSymbol={form.symbol} initialExitId={form.exitId} resume={form.resume} environment={environment} profiles={profiles} presets={afterSalePresets??presets} onConfigureRepeat={onConfigureRepeat} onSaved={notice=>{setForm(undefined);setConfirmation(notice??'Protección guardada.');void fetchPositions();void refreshAfterSale();}} onClose={()=>setForm(undefined)} onInvalidatePositions={invalidatePositions}/>}
     <section className="settings-card after-sale-summary" aria-label="Robots esperando venta"><h2>Robots activos esperando una venta</h2>{(afterSalePresets??presets).filter(p=>p.afterSale).length?(afterSalePresets??presets).filter(p=>p.afterSale).map(p=><p key={p.id}><strong>#{p.sortOrder} · {p.config.symbol} · {envNames[p.environment]} · ACTIVO EN ESPERA</strong><small>Venta completa pendiente de confirmar. {p.afterSale?.error??'Al venderse se encolará una sola activación.'}</small></p>):<p className="hint">No hay ningún robot de repetición programado para iniciar después de una venta.</p>}</section>
     <UnprotectedSpotHoldings environment={environment} canProtect={!!profiles.length} onProtect={openHolding}/>
     <ProtectionActivityPanel activity={activity}/>

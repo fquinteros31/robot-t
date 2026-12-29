@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { robotIssues } from '../shared/robot-issues';
+import { correlateReceipts, robotIssues } from '../shared/robot-issues';
 import { prepareImmediateRetry } from '../server/immediate-retry';
 import { ActivationQueue } from '../server/activation-queue';
 import { Engine } from '../server/engine';
 import { Store } from '../server/store';
 import { Demo } from '../server/demo';
-import type { ActivationJob } from '../shared/activations';
+import type { ActivationJob, ActivationReceipt } from '../shared/activations';
 import type { Bot, RobotPresetView } from '../shared/types';
 
 const time='2026-10-14T13:31:00Z';
@@ -69,4 +69,14 @@ test('retry-now runs after the saved time, uses fresh market data and sends only
     assert.equal(store.preset(preset.id).config.scheduledLocal,'10:29:30');assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM demo_orders').get()!.n,1);
     assert.throws(()=>prepareImmediateRetry(store.preset(preset.id),store.bots(),queue.list()),/orden por revisar/);
   }finally{queue.stop();store.close();}
+});
+test('M21 correlateReceipts merges by activationId and keeps unmatched receipts independent',()=>{
+  const jobA=job({id:'act-a',status:'completed',error:undefined,presetId:'p-a'});
+  const jobB=job({id:'act-b',status:'completed',error:undefined,presetId:'p-b'});
+  const receiptFor=(operationId:string,activationId:string,state:ActivationReceipt['rows'][number]['state']):ActivationReceipt=>({operationId,version:1,createdAt:time,jobs:[],rows:[{presetId:'p-a',symbol:'SOLUSDT',environment:'demo',activationId,state,reason:state==='rejected'?'Rechazado por Binance':undefined}]});
+  const {recent,unmatchedReceipts}=correlateReceipts([jobA,jobB],[receiptFor('op-a','act-a','rejected'),receiptFor('op-x','act-gone','queued')]);
+  assert.equal(recent.length,2);
+  assert.equal(recent.find(entry=>entry.job.id==='act-a')?.receipt?.operationId,'op-a');
+  assert.equal(recent.find(entry=>entry.job.id==='act-b')?.receipt,undefined,'two SOLUSDT jobs stay separate entries');
+  assert.deepEqual(unmatchedReceipts.map(r=>r.operationId),['op-x']);
 });

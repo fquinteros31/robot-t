@@ -56,6 +56,27 @@ function presetRevision(preset:RobotPreset){
   return typeof preset.revision==='number'&&Number.isInteger(preset.revision)&&preset.revision>=0?preset.revision:0;
 }
 
+export interface PresetSummaryRequest {
+  presetId:string;
+  environment:Environment;
+  profileId?:string;
+}
+
+export interface PresetRecentResult {
+  id:string;
+  realizedPercent:string;
+  realizedPnl?:string;
+  finishedAt:string;
+  feesComplete?:boolean;
+}
+
+export interface PresetRunSummary {
+  latestRun?:Bot;
+  lastRun?:Bot;
+  lastExecutionAt?:string;
+  recentResults:PresetRecentResult[];
+}
+
 export const CURRENT_ROBOT_CONFIG_VERSION=2;
 export const CURRENT_ROBOT_TYPE_VERSION=1;
 export const CURRENT_PROFILE_SCHEMA_VERSION=1;
@@ -318,6 +339,121 @@ export class Store {
     }
     return {lastRun:last?JSON.parse(String(last.data)) as Bot:undefined,lastExecutionAt:start?String(start.started):undefined,recentResults};
   }
+  // Batched equivalent of latestPresetRun + presetRunHistory. The single-preset
+  // methods above stay unchanged as the parity reference for other callers.
+  // Requests group by (environment, profile) for latestRun/recentResults and by
+  // profile alone for lastRun/lastExecutionAt, preserving the historical
+  // divergence: those two ignore environment, the former two filter by it.
+  // Each group runs in VALUES fragments of at most 100 preset ids. Correlated
+  // LIMIT 1 subqueries stop at the first row of the per-preset indexes, so only
+  // winning rows are deserialized. recentResults resolves the rowids of the
+  // first `limit` completed rows in closure order (LIMIT-bounded index scan),
+  // then fetches only those scalar rows; `limit` doubles while a preset has
+  // fewer than three finite percents and may have more rows, replicating the
+  // old iteration that skipped invalid percents. No cache is kept: every call
+  // reflects current bot/preset revisions, identity, attribution and queue.
+  presetRunSummaries(requests:readonly PresetSummaryRequest[]):PresetRunSummary[]{
+    const summaries:PresetRunSummary[]=requests.map(()=>({latestRun:undefined,lastRun:undefined,lastExecutionAt:undefined,recentResults:[]}));
+    if(!requests.length)return summaries;
+    const profileKey=(profileId:string|undefined)=>profileId===undefined?'\u0000':`p:${profileId}`;
+    interface Group {profileId?:string;indices:number[]}
+    const byEnvironment=new Map<string,Group&{environment:Environment}>();
+    const byProfile=new Map<string,Group>();
+    requests.forEach((request,index)=>{
+      const key=profileKey(request.profileId);
+      const environmentKey=`${request.environment}\u0000${key}`;
+      const environmentGroup=byEnvironment.get(environmentKey)??{environment:request.environment,profileId:request.profileId,indices:[]};
+      environmentGroup.indices.push(index);byEnvironment.set(environmentKey,environmentGroup);
+      const profileGroup=byProfile.get(key)??{profileId:request.profileId,indices:[]};
+      profileGroup.indices.push(index);byProfile.set(key,profileGroup);
+    });
+    const chunkIds=(indices:number[])=>{
+      const ids:string[]=[],indicesById=new Map<string,number[]>();
+      for(const index of indices){
+        const presetId=requests[index].presetId;
+        if(!indicesById.has(presetId)){indicesById.set(presetId,[]);ids.push(presetId);}
+        indicesById.get(presetId)!.push(index);
+      }
+      return {ids,indicesById};
+    };
+    const assign=(indicesById:Map<string,number[]>,presetId:string,apply:(summary:PresetRunSummary)=>void)=>{
+      for(const index of indicesById.get(presetId)??[])apply(summaries[index]);
+    };
+    for(const group of byEnvironment.values()){
+      const visibility=this.botVisibility(group.profileId);
+      if(visibility.sql==='0')continue;
+      for(let start=0;start<group.indices.length;start+=100){
+        const {ids,indicesById}=chunkIds(group.indices.slice(start,start+100));
+        const values=ids.map(()=>'(?)').join(',');
+        const latestRows=this.db.prepare(
+          `WITH ids(pid) AS (VALUES ${values}) SELECT ids.pid AS pid,(SELECT data FROM bots WHERE ${botPreset}=ids.pid AND ${botEnvironment}=? AND ${visibility.sql} ORDER BY ${newestBot} LIMIT 1) AS data FROM ids`,
+        ).all(...ids,group.environment,...visibility.params);
+        for(const row of latestRows){
+          if(row.data===null||row.data===undefined)continue;
+          const latestRun=JSON.parse(String(row.data)) as Bot;
+          assign(indicesById,String(row.pid),summary=>{summary.latestRun=latestRun;});
+        }
+        let limit=3;
+        for(;;){
+          const ridRows=this.db.prepare(
+            `WITH ids(pid) AS (VALUES ${values}) SELECT ids.pid AS pid,(SELECT group_concat(rid,',') FROM (SELECT rowid AS rid FROM bots WHERE ${botPreset}=ids.pid AND ${botEnvironment}=? AND ${botStatus}='COMPLETED' AND ${botField('realizedPercent')} IS NOT NULL AND ${visibility.sql} ORDER BY ${botClosed} DESC,${newestBot} LIMIT ?)) AS rids FROM ids`,
+          ).all(...ids,group.environment,...visibility.params,limit);
+          const ridsByPreset=new Map<string,number[]>(),allRids:number[]=[];
+          for(const row of ridRows){
+            const rids=row.rids===null||row.rids===undefined?[]:String(row.rids).split(',').map(Number);
+            ridsByPreset.set(String(row.pid),rids);allRids.push(...rids);
+          }
+          const scalars=new Map<number,typeof ridRows[number]>();
+          for(let offset=0;offset<allRids.length;offset+=500){
+            const slice=allRids.slice(offset,offset+500);
+            const rows=this.db.prepare(
+              `SELECT rowid AS rid,${botField('id')} AS id,${botField('realizedPercent')} AS percent,${botField('realizedPnl')} AS pnl,COALESCE(${botField('finishedAt')},${botField('updatedAt')}) AS finished,${botField('feesComplete')} AS fees FROM bots WHERE rowid IN (${slice.map(()=> '?').join(',')})`,
+            ).all(...slice);
+            for(const row of rows)scalars.set(Number(row.rid),row);
+          }
+          let needMore=false;
+          for(const [presetId,rids] of ridsByPreset){
+            const recentResults:PresetRecentResult[]=[];
+            for(const rid of rids){
+              const row=scalars.get(rid);
+              if(!row||!Number.isFinite(Number(row.percent)))continue;
+              recentResults.push({id:String(row.id),realizedPercent:String(row.percent),realizedPnl:row.pnl===null?undefined:String(row.pnl),finishedAt:String(row.finished),feesComplete:row.fees===null?undefined:Boolean(row.fees)});
+              if(recentResults.length===3)break;
+            }
+            assign(indicesById,presetId,summary=>{summary.recentResults=recentResults;});
+            if(recentResults.length<3&&rids.length>=limit)needMore=true;
+          }
+          if(!needMore)break;
+          limit*=2;
+        }
+      }
+    }
+    for(const group of byProfile.values()){
+      const visibility=this.botVisibility(group.profileId);
+      if(visibility.sql==='0')continue;
+      for(let start=0;start<group.indices.length;start+=100){
+        const {ids,indicesById}=chunkIds(group.indices.slice(start,start+100));
+        const values=ids.map(()=>'(?)').join(',');
+        const lastRows=this.db.prepare(
+          `WITH ids(pid) AS (VALUES ${values}) SELECT ids.pid AS pid,(SELECT data FROM bots WHERE ${botPreset}=ids.pid AND ${inactiveBot} AND ${visibility.sql} ORDER BY ${newestBot} LIMIT 1) AS data FROM ids`,
+        ).all(...ids,...visibility.params);
+        for(const row of lastRows){
+          if(row.data===null||row.data===undefined)continue;
+          const lastRun=JSON.parse(String(row.data)) as Bot;
+          assign(indicesById,String(row.pid),summary=>{summary.lastRun=lastRun;});
+        }
+        const startedRows=this.db.prepare(
+          `WITH ids(pid) AS (VALUES ${values}) SELECT ids.pid AS pid,(SELECT ${botStarted} FROM bots WHERE ${botPreset}=ids.pid AND ${botStarted} IS NOT NULL AND ${visibility.sql} ORDER BY ${botTime(botStarted)} DESC,rowid LIMIT 1) AS started FROM ids`,
+        ).all(...ids,...visibility.params);
+        for(const row of startedRows){
+          if(row.started===null||row.started===undefined)continue;
+          const lastExecutionAt=String(row.started);
+          assign(indicesById,String(row.pid),summary=>{summary.lastExecutionAt=lastExecutionAt;});
+        }
+      }
+    }
+    return summaries;
+  }
   historyCandidates(){
     return this.db.prepare(`SELECT data FROM bots WHERE ${historyCandidate} ORDER BY ${botClosed} DESC,rowid`).all().map(row=>JSON.parse(String(row.data)) as Bot);
   }
@@ -537,7 +673,7 @@ export class Store {
   }
   savePreset(preset:RobotPreset,kind='ROBOT_CONFIGURATION_SAVED',write?:()=>void) {preset.identity=presetIdentity(preset.config);preset.updatedAt=new Date().toISOString();this.transaction(()=>{this.db.prepare('INSERT OR REPLACE INTO robot_presets VALUES(?,?)').run(preset.id,JSON.stringify(preset));this.event(null,kind);write?.();});}
   savePresets(presets:RobotPreset[],kind='ROBOT_CONFIGURATIONS_IMPORTED') {const statement=this.db.prepare('INSERT OR REPLACE INTO robot_presets VALUES(?,?)');this.transaction(()=>{for(const preset of presets){preset.identity=presetIdentity(preset.config);preset.updatedAt=new Date().toISOString();statement.run(preset.id,JSON.stringify(preset));}this.event(null,kind);});}
-  deletePreset(id:string) {this.transaction(()=>{this.db.prepare('DELETE FROM robot_presets WHERE id=?').run(id);this.event(null,'ROBOT_CONFIGURATION_DELETED');});}
+  deletePreset(id:string,expectedRevision?:number) {this.transaction(()=>{if(expectedRevision!==undefined){const row=this.db.prepare('SELECT data FROM robot_presets WHERE id=?').get(id);if(!row)throw new PresetConflictError('La configuración del robot cambió. Revisa de nuevo antes de eliminar.');const current=JSON.parse(String((row as {data:unknown}).data)) as RobotPreset;if(presetRevision(current)!==expectedRevision)throw new PresetConflictError('La configuración del robot cambió. Revisa de nuevo antes de eliminar.');}else if(!this.db.prepare('SELECT 1 FROM robot_presets WHERE id=?').get(id))throw new PresetConflictError('La configuración del robot cambió. Revisa de nuevo antes de eliminar.');const result=this.db.prepare('DELETE FROM robot_presets WHERE id=?').run(id);if(result.changes!==1)throw new PresetConflictError('La configuración del robot cambió. Revisa de nuevo antes de eliminar.');this.event(null,'ROBOT_CONFIGURATION_DELETED');});}
   deletePresets(ids?:string[]) {this.transaction(()=>{if(ids){const statement=this.db.prepare('DELETE FROM robot_presets WHERE id=?');for(const id of ids)statement.run(id);}else this.db.prepare('DELETE FROM robot_presets').run();this.event(null,'ROBOT_CONFIGURATIONS_DELETED');});}
   deleteHistory(id:string,profileId?:string) {this.transaction(()=>{
     this.assertWritableBot(id,profileId);

@@ -122,7 +122,7 @@ try{
     privatePath(VPS_KEYS,true);
     if(operation==='import'&&args.length===3)await importToVps(...args);
     else if(operation==='prepare-restore'&&!args.length)prepareRestore();
-    else refuse('Consulta el uso en docs/PLAN_VPS.md.');
+    else refuse('Consulta el uso en docs/GUIA_VPS.md.');
   }
 }catch(error){
   console.error(error instanceof OperatorError?error.message:'Traslado detenido. Revisa el modo offline, las rutas privadas, las cuentas y los permisos.',error?.code??'');

@@ -18,6 +18,9 @@ try{
     if(path==='/api/diagnostics/client'){await route.fulfill({status:204});return;}
     if(request.method()!=='GET'){assert.equal(path,'/api/bots/stopped-orphan/remove-tracking');assert.deepEqual(request.postDataJSON(),{acknowledgeLocalRemoval:true});mutations.push(path);await route.fulfill({json:{ok:true}});return;}
     if(path==='/api/session')data={csrf:'qa'};
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+    else if(path==='/api/activation-operations')data=[];
     else if(path==='/api/settings')data={environment:'real',profiles:[],availableModes:{demo:true,real:true}};
     else if(path==='/api/dashboard')data=baseDashboard({environment:'real',bots:[bot]});
     else if(path.includes('/portfolio'))data={environment:'real',holdings:[]};
@@ -37,7 +40,7 @@ try{
   await page.goto(server.url,{waitUntil:'domcontentloaded'});
   await page.getByRole('button',{name:'Mi cuenta',exact:true}).click();
   const heading=page.getByRole('heading',{name:/Ejecuciones activas/});await heading.waitFor();assert.match(await heading.innerText(),/Ejecuciones activas\s*0/);
-  await page.getByText('No hay ejecuciones activas. Pulsa Play en una configuración para comenzar.',{exact:true}).waitFor();
+  await page.getByText('No hay ejecuciones activas. Pulsa Play en una configuración para comenzar. Guardar una configuración no envía órdenes.',{exact:true}).waitFor();
   const review=page.getByLabel('Robots detenidos con posiciones por revisar');await review.waitFor();assert.equal(await review.evaluate(node=>node.open),false);
   assert.equal(await page.getByRole('button',{name:'Volver a proteger',exact:true}).isVisible(),false);
   mkdirSync('.logs/qa',{recursive:true});await page.screenshot({path:'.logs/qa/stopped-position-collapsed.png',fullPage:true});

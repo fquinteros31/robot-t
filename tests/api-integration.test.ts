@@ -361,3 +361,61 @@ test('manual real after-sale, protect-and-arm, and waiting edit require a single
     assert.equal(api.realOrders(),0);
   }finally{await api.close();}
 });
+
+test('extracted history, system and simulation routes keep session, schema and header parity',async()=>{
+  const api=await localApi();
+  try{
+    const time='2026-10-09T13:00:00Z';
+    api.store.save({id:randomUUID(),environment:'demo',config,status:'COMPLETED',capitalReserved:'50',
+      entryClientId:'buy',exitClientId:'sell',entrySubmitted:true,exitSubmitted:true,tradingDisabled:true,
+      createdAt:time,updatedAt:time,finishedAt:time,buyCost:'50',realizedPnl:'7'});
+    let coinSymbolReads=0;
+    const originalHistorySymbols=api.store.historySymbols.bind(api.store);
+    api.store.historySymbols=(environment,profileId)=>{coinSymbolReads++;return originalHistorySymbols(environment,profileId);};
+    // Invalid or missing session is rejected by the /api chain before any extracted reader runs.
+    for(const path of [
+      '/history?environment=demo&result=all','/coin-symbols?environment=demo',
+      '/coin-stats?environment=demo&symbol=BTCUSDT&from=2026-10-09&to=2026-10-09',
+      '/system','/public-ip',`/backtest/optimizations/${randomUUID()}/progress`,
+    ]){
+      assert.equal((await api.call(path)).status,401,path);
+      assert.equal((await api.call(path,'GET',undefined,{cookie:'spot_session=invalid-session'})).status,401,path);
+    }
+    assert.equal(coinSymbolReads,0);
+    assert.deepEqual(api.outbound,[]);
+    const session=await api.call('/session');
+    const auth={cookie:session.cookie!,'x-csrf-token':session.body.csrf};
+    for(const path of [
+      '/history?environment=invalid&result=all','/coin-symbols?environment=invalid',
+      '/coin-stats?environment=demo&symbol=BTC-USD&from=2026-10-09&to=2026-10-09',
+      '/coin-stats?environment=demo&symbol=BTCUSDT&from=2026-10-10&to=2026-10-09',
+      '/backtest/optimizations/not-a-uuid/progress',
+    ]){
+      const res=await api.call(path,'GET',undefined,auth);
+      assert.equal(res.status,400,path);
+      assert.equal(res.body.code,'VALIDATION_ERROR',path);
+    }
+    const symbols=await api.call('/coin-symbols?environment=demo','GET',undefined,auth);
+    assert.equal(symbols.status,200);
+    assert.deepEqual(symbols.body,['BTCUSDT']);
+    assert.equal(coinSymbolReads,1);
+    const stats=await api.call('/coin-stats?environment=demo&symbol=BTCUSDT&from=2026-10-09&to=2026-10-09','GET',undefined,auth);
+    assert.equal(stats.status,200);
+    assert.equal(stats.body.count,1);
+    assert.equal(stats.body.summary.net,7);
+    const progress=await api.call(`/backtest/optimizations/${randomUUID()}/progress`,'GET',undefined,auth);
+    assert.equal(progress.status,404);
+    assert.equal(progress.body.code,'OPTIMIZATION_NOT_FOUND');
+    assert.equal((await api.call('/diagnostics/client','POST',{entries:'x'},auth)).status,400);
+    assert.equal((await api.call('/diagnostics/client','POST',{entries:[]},auth)).status,204);
+    const missingRevision=await api.call(`/presets/${randomUUID()}`,'PUT',{sortOrder:1,environment:'demo',config},auth);
+    assert.equal(missingRevision.status,400);
+    assert.equal(missingRevision.body.code,'PRESET_REVISION_REQUIRED');
+    const raw=await fetch(`http://127.0.0.1:${api.service.port}/api/coin-symbols?environment=demo`,{headers:{cookie:session.cookie!}});
+    assert.equal(raw.status,200);
+    assert.equal(raw.headers.get('cache-control'),'no-store');
+    assert.ok(raw.headers.get('x-request-id'));
+    assert.match(raw.headers.get('content-type')??'',/application\/json/);
+    await raw.text();
+  }finally{await api.close();}
+});

@@ -122,6 +122,9 @@ test('invitations are owner-only, single-use, expiring, bound to the verified re
     const listed = auth.listInvitations(owner);
     assert.equal(listed.length, 1);
     assert.equal(JSON.stringify(listed).includes(created.token), false, 'list never returns the plaintext token');
+    // M28: listings expose no usable acceptance URL that could leak into
+    // navigation URLs, analytics or diagnostics.
+    assert.equal(JSON.stringify(listed).includes('/auth/google/start'), false, 'list never returns an accept path');
 
     // A wrong verified recipient cannot consume the invitation.
     const wrong = await authorize(auth, provider, 'wrong-code', provider.identity({ sub: 'invitee-sub', email: 'other@example.test' }), { invitationToken: created.token });

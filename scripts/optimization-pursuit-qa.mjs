@@ -26,6 +26,15 @@ try{
   const path=new URL(route.request().url()).pathname,method=route.request().method();let data=[];
   try{
    if(path==='/api/session')data={csrf:'fixture'};
+   else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+   else if(path==='/api/stop-protection/activity')data={entries:[],stepPercent:2};
+   else if(path==='/api/stop-protection/positions')data=[];
+   else if(path==='/api/stop-protection/unprotected')data={rows:[],pending:false,paused:false};
+   else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+   else if(path==='/api/activation-operations')data=[];
+   else if(path==='/api/daily-pnl/manual')data=null;
+   else if(path==='/api/daily-pnl/robots')data={robot:{net:'0',cost:'0',completed:0,wins:0,losing:0,flat:0,missing:0,unverifiedFees:0},tramos:{net:'0',cost:'0',completed:0},observed:{net:'0',cost:'0',completed:0}};
+   else if(path==='/api/public-ip')data={ip:'127.0.0.1',checkedAt:Date.now()};
    else if(path==='/api/settings')data={environment:'demo',configured:false,profiles:[],availableModes:{demo:true,testnet:false,real:false}};
    else if(path==='/api/dashboard')data={environment:'demo',available:'1000',usdtTotal:'1000',usdtLocked:'0',reserved:'0',invested:'0',openPnl:'0',openPnlPercent:'0',utilization:0,bots:[]};
    else if(path==='/api/presets/state')data={presets:[]};
@@ -33,14 +42,14 @@ try{
    else if(path.startsWith('/api/backtest/optimizations/')&&path.includes('/files/')){await route.continue();return;}
    else if(path.startsWith('/api/backtest/optimizations/'))data=jobs.get(path.split('/')[4]);
    else if(path==='/api/backtest'&&method==='POST'){const body=route.request().postDataJSON();individual.push(body);data=await runBacktest(body,history,cache);}
-   else if(!['/api/presets','/api/activations','/api/diagnostics/client'].includes(path))throw new Error(`Unexpected route ${method} ${path}`);
+   else if(!['/api/presets','/api/activations','/api/diagnostics/client','/api/emergency','/api/stop-protection/activity','/api/stop-protection/positions','/api/stop-protection/unprotected','/api/stop-protection/history','/api/activation-operations','/api/daily-pnl/manual','/api/daily-pnl/robots','/api/public-ip'].includes(path))throw new Error(`Unexpected route ${method} ${path}`);
    await route.fulfill({json:data});
   }catch(error){await route.fulfill({status:400,json:{error:error.message}});}
  });
  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.getByRole('button',{name:'Probar robot',exact:true}).click();
  await page.getByLabel('Desde',{exact:true}).fill('2026-10-05');await page.getByLabel('Hasta',{exact:true}).fill('2026-10-05');await page.getByLabel('Hora final · Chile').fill('10:30:09');
  await page.getByRole('button',{name:'Buscar combinaciones',exact:true}).click();const optimizer=page.locator('.optimizer');
- await optimizer.getByRole('checkbox',{name:'Solo persecución por caída (omitir compra principal)',exact:true}).check();
+ await optimizer.getByRole('checkbox',{name:'Omitir compra principal (solo rebotes)',exact:true}).check();
  await expect(optimizer.getByLabel('Trailing BUY (%)',{exact:true})).toHaveCount(0);
  await expect(optimizer.getByLabel('Activation Price de la búsqueda',{exact:true})).toHaveCount(0);
  await optimizer.getByLabel('Caídas para iniciar persecución (%)',{exact:true}).fill('2; 3');

@@ -63,6 +63,30 @@ Antes de actuar identifica el **entorno** (Prueba local, Binance Testnet o Binan
 3. Confirma en Binance la venta por `clientOrderId`/ID. Si la respuesta fue incierta no crees otra SELL: espera la reconciliación. Si la venta fue cancelada o rechazada, usa «Revisar y volver a proteger» o «Volver a proteger» y verifica el resultado.
 4. Conserva la evidencia del error y el estado de la orden; no borres el historial ni reinicies el servicio repetidamente. Un reinicio no reenvía una venta incierta.
 
+### Saldo ausente con el motor operativo
+
+1. En **Estado del sistema → Requieren atención** debe aparecer «Saldo ausente o pendiente» para el entorno, junto al detalle por entorno («Motor listo: Sí», última lectura de saldo o error). Si el motor está listo, las protecciones y conciliaciones continúan aunque el saldo no se lea.
+2. Busca por entorno y `requestId` los errores de lectura de cuenta/saldo; no compartas saldos, claves ni cabeceras. El botón **Copiar diagnóstico** de Estado del sistema genera un texto seguro (código, horas, modo, entorno y `requestId`).
+3. Revisa en Binance la cuenta y los permisos de lectura. No repitas activaciones que dependan del saldo hasta que vuelva una lectura correcta; la recuperación se ve cuando «Último saldo» muestra fecha reciente sin error.
+
+### Pausa no confirmada (pausa de entradas vs. lecturas en pausa)
+
+1. Distingue tres estados: la **pausa de entradas** del perfil (tarjeta «Pausa de emergencia» y franja persistente «Entradas pausadas»), las **lecturas secundarias en pausa** por prioridad de ejecución («Lecturas secundarias en pausa») y una lectura de estado fallida («No se pudo confirmar el estado de las entradas», con el último valor conocido marcado «Sin actualizar»).
+2. Si la tarjeta no confirma, pulsa «Reintentar consulta». Solicitar una pausa sigue siendo posible con la lectura fallida; reanudar solo se ofrece con pausa confirmada y nunca se repite un POST ya enviado: tras un envío incierto se consulta el estado una vez.
+3. Busca `ENTRY_PAUSE_ENABLED`/`DISABLED` y el `requestId` del error. La recuperación se confirma cuando la tarjeta muestra el estado vigente recibido del servidor, no el último valor conocido.
+
+### Optimización interrumpida (buscador de combinaciones)
+
+1. Identifica el perfil, robot, par y modo del trabajo, y el `operationId`/error visible. Un `OPTIMIZATION_NOT_FOUND` al consultar significa que el trabajo ya no existe en el servidor (reinicio o rotación): solo en ese caso se descarta el identificador guardado.
+2. Busca en el diagnóstico el inicio del trabajo y la cancelación; no reintentes el POST automáticamente. «Dejar de consultar sin cancelar» detiene solo las consultas de esta pestaña; el trabajo puede seguir en el servidor.
+3. Comparte solo el texto de **Copiar diagnóstico** (código, `requestId` y horas). La recuperación es una nueva búsqueda iniciada manualmente; los resultados anteriores solo vuelven si el trabajo sigue existiendo para el mismo perfil, robot, modo y par.
+
+### Recibo de activación todavía no presentado
+
+1. `ACTIVATION_OPERATION_NOT_FOUND` al consultar un recibo significa que esa solicitud aún no figura en el servicio: la operación sigue pendiente en la cola y se vuelve a consultar por su `operationId`. A diferencia del optimizador, aquí el identificador no se descarta: todavía puede llegar el resultado de la activación ya enviada.
+2. No repitas Play ni envíes otra activación para esos robots mientras la solicitud siga «Comprobando». «Cerrar si no llegó» solo se confirma tras la acción explícita de la persona; el temporizador nunca lo invoca solo.
+3. Las decisiones de la pantalla nacen del código estable (`OPTIMIZATION_NOT_FOUND`, `ACTIVATION_OPERATION_NOT_FOUND`, `APPROVAL_ALREADY_USED`), no del texto traducido: dos mensajes distintos con el mismo código producen la misma acción. El texto copiable de **Copiar diagnóstico** conserva ese código y el `requestId` para correlacionar el fallo.
+
 ### 3. Perfil rechazado (permisos, clave o cuenta)
 
 1. Identifica la cuenta y el entorno; los datos del perfil están enmascarados. En Real, revisa en Binance que la API Key tenga lectura y trading Spot, restricciones de IP correctas y saldo/cuenta Spot habilitados. En Testnet no se usan endpoints SAPI de producción.

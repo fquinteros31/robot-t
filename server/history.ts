@@ -40,10 +40,36 @@ export function deleteFinishedHistory(store:Store,id:string,resolveProfile?:Prof
   store.deleteHistory(id);
 }
 
-type HistoryCacheEntry={overview:HistoryOverview;rows:{id:string;day:string}[];offsets:Map<string,number>;groups:Map<string,{count:number;total:ReturnType<typeof realizedSummary>}>};
+type HistoryCacheEntry={overview:HistoryOverview;rows:{id:string;day:string}[];offsets:Map<string,number>;groups:Map<string,{count:number;total:ReturnType<typeof realizedSummary>}>;weight:number};
 const HISTORY_CACHE_MAX_ENTRIES=4;
-export function createHistoryReader(store:Store,resolveProfile?:(environment:Environment)=>string|undefined){
+// M36b measured weight (synthetic 20k/100k-bot stores): heap retained by
+// 4 entries over ~63k rows was 8.8 MiB (~145 bytes/row for rows+offsets+share of
+// groups/series); the plausible worst case (4 broad overlapping filters x 100k rows)
+// approaches ~60 MiB. Weight counts rows + offset entries + performance series points
+// + group summaries (x8) + overview days + ranking rows (x4); the budget below bounds
+// retained heap to roughly 250k slots (~18 MiB at the measured ratio).
+export const HISTORY_CACHE_MAX_WEIGHT=250_000;
+const HISTORY_COUNTS_MAX_ENTRIES=8;
+export interface HistoryReaderOptions{maxEntries?:number;maxWeight?:number}
+export function historyEntryWeight(entry:{rows:readonly unknown[];offsets:Map<string,number>;groups:Map<string,unknown>;overview:HistoryOverview}){
+  return entry.rows.length+entry.offsets.size+(entry.overview.performance?.points.length??0)
+    +entry.groups.size*8+entry.overview.days.length+(entry.overview.performance?.ranking.length??0)*4;
+}
+type HistoryCountsMemo={accounts:HistoryOverview['accounts'];results:HistoryOverview['results'];days:string[]};
+export function createHistoryReader(store:Store,resolveProfile?:(environment:Environment)=>string|undefined,options:HistoryReaderOptions={}){
+  const maxEntries=options.maxEntries??HISTORY_CACHE_MAX_ENTRIES;
+  const maxWeight=options.maxWeight??HISTORY_CACHE_MAX_WEIGHT;
   const cache=new Map<string,HistoryCacheEntry>();
+  let cacheWeight=0;
+  const dropEntry=(key:string)=>{
+    const existing=cache.get(key);
+    if(existing){cacheWeight-=existing.weight;cache.delete(key);}
+  };
+  // Lightweight counts memo: when a heavy entry is evicted by the weight budget, a later
+  // page with the same revision/scope/visibility reuses accounts/results/days instead of
+  // a second global SQL recount. It never survives a revision/identity/attribution change
+  // because all of them are part of its key.
+  const countsCache=new Map<string,HistoryCountsMemo>();
   const read=(filter:HistoryFilter,size:number,cursor:string|undefined,overviewRevision:number|undefined,attempt=0):HistoryRead=>{
     const revision=store.historyRevision();
     const profiles={demo:resolveProfile?.('demo'),testnet:resolveProfile?.('testnet'),real:resolveProfile?.('real')};
@@ -56,20 +82,40 @@ export function createHistoryReader(store:Store,resolveProfile?:(environment:Env
       const dayRange=filter.day?chileDayRange(filter.day,filter.day):undefined;
       const visibleBots=store.historyFilteredRows({environment:filter.environment,symbol:filter.symbol,result:filter.result,dayRange},profiles).filter(isHistoryRun);
       const {byDay,overview:grouped}=groupHistory(visibleBots,{environment:'all',result:'all',symbol:''});
-      const counts=store.historyCounts({environment:filter.environment,symbol:filter.symbol},profiles);
-      const days=[...new Set(store.historyDayTimestamps({environment:filter.environment,symbol:filter.symbol,result:filter.result},profiles).map(closed=>chileLocal(new Date(closed)).slice(0,10)))];
-      const overview:HistoryOverview={...grouped,accounts:counts.accounts,results:counts.results,days};
+      const countsKey=JSON.stringify([revision,filter.environment,filter.symbol,filter.result,profiles,store.attributionRevision(),identityStamp]);
+      let countsMemo=countsCache.get(countsKey);
+      if(countsMemo){countsCache.delete(countsKey);countsCache.set(countsKey,countsMemo);}
+      else{
+        const counts=store.historyCounts({environment:filter.environment,symbol:filter.symbol},profiles);
+        const days=[...new Set(store.historyDayTimestamps({environment:filter.environment,symbol:filter.symbol,result:filter.result},profiles).map(closed=>chileLocal(new Date(closed)).slice(0,10)))];
+        countsMemo={accounts:counts.accounts,results:counts.results,days};
+        countsCache.set(countsKey,countsMemo);
+        while(countsCache.size>HISTORY_COUNTS_MAX_ENTRIES){const oldest=countsCache.keys().next().value;if(oldest===undefined)break;countsCache.delete(oldest);}
+      }
+      const overview:HistoryOverview={...grouped,accounts:{...countsMemo.accounts},results:{...countsMemo.results},days:[...countsMemo.days]};
       const rows=[...byDay].flatMap(([day,bots])=>bots.map(bot=>({id:bot.id,day})));
       const groups=new Map([...byDay].map(([day,bots])=>[day,{count:bots.length,total:realizedSummary(overview.mixed?[]:bots)}]));
-      entry={overview,rows,groups,offsets:new Map(rows.map((row,index)=>[row.id,index]))};
+      const offsets=new Map(rows.map((row,index)=>[row.id,index]));
+      const weight=historyEntryWeight({rows,offsets,groups,overview});
+      entry={overview,rows,groups,offsets,weight};
       // The identity/account version must not change while this read is being assembled.
       if(store.identityStamp()!==identityStamp){
         if(attempt<1)return read(filter,size,cursor,overviewRevision,attempt+1);
         throw new Error('La identidad de la cuenta cambió durante la lectura');
       }
-      cache.set(key,entry);
       computed=true;
-      while(cache.size>HISTORY_CACHE_MAX_ENTRIES){const oldest=cache.keys().next().value;if(oldest===undefined)break;cache.delete(oldest);}
+      // Total weight budget with LRU eviction; an entry that alone exceeds the budget is
+      // served for this page but never retained. Eviction relies on the revision-keyed
+      // recompute above, so a reproducible cursor survives it unchanged.
+      if(weight<=maxWeight){
+        cache.set(key,entry);
+        cacheWeight+=weight;
+        while(cache.size>maxEntries||cacheWeight>maxWeight){
+          const oldest=cache.keys().next().value;
+          if(oldest===undefined)break;
+          dropEntry(oldest);
+        }
+      }
     }
     const {rows,groups,overview}=entry;
     const cursorReset=cursor!==undefined&&!entry.offsets.has(cursor);
@@ -80,7 +126,7 @@ export function createHistoryReader(store:Store,resolveProfile?:(environment:Env
       if(bots)bots.push(bot);else page.set(row.day,[bot]);
     }
     if(computed&&store.identityStamp()!==identityStamp){
-      cache.delete(key);
+      dropEntry(key);
       if(attempt<1)return read(filter,size,cursor,overviewRevision,attempt+1);
     }
     const presetRevision=filter.result==='cancelled'?store.presetRevision():undefined;

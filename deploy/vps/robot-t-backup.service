@@ -6,6 +6,8 @@ After=network-online.target robot-t.service
 Type=oneshot
 User=robot-t
 EnvironmentFile=/etc/robot-t/private/backup.env
+# Bounded whole-batch recapture on concurrent alta/rotation drift (M49).
+Environment=BACKUP_CAPTURE_ATTEMPTS=2
 LoadCredential=restic-password:/etc/robot-t/private/restic-password
 ExecStart=/usr/bin/python3 /opt/robot-t/backup.py
 StateDirectory=robot-t-backup

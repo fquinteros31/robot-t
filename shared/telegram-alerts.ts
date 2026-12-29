@@ -19,11 +19,12 @@ export interface TelegramAlertSettings {
 // never presented as confirmed); 'skipped' = deliberately not sent; 'temporary-error' =
 // rejected for now and eligible for a later retry once the wait elapses.
 export type TelegramAlertOutcomeStatus = 'confirmed' | 'uncertain' | 'skipped' | 'temporary-error';
-export type TelegramAlertOutcomeKind = 'trade' | 'level' | 'test';
+export type TelegramAlertOutcomeKind = 'trade' | 'level' | 'test' | 'health';
 
 export interface TelegramAlertDeliveryReport {
   counts: Record<TelegramAlertOutcomeStatus, number>;
   total: number;
+  pending?: number;
   last?: { kind: TelegramAlertOutcomeKind; status: TelegramAlertOutcomeStatus; at: number; reason: string };
   oldestAt?: number;
 }

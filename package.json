@@ -11,6 +11,9 @@
     "build": "tsc --noEmit && vite build",
     "start": "tsx server/index.ts",
     "test": "tsx --test tests/*.test.ts",
+    "bench:history": "node --import tsx scripts/benchmark-history.mjs",
+    "bench:engine": "node --import tsx scripts/benchmark-engine.mjs",
+    "bench:paint": "node --import tsx scripts/benchmark-paint.mjs",
     "qa:smoke": "node scripts/reliability-qa.mjs && node --import tsx scripts/save-execute-qa.mjs",
     "qa:full": "node scripts/qa-full.mjs"
   },

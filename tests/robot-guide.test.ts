@@ -6,7 +6,7 @@ import { validatePresetMarkets } from '../server/preset-validation';
 import { Store } from '../server/store';
 import { Demo } from '../server/demo';
 import { importPresetsCsv, exportPresetsCsv } from '../shared/robot-csv';
-import { ROBOT_CSV_HEADERS, REPEAT_CSV_HEADERS, NORMAL_CSV_GROUPS, REPEAT_CSV_GROUPS, CSV_FIELD_DEFINITIONS, configurationGuideMarkdown, robotExamplesCsv } from '../shared/robot-guide';
+import { ROBOT_CSV_HEADERS, REPEAT_CSV_HEADERS, NORMAL_CSV_GROUPS, REPEAT_CSV_GROUPS, CSV_FIELD_DEFINITIONS, configurationGuideMarkdown, robotExamplesCsv, robotCsvExamples, robotCsvHeader, repeatCsvHeader, ROBOT_GUIDE_SECTIONS, normalizeGuideSearchText, searchGuideFields, guideFieldAnchor, fieldGuideModalities, exampleCsvText, csvErrorGuideInfo, csvRowSourceRange, csvRowSourceRanges, csvErrorCorrectionRange, filterCsvPreviewRows, firstAffectedCsvPreviewRow, csvPreviewBlocksImport } from '../shared/robot-guide';
 
 test('exported columns are grouped by purchase path and every column has a complete dictionary entry',()=>{
   for(const headers of [ROBOT_CSV_HEADERS,REPEAT_CSV_HEADERS]){
@@ -71,4 +71,96 @@ test('all examples can pass the actual demo import market validation',async()=>{
       await validatePresetMarkets(rows,()=>gateway.symbols(),{ticker:(_environment,symbol)=>gateway.ticker(symbol),usdtTotal:async()=>'1000'});
     }
   }finally{store.close();}
+});
+
+test('guide search finds a CSV column in both modalities, ignoring accents and case',()=>{
+  assert.equal(normalizeGuideSearchText('Cercanía PERSecución'), 'cercania persecucion');
+  for(const query of ['activacion_sin_compra_segundos','ACTIVACIÓN_SIN_COMPRA_SEGUNDOS']){
+    const hits=searchGuideFields(query);
+    assert.deepEqual(hits.single.map(hit=>hit.field),['activacion_sin_compra_segundos'],query);
+    assert.deepEqual(hits.repeat.map(hit=>hit.field),['activacion_sin_compra_segundos'],query);
+    assert.equal(hits.single[0].anchor,'guia-campo-activacion_sin_compra_segundos-single');
+    assert.equal(hits.repeat[0].anchor,'guia-campo-activacion_sin_compra_segundos-repeat');
+    assert.match(hits.single[0].format,/1 a 86400/);assert.match(hits.single[0].meaning,/sin comprar/);
+  }
+  const byTerms=searchGuideFields('activacion sin compra segundos');
+  assert.ok(byTerms.single.some(hit=>hit.field==='activacion_sin_compra_segundos'));
+  assert.ok(byTerms.repeat.some(hit=>hit.field==='activacion_sin_compra_segundos'));
+  assert.deepEqual(searchGuideFields('maximo_compras').single.map(hit=>hit.field),[]);
+  assert.deepEqual(searchGuideFields('maximo_compras').repeat.map(hit=>hit.field),['maximo_compras']);
+  assert.deepEqual(fieldGuideModalities('activacion_sin_compra_segundos'),['single','repeat']);
+  assert.deepEqual(fieldGuideModalities('maximo_compras'),['repeat']);
+  assert.deepEqual(fieldGuideModalities('trailing_segunda_pct'),['single']);
+  assert.equal(guideFieldAnchor('monto'),'guia-campo-monto');
+  const pursuit=searchGuideFields('persecucion');
+  assert.ok(pursuit.single.some(hit=>hit.field==='persecucion_unica'));
+  assert.ok(!pursuit.repeat.some(hit=>hit.field==='persecucion_unica'));
+  assert.equal(new Set(ROBOT_GUIDE_SECTIONS.map(([id])=>id)).size,ROBOT_GUIDE_SECTIONS.length);
+});
+
+test('guide page renders every indexed section title and modality field anchors',()=>{
+  const page=readFileSync('src/GuidePage.tsx','utf8');
+  assert.ok(page.includes('ROBOT_GUIDE_SECTIONS'));
+  assert.ok(page.includes('guideFieldAnchor(name,modality)'));
+  for(const [id,title] of ROBOT_GUIDE_SECTIONS)assert.ok(page.includes(title),`${id}: ${title}`);
+});
+
+test('copied example CSV carries the literal header and its row and pastes back as one robot',()=>{
+  for(const example of robotCsvExamples){
+    const copied=exampleCsvText(example),lines=copied.split('\r\n');
+    assert.equal(lines.length,2,example.title);
+    assert.equal(lines[0],example.kind==='repeat'?repeatCsvHeader:robotCsvHeader);
+    assert.equal(lines[1],example.csv);
+    const [row]=importPresetsCsv(copied);configSchema.parse(row.config);
+    assert.equal(Boolean(row.config.loop),example.kind==='repeat',example.title);
+  }
+  const example=robotCsvExamples[0],[copiedRow]=importPresetsCsv(exampleCsvText(example));
+  assert.ok(importPresetsCsv(robotExamplesCsv(example.kind)).some(row=>JSON.stringify(row)===JSON.stringify(copiedRow)));
+});
+
+test('a pasted example with an invalid value reports its field and its correctable row',()=>{
+  const example=robotCsvExamples.find(item=>item.title.startsWith('1. Compra única'))!;
+  const pasted=exampleCsvText(example).replace('"0.3"','"abc"');
+  let message='';try{importPresetsCsv(pasted);}catch(err){message=(err as Error).message;}
+  assert.match(message,/Valor inválido en trailing_compra_pct/);
+  const info=csvErrorGuideInfo(message);
+  assert.equal(info.field,'trailing_compra_pct');assert.equal(info.anchor,'guia-campo-trailing_compra_pct');assert.equal(info.rowNumber,undefined);
+  const range=csvErrorCorrectionRange(pasted,message)!;
+  assert.equal(range.start,pasted.indexOf('\r\n')+2);
+  assert.ok(pasted.slice(range.start,range.end).includes('"abc"'));
+  assert.deepEqual(csvErrorGuideInfo('Fila 4: el id debe ser BTCUSDT|INMEDIATO'),{field:'id',rowNumber:4,anchor:'guia-campo-id'});
+  assert.equal(csvErrorGuideInfo('Valor inválido en persecucion_activacion_sin_compra_segundos').field,'persecucion_activacion_sin_compra_segundos');
+  assert.equal(csvErrorGuideInfo('Trailing BUY debe estar entre 0,10% y 20% en pasos de 0,01%').field,'trailing_compra_pct');
+  assert.equal(csvErrorGuideInfo('Falta la columna maximo_compras').field,'maximo_compras');
+});
+
+test('CSV row ranges respect quoted line breaks, blank lines and empty records',()=>{
+  const text='h1,h2\r\n"a","x\r\ny"\r\n\r\n"",""\n"b","z"';
+  const ranges=csvRowSourceRanges(text);
+  assert.equal(ranges.length,3);
+  assert.equal(text.slice(ranges[1].start,ranges[1].end),'"a","x\r\ny"');
+  assert.equal(text.slice(ranges[2].start,ranges[2].end),'"b","z"');
+  assert.deepEqual(csvRowSourceRange(text,2),ranges[1]);
+  assert.deepEqual(csvRowSourceRange(text,3),ranges[2]);
+  assert.equal(csvRowSourceRange(text,4),undefined);
+});
+
+test('preview filters only change presentation and never unblock a hidden conflict',()=>{
+  const rows=[
+    {rowNumber:2,action:'create',environment:'demo',changes:[],conflicts:[],warnings:[]},
+    {rowNumber:3,action:'conflict',environment:'demo',existingEnvironment:'real',changes:[],conflicts:['Conflicto de cuenta'],warnings:[]},
+    {rowNumber:4,action:'update',environment:'demo',changes:[],conflicts:[],warnings:['Sin cambios respecto a la configuración guardada.']},
+  ];
+  assert.deepEqual(filterCsvPreviewRows(rows,'all').map(row=>row.rowNumber),[2,3,4]);
+  assert.deepEqual(filterCsvPreviewRows(rows,'conflicts').map(row=>row.rowNumber),[3]);
+  assert.deepEqual(filterCsvPreviewRows(rows,'account').map(row=>row.rowNumber),[3]);
+  assert.deepEqual(filterCsvPreviewRows(rows,'warnings').map(row=>row.rowNumber),[4]);
+  assert.equal(rows.length,3,'filtering does not mutate the full preview');
+  assert.equal(firstAffectedCsvPreviewRow(rows)?.rowNumber,3);
+  assert.equal(firstAffectedCsvPreviewRow(rows,'conflicts')?.rowNumber,3);
+  assert.equal(firstAffectedCsvPreviewRow(rows,'account')?.rowNumber,3);
+  assert.equal(firstAffectedCsvPreviewRow(rows,'warnings')?.rowNumber,4);
+  assert.equal(csvPreviewBlocksImport({conflicts:1,limitsExceeded:[]}),true,'a conflict hidden by the warnings filter still blocks');
+  assert.equal(csvPreviewBlocksImport({conflicts:0,limitsExceeded:[]}),false);
+  assert.equal(csvPreviewBlocksImport({conflicts:0,limitsExceeded:['límite']}),true);
 });

@@ -1,6 +1,7 @@
 import { activationPending, type ActivationJob } from './activations';
 import { isActiveRun, requiresPositionReview } from './execution-state';
 import type { Bot, Environment } from './types';
+import { buildPublicDiagnosticText } from './public-diagnostic';
 
 export const ENVIRONMENT_LABELS:Record<Environment,string>={demo:'Prueba local',testnet:'Binance Testnet',real:'Binance Real'};
 export const STATUS_LABELS={
@@ -146,3 +147,132 @@ export function alertContextLine(summary:Pick<StatusSummary,'environmentLabel'|'
   return `Entorno: ${summary.environmentLabel} · Par: ${summary.symbol} · Última comprobación: ${summary.lastCheckedAt?dateLabel(summary.lastCheckedAt):'sin registro'} · Acción válida: ${summary.action}`;
 }
 export function statusLabels(){return Object.values(STATUS_LABELS);}
+
+export interface SystemAttentionEnvironment {
+  environment: Environment;
+  configured: boolean;
+  engineReady: boolean;
+  lastReconcileAt?: string;
+  lastReconcileOk?: boolean;
+  lastReconcileError?: string;
+  lastBalanceAt?: string;
+  lastBalanceError?: string;
+  lastBalancePending?: boolean;
+  readsPaused: boolean;
+  pauseReason?: string;
+  pendingJobs: number;
+  unconfirmedSales: number;
+}
+
+export interface BackupMarksAttentionInput {
+  localVerifiedOk?: boolean;
+  externalUploadOk?: boolean;
+  externalUploadAt?: string;
+  rehearsalProven?: boolean;
+  rehearsalStatus?: string;
+  rehearsedAt?: string;
+  lastAlertDeliveredAt?: string;
+}
+
+export interface SystemAttentionInput {
+  installation?: { status?: string; reason?: string; at?: string; checkedAt?: string; policyPending?: boolean; policyReason?: string; policyAt?: string };
+  backupMarks?: BackupMarksAttentionInput;
+  environments?: SystemAttentionEnvironment[];
+  denied?: Environment[];
+  activationQueueFaulted?: boolean;
+  priorityPaused?: boolean;
+  storageError?: string;
+  storageRunning?: boolean;
+  telegram?: {
+    counts?: Partial<Record<string, number>>;
+    pending?: number;
+    last?: { status?: string; reason?: string; at?: number };
+  };
+}
+
+export interface AttentionItem {
+  key: string;
+  title: string;
+  environment?: string;
+  evidence?: string;
+  impact: string;
+  action: string;
+}
+
+/** Vista de atención derivada del estado ya informado: problema → impacto → acción. */
+export function deriveAttention(input: SystemAttentionInput): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  const envLabel = (environment: Environment) => ENVIRONMENT_LABELS[environment] ?? environment;
+  for (const env of input.environments ?? []) {
+    if (env.unconfirmedSales > 0) {
+      items.push({ key: `unconfirmed-${env.environment}`, title: 'Venta sin confirmar', environment: envLabel(env.environment), impact: `${env.unconfirmedSales} venta(s) sin confirmar; la posición puede seguir abierta.`, action: 'Revisar la posición en Asegurar tramos y en Binance antes de reenviar nada.' });
+    }
+  }
+  if (input.installation?.status === 'blocked') {
+    items.push({ key: 'installation-blocked', title: 'Instalación no acreditada', evidence: input.installation.at ?? input.installation.checkedAt, impact: 'Las entradas nuevas están bloqueadas; las protecciones y conciliaciones continúan.', action: input.installation.reason ? `${input.installation.reason} Renueva la evidencia de la instalación y reinicia el servicio; reanudar no sustituye la acreditación.` : 'Renueva la evidencia de la instalación y reinicia el servicio; reanudar no sustituye la acreditación.' });
+  }
+  if (input.installation?.policyPending) {
+    items.push({ key: 'policy-pending', title: 'Confirmación de política pendiente', evidence: input.installation.policyAt, impact: 'Las entradas nuevas están bloqueadas hasta confirmar la política vigente con tu llave.', action: input.installation.policyReason ?? 'Revisa los límites de la instalación y confirma la reanudación.' });
+  }
+  if (input.activationQueueFaulted) {
+    items.push({ key: 'queue-faulted', title: 'Cola de activaciones detenida', impact: 'Las activaciones en cola no avanzan por un error de almacenamiento.', action: 'Revisar el diagnóstico y el espacio libre antes de reiniciar el servicio.' });
+  }
+  for (const denied of input.denied ?? []) {
+    items.push({ key: `denied-${denied}`, title: 'Cuenta rechazada por Binance', environment: envLabel(denied), impact: 'Las consultas privadas de esta cuenta fueron rechazadas; los datos mostrados pueden estar desactualizados.', action: 'Revisar la clave, la IP y los permisos de la cuenta.' });
+  }
+  for (const env of input.environments ?? []) {
+    if (env.lastReconcileError && !env.lastReconcileOk) {
+      items.push({ key: `reconcile-${env.environment}`, title: 'Conciliación sin confirmar', environment: envLabel(env.environment), evidence: env.lastReconcileAt, impact: 'El estado de las órdenes puede no reflejar Binance.', action: 'Revisar el error y comprobar las órdenes en Binance antes de repetir acciones.' });
+    }
+  }
+  for (const env of input.environments ?? []) {
+    if (env.lastBalancePending || env.lastBalanceError) {
+      items.push({
+        key: `balance-${env.environment}`, title: 'Saldo ausente o pendiente', environment: envLabel(env.environment), evidence: env.lastBalanceAt,
+        impact: env.engineReady ? 'El motor sigue operativo; el saldo se reintentará y las protecciones continúan.' : 'El motor no está listo y el saldo no se pudo leer.',
+        action: env.lastBalanceError ?? 'Esperar la próxima lectura de saldo.',
+      });
+    }
+  }
+  for (const env of input.environments ?? []) {
+    if (env.readsPaused) {
+      items.push({ key: `reads-paused-${env.environment}`, title: 'Lecturas secundarias en pausa', environment: envLabel(env.environment), impact: 'El motor sigue operativo; solo están pausadas las lecturas secundarias por prioridad de ejecución.', action: env.pauseReason ?? 'Esperar a que la prioridad de ejecución libere las lecturas.' });
+    }
+  }
+  if (input.priorityPaused) {
+    items.push({ key: 'priority-paused', title: 'Lecturas secundarias en pausa', impact: 'El motor sigue operativo; saldo, precios visuales y estadísticas están temporalmente en pausa.', action: 'Esperar a que la prioridad de ejecución libere las lecturas; las órdenes y protecciones continúan.' });
+  }
+  if (input.storageError && !input.storageRunning) {
+    items.push({ key: 'backup-error', title: 'Respaldo con error', impact: 'La última copia puede no ser íntegra o no haberse completado.', action: 'Revisar el respaldo antes de reintentar y ensayar la restauración.' });
+  }
+  // M49 Caso: una subida correcta no demuestra recuperabilidad. La incidencia
+  // se muestra cuando no hay restauración probada vigente, haya o no subida.
+  const marksNotProven = !!input.backupMarks && (input.backupMarks.rehearsalStatus === 'pending-or-failed'
+    || (input.backupMarks.rehearsalStatus === undefined && input.backupMarks.rehearsalProven === false));
+  if (marksNotProven && input.backupMarks) {
+    items.push({
+      key: 'restore-rehearsal-pending', title: 'Restauración pendiente o fallida',
+      evidence: input.backupMarks.rehearsedAt ?? input.backupMarks.externalUploadAt,
+      impact: input.backupMarks.externalUploadOk
+        ? 'La copia externa subió correctamente, pero no hay una restauración ensayada y verificada vigente; el envío por sí solo no demuestra que la copia se pueda recuperar.'
+        : 'No hay una restauración ensayada y verificada vigente, así que la recuperabilidad de la copia no está demostrada.',
+      action: 'Ensaya la restauración en un destino nuevo y aislado, con las entradas pausadas, antes de confiar en esta copia.',
+    });
+  }
+  const telegramFailed = input.telegram?.counts?.['temporary-error'] ?? 0;
+  const telegramUncertain = input.telegram?.counts?.uncertain ?? 0;
+  if (telegramFailed > 0 || telegramUncertain > 0 || (input.telegram?.pending ?? 0) > 0) {
+    items.push({
+      key: 'telegram', title: 'Alertas de Telegram por revisar',
+      evidence: input.telegram?.last?.at ? new Date(input.telegram.last.at).toISOString() : undefined,
+      impact: `${telegramFailed} entrega(s) con error temporal, ${telegramUncertain} sin confirmar y ${input.telegram?.pending ?? 0} aviso(s) pendiente(s). Ninguna orden se reenvía por esto.`,
+      action: input.telegram?.last?.reason ? `Último motivo: ${input.telegram.last.reason}. Revisa la conexión a prueba de Telegram.` : 'Envía un mensaje de prueba desde Configuración.',
+    });
+  }
+  return items;
+}
+
+/** Texto para compartir: lista cerrada de campos, sin secretos ni payloads. */
+export function buildDiagnosticText(input: { code?: string; requestId?: string; mode?: string; environment?: string; checkedAt: Date }): string {
+  return buildPublicDiagnosticText(input);
+}

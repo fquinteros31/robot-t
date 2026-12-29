@@ -28,9 +28,10 @@ export type ProtectionHistoryDetails=
 export type ProtectionHistoryEntry=ProtectionHistoryDetails&{
   id:number;botId:string;seq:number;at:number;receivedAt:number;day:string;symbol:string;environment:Environment;
 };
-export interface ProtectionHistoryQuery {environment:Environment;symbol:string;from?:string;to?:string;cursor?:string;size:number}
+export interface ProtectionHistoryQuery {environment:Environment;symbol:string;from?:string;to?:string;cursor?:string;size:number;markers?:boolean}
 export interface ProtectionHistoryRead {
   entries:ProtectionHistoryEntry[];count:number;next?:string;
+  markersByDay?:Array<{day:string;count:number}>;
   coverage:{oldestAt?:number;truncated:boolean};
 }
 

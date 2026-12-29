@@ -109,3 +109,66 @@ test('visual polling backs off after failures and recovers the cadence after a s
     stop();
   } finally { h.restore(); }
 });
+
+test('M32 stopWhen halts the poller after a terminal state without rescheduling', async () => {
+  const h = harness();
+  try {
+    let calls = 0;
+    const stop = startVisualPolling({
+      intervalMs: 1000,
+      run: async () => { calls++; return true; },
+      stopWhen: () => calls >= 2,
+    });
+    await h.advance(0);
+    assert.equal(calls, 1);
+    await h.advance(1000);
+    assert.equal(calls, 2, 'the scheduled tick reaches the terminal condition and halts');
+    await h.advance(10_000);
+    assert.equal(calls, 2, 'no further rounds after stopWhen');
+    assert.equal(h.listenerCount(), 1, 'visibility listener remains until explicit cleanup');
+    stop();
+    assert.equal(h.listenerCount(), 0);
+  } finally { h.restore(); }
+});
+
+test('M32 getIntervalMs switches cadence dynamically (15s normal, 2.5s busy)', async () => {
+  const h = harness();
+  try {
+    let calls = 0;
+    let busy = false;
+    const stop = startVisualPolling({
+      intervalMs: 15_000,
+      getIntervalMs: () => busy ? 2500 : 15_000,
+      run: async () => { calls++; return true; },
+    });
+    await h.advance(0);
+    assert.equal(calls, 1);
+    await h.advance(14_000);
+    assert.equal(calls, 1, 'normal cadence waits the full interval');
+    busy = true;
+    await h.advance(1000);
+    assert.equal(calls, 2, 'the already-scheduled normal tick still fires');
+    await h.advance(2499);
+    assert.equal(calls, 2, 'busy cadence waits 2.5s after the switch');
+    await h.advance(1);
+    assert.equal(calls, 3);
+    stop();
+  } finally { h.restore(); }
+});
+
+test('M32 hidden tab with sounds off produces zero rounds in 60s and one on return', async () => {
+  const h = harness();
+  try {
+    let calls = 0;
+    const stop = startVisualPolling({ intervalMs: 1000, run: async () => { calls++; return true; } });
+    await h.advance(0);
+    assert.equal(calls, 1);
+    h.state.hidden = true;
+    await h.advance(60_000);
+    assert.equal(calls, 1, 'hidden without keepWhenHidden must not run');
+    h.state.hidden = false;
+    h.dispatchVisibility();
+    assert.equal(calls, 2, 'returning visible runs exactly once');
+    stop();
+  } finally { h.restore(); }
+});

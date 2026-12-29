@@ -28,6 +28,7 @@ export interface AccountClaimGuard {
   claim(input: AccountClaimInput): AccountClaimResult;
   release?(input: { environment: 'testnet' | 'real'; uid: string; profileId: string; accountId: string }): void;
   available?(input: AccountClaimInput): boolean;
+  accountIdsForProfile?(profileId: string): string[];
 }
 
 export function accountFingerprint(environment: string, uid: string): string {
@@ -85,6 +86,12 @@ export class ProfileAccountRegistry implements AccountClaimGuard {
     const fingerprint = accountFingerprint(input.environment, input.uid);
     this.db.prepare('DELETE FROM account_claims WHERE environment=? AND fingerprint=? AND profile_id=? AND account_id=?')
       .run(input.environment, fingerprint, input.profileId, input.accountId);
+  }
+
+  /** Claimed account ids for a profile; used to bind the M46 instance lock to the verified accounts. */
+  accountIdsForProfile(profileId: string): string[] {
+    return (this.db.prepare('SELECT DISTINCT account_id FROM account_claims WHERE profile_id=? ORDER BY account_id')
+      .all(profileId) as Array<{ account_id: string }>).map(row => row.account_id);
   }
 
   /** Public/internal view without fingerprints, raw UIDs or ledger scopes. */

@@ -24,18 +24,20 @@ export function AccountOverview({robots,review}:{robots:Bot[];review:number}){
   const next=scheduled[0];
   const problems=review+robots.filter(b=>b.error||b.preparation?.status==='error'||b.stopProtection?.recovering).length;
   const goToReview=()=>{
-    const panel=document.querySelector<HTMLDetailsElement>('.stopped-position-review');
-    if(panel){panel.open=true;panel.querySelector('summary')?.focus();panel.scrollIntoView({block:'center'});}
+    const panel=document.getElementById('position-reviews');
+    if(panel instanceof HTMLDetailsElement)panel.open=true;
   };
+  const chileDay=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Santiago',year:'numeric',month:'2-digit',day:'2-digit'});
+  const nextLabel=next?`${next.config.symbol} · ${chileDay.format(Date.parse(next.scheduledAt!))!==chileDay.format(Date.now())?new Date(next.scheduledAt!).toLocaleDateString('es-CL',{timeZone:'America/Santiago',day:'2-digit',month:'short'})+' · ':''}${clock.format(Date.parse(next.scheduledAt!))}`:'Sin inicios programados';
   return <section className="account-overview" aria-label="Resumen de ejecuciones de todas las cuentas">
     <ChileClock next={next?Date.parse(next.scheduledAt!):undefined}/>
     <div><small>Próximo inicio · Todas las cuentas</small>
-      <strong>{next?next.config.symbol+' · '+clock.format(Date.parse(next.scheduledAt!)):'Sin inicios programados'}</strong>
+      <strong>{nextLabel}</strong>
       {next&&<span>{account[next.environment]} · {next.preparation?.status==='ready'?'Preparado':next.preparation?.status==='error'?'Revisar preparación':next.preparation?.status==='checking'?'Comprobando preparación':'Pendiente de validación'}</span>}
     </div>
     <div><small>Programados</small><strong>{scheduled.length}</strong><span>Todas las cuentas</span></div>
     <div className={problems?'overview-warning':''}><small>Ejecuciones por revisar</small><strong>{problems}</strong>
-      {review>0?<button type="button" onClick={goToReview}>Ver posiciones ({review})</button>:<span>Todas las cuentas</span>}
+      {review>0?<a href="#position-reviews" onClick={goToReview}>Ver posiciones ({review})</a>:<span>Todas las cuentas</span>}
     </div>
   </section>;
 }

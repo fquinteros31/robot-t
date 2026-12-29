@@ -18,8 +18,11 @@ export const fakeCredentials:Credentials={
 };
 
 import type { ServiceLifecycle } from '../../server/service-drain';
+import type { EngineSendClient } from '../../server/engine-read';
+import type { EngineScope } from '../../server/worker-access';
+import type { Environment } from '../../shared/types';
 
-export async function localApi({real=false,lifecycle,onShutdown,telegramVault,externalResponse,wrapGateway,prepareStore,verifyCredentialChange,accessMode,createAuth,webauthn,approvalNow,startupGate,publicOrigin}:{
+export async function localApi({real=false,lifecycle,onShutdown,telegramVault,externalResponse,wrapGateway,prepareStore,verifyCredentialChange,accessMode,createAuth,webauthn,approvalNow,startupGate,publicOrigin,separatedMode,privateEngineClient,resolveEngineScope}:{
   real?:boolean;lifecycle?:ServiceLifecycle;onShutdown?:()=>void;
   telegramVault?:Pick<Vault,'encryptText'|'decryptText'>;externalResponse?:typeof fetch;
   wrapGateway?:(gateway:Gateway,credentials:Credentials)=>Gateway;
@@ -31,6 +34,9 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
   approvalNow?:()=>number;
   startupGate?:{evaluate:()=>Promise<import('../../server/production-config').ProductionReadinessReport>|import('../../server/production-config').ProductionReadinessReport;lockReason?:string};
   publicOrigin?:string;
+  separatedMode?:boolean;
+  privateEngineClient?:EngineSendClient;
+  resolveEngineScope?:(environment:Environment)=>EngineScope;
 }={}){
   const directory=await mkdtemp(join(tmpdir(),'spot-api-test-'));
   const outbound:string[]=[];
@@ -57,7 +63,7 @@ export async function localApi({real=false,lifecycle,onShutdown,telegramVault,ex
   const vault={encrypt:(value:Credentials)=>JSON.stringify(value),decrypt:(value:string)=>JSON.parse(value) as Credentials};
   const service=await startService({
     port:0,backgroundTasks:false,backupDirectory:directory,request:requestExternal,credentialGateway,lifecycle,onCoordinatedShutdown:onShutdown,
-    openTelegramVault:telegramVault?()=>telegramVault:undefined,verifyCredentialChange,accessMode,createAuth,webauthn,approvalNow,startupGate,publicOrigin,
+    openTelegramVault:telegramVault?()=>telegramVault:undefined,verifyCredentialChange,accessMode,createAuth,webauthn,approvalNow,startupGate,publicOrigin,separatedMode,privateEngineClient,resolveEngineScope,
     openStore:()=>{store=new Store(':memory:');prepareStore?.(store);return store;},
     createRuntime:db=>{
       if(real)db.set('credentials-real',vault.encrypt(fakeCredentials));

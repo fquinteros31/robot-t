@@ -1,6 +1,8 @@
-# Plan de instalación y operación en Contabo
+# Guía de instalación y operación en Contabo
 
-**Estado actual · Preparado en el repositorio, pendiente de pruebas y despliegue.** El objetivo inicial es un ensayo privado con Google, Prueba local y Testnet. Mantener Binance Real deshabilitado mientras queden pendientes los controles de la sección 8. Esta entrega no ha ejecutado comandos de prueba, migraciones ni acciones en el VPS.
+Esta guía describe el ensayo privado con Google, Prueba local y Testnet. Mantén Binance Real deshabilitado. Consulta las condiciones de operación de la sección 8.
+
+El [plan único de mejoras](PLAN_MEJORAS.md) contiene el trabajo pendiente y los escenarios de validación del VPS.
 
 ## 1. Alcance y capacidad
 
@@ -14,7 +16,7 @@ Usar un VPS de 4 vCPU, 8 GB de RAM y 100 GB SSD con Ubuntu Server 24.04 LTS de 6
 | Recursos | Una simulación pesada a la vez entre perfiles, hasta seis esperas compartidas además de las colas internas del optimizador, prioridad de trading | Medir latencia, memoria, disco y efecto de vecinos del VPS |
 | Alertas | `watch.py`, timer independiente del panel, Telegram con deduplicación y recuperación, señal HTTPS | Configurar bot operativo, observador externo y ensayar incidentes |
 | Datos | `backup.py`, timer, copia SQLite y llaveros cifrados, traslado de Personal, preparación de restauración | Configurar destino externo, retención, custodia y practicar recuperación |
-| Validación | Casos escritos en `tests/vps.test.ts` y `tests/auth-session.test.ts` | Ejecutar sección 9 en otra solicitud |
+| Validación | Casos escritos en `tests/vps.test.ts` y `tests/auth-session.test.ts` | Consultar la ficha de validación del VPS en el plan único |
 
 Los invitados conservan su cuenta y disponen de sus propios robots, Telegram, historial y conexiones. La vigencia de la invitación solo limita el alta. Las sesiones se rigen por la política de acceso y renovación existente. Una sesión caducada no borra un perfil. Cada perfil activo consume recursos aunque su navegador esté cerrado.
 
@@ -48,7 +50,7 @@ El 80 permite redirección y validación de certificados. El 443 sirve el panel.
 
 ## 3. Publicar la versión de ensayo
 
-Ejecutar después de la validación local de la sección 9. En Google crear un cliente OAuth de tipo aplicación web, con origen `https://panel.example.com` y retorno exacto `https://panel.example.com/auth/google/callback`. Si la aplicación de Google está en pruebas, añadir cada correo autorizado a los usuarios de prueba. Guardar el secreto en un gestor privado.
+Configurar después de validar la instalación en un entorno de ensayo aislado. En Google crear un cliente OAuth de tipo aplicación web, con origen `https://panel.example.com` y retorno exacto `https://panel.example.com/auth/google/callback`. Si la aplicación de Google está en pruebas, añadir cada correo autorizado a los usuarios de prueba. Guardar el secreto en un gestor privado.
 
 Desde el PC, incluir los cambios revisados en la revisión de Git que se quiera desplegar. `git archive` omite cambios sin confirmar y archivos sin seguimiento. Revisar el contenido seleccionado. Nunca subir la carpeta de trabajo completa, `data/`, `.logs/`, `.env`, llaveros, archivos de prueba privados ni dependencias compiladas en Windows.
 
@@ -189,54 +191,84 @@ Planificar espacio temporal para todas las bases, respaldos locales, cachés y v
 
 Para retroceder, detener el servicio, verificar compatibilidad de esquema y restaurar el enlace con `sudo ln -sfn /opt/robot-t/releases/VERSION_ANTERIOR /opt/robot-t/current`. Si hay cambios incompatibles, seguir el procedimiento de recuperación y conciliación. Revisar estado, perfiles y alertas antes de reanudar. No regresar automáticamente a una base antigua.
 
-## 8. Pendientes de seguridad antes de Real
+## 8. Condiciones de operación
 
-**Mantener Real deshabilitado durante esta fase.** El repositorio ya tiene mecanismos parciales y prototipos. Los siguientes puntos requieren trabajo adicional y revisión específica.
-
-- [ ] Separar la aplicación web y el motor en procesos y usuarios distintos. Completar el protocolo autenticado de comandos de `server/engine-worker.ts` para todas las acciones y lecturas necesarias. La web debe carecer de acceso a las claves y a las bases operativas. Garantizar un único motor por cuenta incluso durante reinicios. No arrancar el prototipo en paralelo.
-- [ ] Conectar un gestor externo de claves al proveedor de `server/security.ts`, con alcance mínimo por perfil, rotación y recuperación. Actualmente el mismo usuario Linux puede abrir bases y llaveros. El cifrado de las copias con age protege el traslado y la recuperación, pero una intrusión en el proceso en ejecución podría acceder a los secretos locales.
-- [ ] Integrar evidencia real en `server/production-config.ts` para TLS, permisos, red, llaves, respaldo recuperable y política de arranque. Los ejemplos y ensayos sintéticos no autorizan producción. Mantener bloqueadas las entradas si falta evidencia sin soltar una pausa manual ni abandonar posiciones existentes.
-- [ ] Completar las pruebas de la sección 9, revisar los logs de acceso, auditar permisos y confirmar un procedimiento de recuperación con el propietario. Verificar que la ubicación del VPS permite el uso autorizado de Binance para la cuenta.
-- [ ] Confirmar una clave dedicada por cuenta con lectura, trading Spot, IP pública exacta de salida permitida y sin retiros, transferencias ni permisos adicionales. Revisar la lista en Binance. Un indicador de restricción activa no prueba cuál es la IP autorizada. Consultar los [permisos de Binance](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/account).
+El servicio de ensayo comparte recursos entre web y motor. Antes de considerar Real se requiere separar procesos y permisos, integrar custodia externa de claves y acreditar instalación y restauración, incluidos acceso del propietario, permisos Spot e IP autorizada. Una restricción de IP activa por sí sola no verifica la dirección. Revisa las fichas del VPS en el plan único.
 
 **Mecanismo de autorización ya preparado**. Para una fase futura, `deploy/vps/live.example.json` es deliberadamente inválido. Solo después de completar los pendientes y con autorización expresa del dueño, preparar fuera del proyecto un JSON con el origen HTTPS exacto sin barra final, `allowReal` verdadero y valores numéricos positivos elegidos por el dueño en `maxOrderUsdt` y `maxExposureUsdt`. La exposición debe ser al menos el tope por orden. Instalar como `/etc/robot-t/live.json` de root, grupo robot-t y modo 0640 durante mantenimiento controlado. Su existencia habilita la conexión Real para los perfiles de la instalación. Los topes se aplican por perfil según la política del motor, sin sumar el capital de todos los invitados. La interfaz no puede elevarlos por encima del archivo.
 
-La autorización se lee al iniciar. Al habilitar Real, crear un perfil o modificar los límites, quedan pausadas las entradas hasta confirmación del perfil. El archivo actual por sí solo no comprueba los tres primeros pendientes. No instalarlo anticipadamente. Retirarlo con credenciales Real guardadas puede impedir el siguiente arranque. Para detener entradas usar la pausa de emergencia del panel y revisar cada perfil, manteniendo las protecciones.
+La autorización se lee al iniciar. Al habilitar Real, crear un perfil o modificar los límites, quedan pausadas las entradas hasta confirmación del perfil. El archivo por sí solo no acredita el aislamiento de procesos, la custodia de claves ni la recuperación de copias. No instalarlo anticipadamente. Retirarlo con credenciales Real guardadas puede impedir el siguiente arranque. Para detener entradas usar la pausa de emergencia del panel y revisar cada perfil, manteniendo las protecciones.
 
-## 9. Solicitud siguiente para el modelo liviano
+### Evidencia de instalación (acreditación de arranque)
 
-> Valida los cambios de VPS de esta revisión usando solo fixtures, servicios simulados y datos temporales. Respeta AGENTS.md. No uses data/, .logs/, cuentas reales, secretos, bots activos, el VPS de producción ni Telegram real. Empieza por las pruebas específicas, corrige los fallos menores relacionados y repite las comprobaciones afectadas. Documenta resultados y pendientes en esta sección. No habilites Binance Real ni simules evidencias de producción. Si una corrección exige separar procesos o cambiar el modelo de seguridad, informa el alcance y conserva el bloqueo.
+En modo VPS el servicio solo admite entradas nuevas si la instalación está acreditada por el verificador del instalador: `server/production-config.ts` exige 12 comprobaciones (configuración, dominio, secretos presentes, TLS en el terminador con la clave privada no accesible a la web, permisos por usuario, proveedor de claves, límites, red, procedencia, aislamiento, instancia única y copia restaurable). La web nunca genera esa evidencia ni lee la clave privada del proxy para marcarla.
 
-En Windows, desde el proyecto. Revisar que los scripts de QA emplean entornos aislados antes de lanzarlos.
+1. Preparar fuera del proyecto `/etc/robot-t/production.json` desde `config/production.example.json` (sin secretos embebidos; solo rutas de referencia, límites y origen público).
+2. Ejecutar como root el productor instalado: `sudo python3 /opt/robot-t/installation-evidence.py`. Comprueba de verdad el TLS del proxy, los permisos de directorios y usuarios, los puertos, el proveedor de claves, el hueco del lock de instancia único y la integridad de la última copia local, y escribe `/etc/robot-t/installation-evidence.json` (marcadores `present` para las variables obligatorias, jamás sus valores; ninguna ruta privada). Sale con código 1 y `provenance.result: fail` si algo no cumple; corrige el motivo y vuelve a ejecutar.
+3. Arrancar el servicio. Si la evidencia falta, falla o caduca, las entradas quedan bloqueadas con el motivo visible en Estado, pero las protecciones y conciliaciones continúan. Reanudar desde el panel no sustituye la acreditación.
+4. **Renovación:** la evidencia caduca a los 7 días por defecto (`--max-age-days`). No hay reevaluación periódica en el servicio: para renovar, regenerar el archivo con el paso 2 y reiniciar el servicio (`sudo systemctl restart robot-t.service`), en mantenimiento controlado y tras revisar posiciones.
 
-```powershell
-node --import tsx --test tests/vps.test.ts tests/auth-session.test.ts tests/profile-isolation.test.ts tests/profile-transfer.test.ts tests/vault-profiles.test.ts
-node --import tsx --test tests/backtest-optimization.test.ts tests/backtest-limits.test.ts tests/service-drain.test.ts tests/binance-notifications.test.ts
-npm.cmd run typecheck
-npm.cmd test
-npm.cmd run build
-npm.cmd run qa:full
-```
+Ensayo en una VM desechable: `python3 deploy/vps/installation-evidence.py --synthetic --config <production.json> --output <salida>` no toca la red ni el sistema y emite lecturas de ejemplo marcadas `provenance.synthetic: true`; el camino de producción las rechaza siempre, así que sirven solo para practicar el formato, nunca para acreditar una instalación real.
 
-En una VM Ubuntu desechable, con servicios externos simulados y únicamente después de revisar el instalador.
+## 9. Límite entre web y motor privado (M44)
 
-```bash
-bash -n deploy/vps/install.sh
-bash -n deploy/vps/release.sh
-python3 -m py_compile deploy/vps/backup.py deploy/vps/watch.py
-node --check scripts/profile-move.mjs
-node --check scripts/vps-owner.mjs
-npm ci --include=dev
-npm run build
-sudo systemd-analyze verify /etc/systemd/system/robot-t*.service /etc/systemd/system/robot-t*.timer
-sudo caddy validate --config /etc/caddy/Caddyfile
-```
+Esta sección es el diseño de la ficha M44, verificable en código sintético. **No describe un despliegue**: hoy la unidad `robot-t.service` sigue compartiendo proceso (sección 8) y el modo local conserva el motor incrustado. La separación no se considera resuelta hasta migrar las familias pendientes (M45/M46). El inventario ejecutable vive en `shared/vps-operations.ts` y lo valida `tests/vps-operations.test.ts` contra `ROUTE_POLICIES`, las rutas declaradas y los temporizadores del código. El modo separado ya está cableado en `createApp` (`separatedMode`/`SPOT_SEPARATED_WEB` + cliente privado inyectable, `server/separated-routes.ts`) para el subconjunto marcado como migrado en la tabla 9.2; `tests/separated-web.test.ts` lo verifica con un motor sintético separado del almacén web. Activarlo en un despliegue real sigue pendiente (ver §9.3).
 
-Las dos últimas comprobaciones requieren los archivos instalados en la VM. Completar esta lista sin usar el servidor operativo.
+### 9.1 Propiedad de recursos
 
-- [ ] Probar instalación limpia, permisos, reinicio, actualización y retroceso. Verificar que no haya ningún puerto de desarrollo público, rutas internas accesibles, secretos en logs ni archivos privados dentro de dist.
-- [ ] Verificar alta con correo incorrecto, enlace usado, usuario sin invitación, dos invitados, renovación de dispositivo, aislamiento de perfil y passkey. Comprobar rechazo de Real por interfaz, API directa, rotación y credenciales previas. Probar límites con gateway falso.
-- [ ] Simular traslado y recuperación con dos perfiles ficticios, llavero incorrecto, UID distinto, paquete alterado, base ocupada, destino existente, caída a mitad de importación y sesiones anteriores. Comprobar conteos y pausas.
-- [ ] Probar una copia con escrituras SQLite concurrentes, WAL, destino fuera de servicio y rotación de llave. Restaurarla en otra VM aislada. Revisar éxito y error de los timers, avisos únicos de fallo y recuperación, reintento tras Telegram caído y pérdida de señal externa al apagar la VM.
-- [ ] Ensayar 24 horas con dos perfiles sintéticos, compras simuladas, cancelaciones, protecciones, dos optimizaciones y una copia simultánea. Medir RAM disponible, CPU, espera de CPU del hipervisor, retardo del event loop, uso de disco y tiempos críticos. Comparar con ejecución sin optimizaciones. Si hay activaciones tardías, errores de protección o presión sostenida, reducir la carga y repetir antes de sumar usuarios.
-- [ ] Entregar lista de pruebas aprobadas, fallidas y omitidas, correcciones realizadas y riesgos pendientes. Marcar solo lo observado.
+| Recurso | Propietario único | La web nunca |
+|---|---|---|
+| Autenticación web, sesiones, passkeys, invitaciones (`access.sqlite`) y presentación/estáticos | Proceso web | — |
+| Prueba de aprobación (recibo de actor, sesión, perfil, entorno, cuenta y versión de credencial) | La web la verifica (passkey cuando la política lo exige) y el motor la revalida | La emite sin verificación |
+| SQLite operativa por perfil, robots, órdenes y conciliación | Servicio privado del motor | Abre `spot.sqlite` ni escribe órdenes |
+| Capacidades de claves (Vault), verificación de UID/permisos y versiones de credencial | Servicio privado de credenciales | Descifra de forma genérica ni persiste secretos en claro |
+| Adaptadores de cuenta Binance (saldo, órdenes, streams) | Servicio privado del motor | Recibe claves o firma peticiones |
+| Cachés con datos privados (probabilidad, historial, optimizaciones) y token de Telegram | Servicio privado del motor | Lee el Vault |
+| Copia local de la base operativa | Servicio privado del motor (crea la instantánea) | Copia ficheros operativos en caliente |
+| Timers systemd de copia externa y vigilancia, drenaje/apagado | Host (`systemd`) | Arranca un segundo motor |
+
+**Autorización verificable.** La web verifica sesión y, según `ROUTE_POLICIES`, la aprobación/passkey. Después solo puede enviar comandos tipados enumerados (`PRIVATE_ENGINE_OPERATIONS`), firmados con el canal autenticado (HMAC, caducidad y anti-repetición ya existentes en `server/worker-access.ts`), con actor y ámbito `perfil/entorno/cuenta/versión de credencial`. El motor revalida ese ámbito y su hook de autorización antes de ejecutar; una elevación de límites sin hook expreso se rechaza. No existen operaciones genéricas de SQL, URL, fichero ni descifrado: el catálogo las prohíbe por nombre y las pruebas lo comprueban.
+
+**Entrega de credenciales sin persistirlas en la web.** El navegador entrega el secreto solo por HTTPS a la ruta de credenciales. La web lo reenvía transitoriamente dentro de una operación tipada `credentials.*` al servicio privado, que verifica la cuenta, cifra en el Vault y persiste la nueva versión; preparar/confirmar usa `proposalId` + versión. La web no escribe el Vault, no guarda el secreto en `access.sqlite`, en sesión ni en registros. Si se pierde la respuesta se consulta la propuesta y la versión, no se repite el alta a ciegas.
+
+**Dos servicios en la VM de ensayo (propuesta, sin desplegar).** `robot-t-web.service` con usuario `robot-web`, directorio de acceso propio (`access.sqlite` aislado de las bases operativas) y escucha en loopback; `robot-t-engine.service` con usuario distinto (`robot-engine`), directorio operativo y llaveros propios, ambos `UMask=0077` y directorios `0700`/ficheros `0600`. El canal es un socket local privado dentro del directorio del motor (sin puerto TCP), con permiso de conexión solo para el grupo de la web, comprobación de proceso par y el sobre firmado del contrato actual. El servicio de credenciales corre del lado privado, con su propio directorio de llaveros, nunca accesible a `robot-web`.
+
+### 9.2 Cobertura de rutas y tareas periódicas
+
+Hay 110 rutas inventariadas: cada entrada de `ROUTE_POLICIES` tiene propietario, datos que necesita, efectos, aprobación requerida y recuperación. En modo separado, una guarda temprana tras sesión/CSRF/contexto (`separatedModeGuard` en `server/separated-routes.ts`, sobre el mismo catálogo) bloquea cada ruta no migrada con `503 ROUTE_NOT_MIGRATED` antes de tocar datos operativos, y sin cliente privado las migradas responden `503 ENGINE_UNAVAILABLE`; si el canal falla a mitad, la respuesta es un error controlado (o los datos anteriores con su hora en las lecturas con caché) y **está prohibido caer al motor incrustado**. La aprobación/passkey y el drenaje se siguen aplicando a las rutas migradas: la guarda no los salta, solo deniega antes. En modo `local` nada de esto se registra y el comportamiento actual no cambia.
+
+| Grupo | Propietario | Rutas | Estado en modo separado |
+|---|---|---|---|
+| Acceso, sesión, seguridad, presentación y bStocks público | web | 23 | Migradas: las sirve la web |
+| Lecturas privadas (panel, historial, configuración, cola, mercado, diagnóstico, protección) | privado | 26 | Parcial: migradas posiciones Demo (`engine.read.positions`), cola por ámbito (`engine.read.queue`) y el subconjunto de `GET /api/settings` (`engine.read.configuration`, sin conexiones ni perfiles de tramos); pendientes el panel completo (`engine.read.dashboard` es solo resumen, sin `bots`), historial, mercado, diagnóstico y ficheros |
+| Ficheros de optimización | privado | 2 | Pendientes (M45) |
+| Salud (`engine.status` existe; `/api/health` completo, no) | privado | 1 | Pendiente: el resumen no cubre la salud completa de `/api/health` |
+| Entrada directa y control de bots | privado | 6 | Migradas `POST /api/bots`, `POST /api/bots/:id/cancel` y `POST /api/bots/:id/reprotect` (respuesta resumen en reprotect); pendientes preview y remove-tracking |
+| Activaciones, recibos y cierre de ausentes | privado | 6 | Migradas lectura de cola, `POST /api/activations` (un solo entorno por lote, sin «reintentar ahora»), consulta por `id` y cierre de ausentes; pendientes prepare/propuestas y la lista de recibos; recuperar por `id` |
+| Espera tras venta | privado | 3 | Migradas armar/cancelar fuera de Real (respuesta resumen); pendientes prepare, fuentes y el armado en Real (puente de aprobación exacta) |
+| Pausa/reanudación de entradas | privado | 3 | Migradas estado, pausa y reanudación (en Real, la reanudación exige aún el puente de aprobación exacta) |
+| Protecciones de tramos | privado | 7 | Migradas crear/pausar/reanudar (respuesta resumen del motor, no la fila completa de bot); pendientes manual-stop y cambio de perfil (`protection.update`) y el resto de lecturas de tramos |
+| Configuración de robots, ajustes e historial | privado | 14 | Migradas solo crear y editar un preset (`engine.preset.write`, sin borrador con venta vinculada ni edición de esperas); pendientes capital, borrado, importación, patch, detalle/estado de presets, Telegram, sesión de mercado e historial |
+| Política de trading | privado | 2 | Migrada y cableada solo el `PUT` (close); la lectura, pendiente (`engine.read.policy` sin implementar) |
+| Alertas de Telegram (prueba/emparejar) | privado | 2 | Pendiente |
+| Backtest y optimizaciones | privado | 5 | Pendiente |
+| Copia manual (`/api/system/backup`) | privado | 1 | Pendiente |
+| Credenciales Binance | servicio de credenciales | 6 | Pendiente: el contrato HTTP (prepare/confirm/cancel, test y delete, más la distinción inicial/rotación de `PUT /api/settings`) no encaja en el único comando `credentials.rotate`, cuya aprobación exacta tampoco enlaza aún con el flujo HTTP; todas bloqueadas en separado |
+| Mantenimiento HTTP (`drain`/`resume`/`shutdown`) | host | 3 | No migradas como HTTP: se opera con `systemd` |
+
+Las lecturas con efectos secundarios quedan marcadas en el inventario: descargas y caché de historial (`coin-stats`, `market-minimum`, backtest), caché de símbolos y bStocks, probabilidad al listar robots, programación (activaciones, espera tras venta, reanudación), repetición tras venta, recuperación/conciliación, alertas y copias. Repetirlas es seguro porque refrescan caché o consultan estado; nunca envían una segunda orden. Ninguna ruta requiere descifrado genérico por la web.
+
+Hay 19 tareas periódicas inventariadas con propietario, intervalo, fuente y procedimiento de fallo: 15 del motor privado (conciliación 15 s; programadas, persecución, repeticiones, sondeo de protección y espera tras venta cada 1 s; supervisión de streams; probabilidad 15 s; avisos e IP/conexión cada 60 s; copia local y su guarda de prioridad; despertar de la cola), 2 de la web (muestreo de salud del proceso y refresco público de bStocks) y 2 del host (timer systemd de copia diaria y timer de vigilancia cada minuto). Las del motor de trading ya corren dentro del proceso privado prototipo (`server/engine-worker.ts`); las restantes se mueven con M45/M46. La prueba del inventario falla si aparece un `setInterval` nuevo sin tarea registrada.
+
+### 9.3 Operaciones de referencia y recuperación
+
+| Operación de referencia | Proceso que decide | Respuesta permitida | Si se pierde la respuesta |
+|---|---|---|---|
+| Ver posiciones | Motor del ámbito autorizado | Filas y versión de posiciones | Repetir solo lectura |
+| Encolar una activación | Motor tras validar identidad y propuesta | Recibo de la misma operación | Consultar por `id` |
+| Reemplazar clave | Servicio privado de credenciales | Estado, entorno y resultado de verificación | Consultar propuesta y versión |
+| Pausar entradas | Motor, con alcance del perfil | Pausa persistida y contadores | Consultar estado sin reanudar |
+
+El resto de procedimientos del inventario son: `repeat-read` (lecturas), `idempotent-repeat` (logout, opciones de passkey, backtest y diagnóstico de cliente, sin efectos de trading), `query-by-id` (recibos, trabajos de optimización y activaciones), `query-state` (configuración, Telegram, pausa y seguridad), `query-proposal-and-version` (credenciales), `reconcile-then-query` (órdenes, bots y protecciones: nunca repetir la orden sin conciliar) e `inspect-host-status` (mantenimiento, vía `systemd`).
+
+**Pendiente real tras el cableado:** la guarda y los handlers separados ya viven en `app.ts`/`separated-routes.ts` y el modo local está intacto, pero aún falta el despliegue: `server/index.ts` debe construir el transporte real al proceso motor (fork/socket) y arrancar la web sin abrir la base operativa ni adquirir el lock de instancia (hoy el proceso web sintético sigue recibiendo ambos por inyección), y las unidades `robot-t-web.service`/`robot-t-engine.service` no deben activarse hasta acreditarlo. Quedan además el puente de aprobación sobre el contenido exacto para las mutaciones en Real y para `credentials.rotate`, los contratos completos de panel/estado de presets/bot para las respuestas que hoy son resumen, y las familias marcadas pendientes en 9.2. Hasta entonces ningún despliegue debe activar el modo separado ni arrancar un segundo motor contra la misma base.

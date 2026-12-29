@@ -17,6 +17,11 @@ async function mockApi(context){
     if(!path.startsWith('/api/')){await route.continue();return;}
     let data;
     if(path==='/api/session')data={csrf:'fixture'};
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+    else if(path==='/api/activation-operations')data=[];
+    else if(path==='/api/daily-pnl/manual')data=null;
+    else if(path==='/api/daily-pnl/robots')data={robot:{net:'0',cost:'0',completed:0,wins:0,losing:0,flat:0,missing:0,unverifiedFees:0},tramos:{net:'0',cost:'0',completed:0},observed:{net:'0',cost:'0',completed:0}};
     else if(path==='/api/diagnostics/client'){await route.fulfill({status:204});return;}
     else if(path==='/api/settings')data={environment:'demo',configured:false,profiles:[],availableModes:{demo:true,testnet:false,real:false},marketOpeningTime:'10:30',stopProtectionProfiles:[]};
     else if(path==='/api/system')data={storage:{running:false,deferred:false,count:0,databaseBytes:1024,walBytes:0,freeBytes:1024**3},mode:'development',uptimeSeconds:10,environment:'demo',stream:'Prueba local',denied:[],priority:{paused:false},eventLoop:{maxMs:1,p99Ms:1,utilization:0},server:{responding:true,time:new Date().toISOString()},environments:[]};

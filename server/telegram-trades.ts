@@ -117,8 +117,10 @@ export class TelegramTrades {
     const counts: Record<TelegramAlertOutcomeStatus, number> = { confirmed: 0, uncertain: 0, skipped: 0, 'temporary-error': 0 };
     let total = 0, oldestAt: number | undefined;
     if (identityActive(this.db) && !knownLedgerScope(this.db, scope)) {
-      return { counts, total: 0, oldestAt: undefined, last: undefined };
+      return { counts, total: 0, pending: 0, oldestAt: undefined, last: undefined };
     }
+    const pendingRow = this.db.prepare('SELECT COUNT(*) AS n FROM telegram_trades WHERE scope=? AND done=0').get(scope) as { n: number } | undefined;
+    const pending = pendingRow ? Number(pendingRow.n) : 0;
     for (const row of this.db.prepare('SELECT status,COUNT(*) AS n FROM telegram_alert_outcomes WHERE scope=? GROUP BY status').all(scope) as Array<{ status: string; n: number }>) {
       if (row.status in counts) counts[row.status as TelegramAlertOutcomeStatus] = Number(row.n);
     }
@@ -127,7 +129,7 @@ export class TelegramTrades {
     if (oldest?.at !== null && oldest?.at !== undefined) oldestAt = Number(oldest.at);
     const lastRow = this.db.prepare('SELECT kind,status,at,reason FROM telegram_alert_outcomes WHERE scope=? ORDER BY id DESC LIMIT 1').get(scope) as { kind: string; status: string; at: number; reason: string } | undefined;
     return {
-      counts, total, oldestAt,
+      counts, total, pending, oldestAt,
       last: lastRow ? { kind: lastRow.kind as TelegramAlertOutcomeKind, status: lastRow.status as TelegramAlertOutcomeStatus, at: Number(lastRow.at), reason: String(lastRow.reason) } : undefined,
     };
   }

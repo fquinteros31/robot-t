@@ -43,6 +43,7 @@ export class BacktestHistoryCache {
   private loaded=false;
   private tail:Promise<unknown>=Promise.resolve();
   private memory=new Map<string,Candle[]>();
+  private memorySamples=0;
   private flights=new Map<string,Flight>();
   private files=new Map<string,{bytes:number;used:number}>();
   constructor(directory?:string,private maxDiskBytes=256*1024*1024,private maxMemorySamples=120_000,private now:()=>number=Date.now){if(directory)this.directory=resolve(directory);}
@@ -94,9 +95,25 @@ export class BacktestHistoryCache {
   }
   private key(query:Query){return createHash('sha256').update(JSON.stringify([2,query.symbol,query.interval,query.start,query.end])).digest('hex');}
   private remember(key:string,rows:Candle[]){
-    this.memory.delete(key);this.memory.set(key,rows);
-    let count=[...this.memory.values()].reduce((sum,items)=>sum+items.length,0);
-    while(count>this.maxMemorySamples){const oldest=this.memory.keys().next().value!;count-=this.memory.get(oldest)!.length;this.memory.delete(oldest);}
+    const previous=this.memory.get(key);
+    if(previous){this.memorySamples-=previous.length;this.memory.delete(key);}
+    this.memory.set(key,rows);this.memorySamples+=rows.length;
+    while(this.memorySamples>this.maxMemorySamples&&this.memory.size){
+      const oldest=this.memory.keys().next().value!;
+      this.memorySamples-=this.memory.get(oldest)!.length;this.memory.delete(oldest);
+    }
+  }
+  // Diagnostic snapshot only: counts metadata, never clones or serializes rows.
+  snapshot(){
+    return {
+      memoryEntries:this.memory.size,
+      memorySamples:this.memorySamples,
+      maxMemorySamples:this.maxMemorySamples,
+      inFlight:this.flights.size,
+      diskFiles:this.files.size,
+      diskBytes:[...this.files.values()].reduce((sum,entry)=>sum+entry.bytes,0),
+      maxDiskBytes:this.maxDiskBytes,
+    };
   }
   private async prune(){
     if(!this.directory)return;

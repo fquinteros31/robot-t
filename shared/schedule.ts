@@ -43,3 +43,11 @@ export function chileToUtc(local:string):string {
   return matches[0];
 }
 export const START_GRACE_MS=60_000;
+/** Etiqueta completa en Chile para un inicio programado: «30 dic 2026 · 10:29:50 Chile». */
+export function chileScheduleLabel(value:string,now=new Date()):string {
+  const local=value.includes('T')?value:todayChileSchedule(value,now);
+  const instant=new Date(chileToUtc(local));
+  const day=new Intl.DateTimeFormat('es-CL',{timeZone:CHILE_ZONE,day:'numeric',month:'short',year:'numeric'}).format(instant).replace(/\./g,'');
+  const time=new Intl.DateTimeFormat('es-CL',{timeZone:CHILE_ZONE,hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(instant);
+  return `${day} · ${time} Chile`;
+}

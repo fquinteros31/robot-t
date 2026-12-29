@@ -23,6 +23,15 @@ try{
     }else if(path==='/api/symbols')data=demoSymbols;
     else if(path.startsWith('/api/price/'))data={price:'64250'};
     else if(path==='/api/session')data={csrf:'qa'};
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/stop-protection/activity')data={entries:[],stepPercent:2};
+    else if(path==='/api/stop-protection/positions')data=[];
+    else if(path==='/api/stop-protection/unprotected')data={rows:[],pending:false,paused:false};
+    else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+    else if(path==='/api/activation-operations')data=[];
+    else if(path==='/api/daily-pnl/manual')data=null;
+    else if(path==='/api/daily-pnl/robots')data={robot:{net:'0',cost:'0',completed:0,wins:0,losing:0,flat:0,missing:0,unverifiedFees:0},tramos:{net:'0',cost:'0',completed:0},observed:{net:'0',cost:'0',completed:0}};
+    else if(path==='/api/public-ip')data={ip:'127.0.0.1',checkedAt:Date.now()};
     else if(path==='/api/presets/state')data={presets};
     else if(path==='/api/presets')data=presets;
     else if(path==='/api/settings')data={environment:'demo',profiles:[],availableModes:{demo:true}};

@@ -20,6 +20,13 @@ import { TelegramAlerts, telegramSettingsSchema } from '../server/telegram-alert
 import { TELEGRAM_SETTINGS_KEY } from '../server/telegram-trades';
 import { localApi } from './helpers/local-api';
 import type { Bot, Order } from '../shared/types';
+import {
+  ENGINE_READ_PURPOSE,
+  PrivateEngineClient,
+  WebProcessBoundary,
+  type EngineScope,
+} from '../server/worker-access';
+import { CachedEngineReader } from '../server/engine-read';
 
 const config={symbol:'BTCUSDT',capitalMode:'amount' as const,capital:50,reservePercent:0,entryTrailingPercent:1,activationMode:'none' as const,activationValue:0,exitMode:'trailing' as const,exitPercent:1,sellPercent:100,partialConfirmed:false};
 const fakeVault={
@@ -289,4 +296,122 @@ test('session exposes an opaque profile context and rejects stale context versio
     const fresh=await api.call('/environment','POST',{environment:'demo'},{...auth,'x-spot-context':session.body.contextVersion});
     assert.equal(fresh.status,200);
   }finally{await api.close();}
+});
+
+test('two profiles answer the same history and coin-stats query with their own data',async()=>{
+  const apis=[await localApi(),await localApi()];
+  try{
+    const botId='00000000-0000-4000-8000-000000000001';
+    const nets=['10','20'];
+    for(const [index,api] of apis.entries()){
+      api.store.save({...completedBot(botId,nets[index]!),environment:'demo'});
+    }
+    const results=[];
+    for(const api of apis){
+      const session=await api.call('/session');
+      const auth={cookie:session.cookie!,'x-csrf-token':session.body.csrf};
+      const history=await api.call('/history?environment=demo&result=completed','GET',undefined,auth);
+      const stats=await api.call('/coin-stats?environment=demo&symbol=BTCUSDT&from=2026-12-10&to=2026-12-10','GET',undefined,auth);
+      const symbols=await api.call('/coin-symbols?environment=demo','GET',undefined,auth);
+      const daily=await api.call('/daily-pnl/robots?environment=demo&day=2026-12-10','GET',undefined,auth);
+      results.push({history,stats,symbols,daily});
+    }
+    for(const [index,result] of results.entries()){
+      assert.equal(result.history.status,200);
+      assert.equal(result.history.body.overview.total.net,Number(nets[index]));
+      assert.equal(result.stats.status,200);
+      assert.equal(result.stats.body.count,1);
+      assert.equal(result.stats.body.summary.net,Number(nets[index]));
+      assert.deepEqual(result.symbols.body,['BTCUSDT']);
+      assert.equal(result.daily.body.robot.net,Number(nets[index]));
+    }
+    assert.equal(results[0]!.history.body.groups[0].bots[0].realizedPnl,'10');
+    assert.equal(results[1]!.history.body.groups[0].bots[0].realizedPnl,'20');
+  }finally{
+    for(const api of apis)await api.close();
+  }
+});
+
+test('M45 same bot id in two profiles: rotation during read discards the late answer and the web boundary cannot open the operational directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spot-m45-profile-read-'));
+  const botId = '00000000-0000-4000-8000-000000000001';
+  const bot = (price: string): Bot => ({
+    id: botId, environment: 'demo',
+    config: { ...config, stopProtection: {} as Bot['config']['stopProtection'] },
+    status: 'MONITORING_ONLY', capitalReserved: '50', entryClientId: 'buy', exitClientId: 'sell',
+    entrySubmitted: true, exitSubmitted: true, tradingDisabled: true, manualPosition: true,
+    buyCost: '100', sellableQty: '1', averageBuyPrice: '100', price,
+    createdAt: '2026-12-27T11:00:00.000Z', updatedAt: '2026-12-27T11:00:00.000Z',
+  } as Bot);
+  const positionView = (b: Bot) => ({
+    id: b.id, environment: 'demo', config: { symbol: 'BTCUSDT' }, status: b.status,
+    createdAt: b.createdAt, updatedAt: b.updatedAt, price: b.price, buyCost: b.buyCost,
+  });
+  // Fake transports per profile: each echoes only its own installation's bot,
+  // and profile A's next answer can be held until after a credential rotation.
+  let releaseLate: (() => void) | undefined;
+  let latePrice = '999';
+  const fakeTransport = (profileName: string, price: () => string) => async (raw: string) => {
+    const envelope = JSON.parse(raw) as { id: string; command: { correlationId: string; scope: EngineScope; actor: { userId: string } } };
+    if (profileName === 'profile-a' && releaseLate) await new Promise<void>(resolveGate => { releaseLate = resolveGate; });
+    return JSON.stringify({
+      id: envelope.id, ok: true,
+      result: {
+        correlationId: envelope.command.correlationId, purpose: ENGINE_READ_PURPOSE.positions,
+        scope: envelope.command.scope, actorUserId: envelope.command.actor.userId,
+        generatedAt: '2026-12-27T12:00:00.000Z',
+        positions: [positionView(bot(price()))], nextCursor: null, total: 1,
+      },
+    });
+  };
+  const scopeFor = (profileId: string, credentialVersion: number): EngineScope =>
+    ({ profileId, environment: 'demo', accountId: `account-${profileId}`, credentialVersion });
+  try {
+    const boundary = new WebProcessBoundary({ dataDirectory: join(root, 'profile-a'), staticDirectory: join(root, 'dist') });
+    assert.throws(() => boundary.assertCanOpen(join(root, 'profile-a', 'spot.sqlite'), 'read'), /no puede abrir/);
+    assert.throws(() => boundary.assertCanOpen(join(root, 'profile-a', 'master-keys.json'), 'read'), /no puede abrir/);
+    assert.doesNotThrow(() => boundary.assertCanOpen(join(root, 'dist', 'index.html'), 'read'));
+
+    let currentA = scopeFor('profile-a', 3);
+    const readerA = new CachedEngineReader(
+      new PrivateEngineClient({ secret: 'engine-secret-profile-a-0123456', transport: fakeTransport('profile-a', () => latePrice) }),
+      () => currentA,
+    );
+    const readerB = new CachedEngineReader(
+      new PrivateEngineClient({ secret: 'engine-secret-profile-b-0123456', transport: fakeTransport('profile-b', () => '202') }),
+      () => scopeFor('profile-b', 1),
+    );
+    const actor = { userId: 'owner', verified: true as const };
+    latePrice = '101';
+    const firstA = await readerA.readPositions({ actor });
+    assert.equal(firstA.data.positions[0].price, '101');
+    const readB = await readerB.readPositions({ actor });
+    assert.equal(readB.data.positions[0].price, '202', 'same bot id, own profile data');
+
+    // Rotate A's credential while its next read is in flight; the late answer
+    // (price 999, old version) must be discarded in favour of the cached one.
+    latePrice = '999';
+    const pendingGate = new Promise<void>(resolveGate => { releaseLate = resolveGate; });
+    void pendingGate;
+    const pending = readerA.readPositions({ actor });
+    currentA = scopeFor('profile-a', 4);
+    releaseLate!();
+    const rotated = await pending;
+    assert.equal(rotated.stale, true);
+    assert.equal(rotated.data.scope.credentialVersion, 3);
+    assert.equal(rotated.data.positions[0].price, '101', 'late rotated answer discarded');
+    assert.equal(rotated.fetchedAt, firstA.fetchedAt);
+
+    // Channel disconnected afterwards: previous data with its time, no closure claim.
+    const readerDown = new CachedEngineReader(
+      new PrivateEngineClient({ secret: 'engine-secret-profile-b-0123456', transport: async () => { throw new Error('ipc closed'); } }),
+      () => scopeFor('profile-b', 1),
+    );
+    await assert.rejects(() => readerDown.readPositions({ actor }), /Motor no disponible/);
+    const stillB = await readerB.readPositions({ actor });
+    assert.equal(stillB.stale, false, 'profile B keeps answering fresh after A rotated and a channel died');
+    assert.equal(stillB.data.positions[0].price, '202');
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });

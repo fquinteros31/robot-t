@@ -44,7 +44,7 @@ test('history pages split days without reducing their totals and clamp after del
   assert.equal(historyPage(days,3,2).page,2);
   assert.equal(historyPage(new Map(),1,25).groups.length,0);
 });
-import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, readDailyRobotPnl } from '../server/history';
+import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, historyEntryWeight, readDailyRobotPnl } from '../server/history';
 import { cancelledHistory, isHistoryRun, isRepeatAttemptRestart } from '../shared/history';
 import { isActiveRun } from '../shared/execution-state';
 import { botAlerts } from '../shared/bot-alerts';
@@ -164,4 +164,78 @@ test('active-price updates leave history alone and a terminal change is reported
     assert.equal(store.historyCount(store.historyRevision()),0);
     assert.deepEqual(store.terminalChanges(revision),[]);
   }finally{store.close();}
+});
+
+test('M36b history weight budget evicts least-recent filters, keeps reproducible cursors and avoids a second global recount',()=>{
+  const store=new Store(':memory:');
+  try{
+    const seeded=new Map<string,string[]>();
+    for(const symbol of ['BTCUSDT','ETHUSDT','SOLUSDT']){
+      const ids:string[]=[];
+      for(let i=0;i<4;i++){
+        const run=bot({status:'COMPLETED',realizedPnl:String(i+1),finishedAt:new Date(1700000000000+i*60_000).toISOString()});
+        run.config.symbol=symbol;
+        ids.push(run.id);
+        store.save(run);
+      }
+      seeded.set(symbol,ids);
+    }
+    let filteredReads=0,countsReads=0;
+    const originalFiltered=store.historyFilteredRows.bind(store);
+    const originalCounts=store.historyCounts.bind(store);
+    (store as {historyFilteredRows:unknown}).historyFilteredRows=(...args:unknown[])=>{filteredReads++;return (originalFiltered as (...a:unknown[])=>unknown)(...args);};
+    (store as {historyCounts:unknown}).historyCounts=(...args:unknown[])=>{countsReads++;return (originalCounts as (...a:unknown[])=>unknown)(...args);};
+    // Four rows per filter weigh 26 slots (rows+offsets+5 series points+one group x8+one
+    // day+ranking x4); a budget of 60 retains two filters, so inserting a third must
+    // evict the least recently used.
+    const read=createHistoryReader(store,undefined,{maxEntries:10,maxWeight:60});
+    const filterB={environment:'real',result:'completed',symbol:'BTC'} as const;
+    const filterE={environment:'real',result:'completed',symbol:'ETH'} as const;
+    const filterS={environment:'real',result:'completed',symbol:'SOL'} as const;
+    const bFirst=read(filterB,2);
+    assert.equal(bFirst.count,4);
+    assert.deepEqual(bFirst.groups[0].bots.map(run=>run.id),[seeded.get('BTCUSDT')![3],seeded.get('BTCUSDT')![2]]);
+    const eFirst=read(filterE,2);
+    assert.equal(eFirst.count,4);
+    read(filterB,2); // touch B, making E the least recently used
+    assert.equal(filteredReads,2,'cached filters do not re-read rows');
+    read(filterS,2); // exceeds the total weight budget and evicts E
+    assert.equal(filteredReads,3);
+    const countsAfterFill=countsReads;
+    const bSecond=read(filterB,2,bFirst.next,bFirst.revision);
+    assert.equal(bSecond.cursorReset,undefined,'a retained cursor keeps its page');
+    assert.equal(bSecond.overview,undefined,'the same revision does not resend the overview/counts');
+    assert.equal(filteredReads,3,'the touched filter survived eviction');
+    const eSecond=read(filterE,2,eFirst.next,eFirst.revision);
+    assert.equal(filteredReads,4,'the least-recently-used filter was recomputed after eviction');
+    assert.equal(countsReads,countsAfterFill,'recompute after eviction reuses the counts memo for the same revision/scope instead of a second global recount');
+    assert.equal(eSecond.cursorReset,undefined,'eviction alone does not invalidate a reproducible cursor');
+    assert.equal(eSecond.count,4);
+    assert.equal(eSecond.overview,undefined,'counts are not resent for the same revision after eviction');
+    assert.deepEqual(eSecond.groups[0].bots.map(run=>run.id),[seeded.get('ETHUSDT')![1],seeded.get('ETHUSDT')![0]]);
+    // An entry that alone exceeds the budget is served but never retained; the counts
+    // memo (keyed by revision/visibility) still spares the global recount.
+    const tiny=createHistoryReader(store,undefined,{maxEntries:10,maxWeight:5});
+    const beforeTinyFiltered=filteredReads,beforeTinyCounts=countsReads;
+    const one=tiny(filterB,2);
+    assert.equal(one.count,4);
+    const two=tiny(filterB,2,one.next,one.revision);
+    assert.equal(two.cursorReset,undefined);
+    assert.deepEqual(two.groups[0].bots.map(run=>run.id),[seeded.get('BTCUSDT')![1],seeded.get('BTCUSDT')![0]]);
+    assert.equal(filteredReads,beforeTinyFiltered+2,'an oversize entry is not retained between pages');
+    assert.equal(countsReads,beforeTinyCounts+1,'the oversize recompute does not recount globally a second time');
+    // A revision change invalidates both the entry and the counts memo.
+    store.deleteHistory(seeded.get('BTCUSDT')![0]);
+    const afterDelete=read(filterB,2);
+    assert.equal(afterDelete.count,3);
+    assert.equal(afterDelete.overview?.total.net,9);
+  }finally{store.close();}
+});
+
+test('M36b history entry weight counts rows, offsets, groups, days and series together',()=>{
+  const overview={accounts:{real:0,testnet:0,demo:0},results:{completed:0,cancelled:0,missed:0,error:0,all:0},days:['2026-10-09','2026-10-08'],mixed:false,
+    total:realizedSummary([]),performance:{points:[{time:0,net:0,change:0},{time:1,net:1,change:1},{time:2,net:2,change:1}],ranking:[{symbol:'BTCUSDT',net:1,count:1,wins:1}],maxDrop:0,from:0,to:0},protectedCount:0};
+  const weight=historyEntryWeight({rows:[{id:'a',day:'2026-10-09'},{id:'b',day:'2026-10-09'},{id:'c',day:'2026-10-08'}],
+    offsets:new Map([['a',0],['b',1],['c',2]]),groups:new Map([['2026-10-09',{}],['2026-10-08',{}]]),overview});
+  assert.equal(weight,3+3+3+2*8+2+1*4,'rows + offsets + series points + group summaries + days + ranking');
 });

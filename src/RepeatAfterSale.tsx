@@ -10,9 +10,10 @@ export function RepeatAfterSale({position,presets,onEdit,onUpdated}:{position:Bo
   const target=selected||choices[0]?.id;
   async function save(cancel=false){
     const chosen=choices.find(preset=>preset.id===target);
-    if(!cancel&&(!chosen||!confirmExecution([chosen],false,true)))return;
+    if(!cancel&&!chosen)return;
     setBusy(true);setError('');
     try{
+      if(!cancel&&chosen&&!(await confirmExecution([chosen],false,true)))return;
       if(cancel&&waiting)await api(`/presets/${waiting.id}/after-sale/cancel`,{});
       else if(chosen){
         const confirmedVersion=chosen.environment==='real'?chosen.updatedAt:undefined;

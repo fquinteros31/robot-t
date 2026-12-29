@@ -1,6 +1,6 @@
 import Decimal from 'decimal.js';
 import type { Environment } from '../shared/types';
-import { coinPageSize,coinSource,matchesOrigin,type CoinMovement,type CoinOrigin,type CoinStats } from '../shared/coin-stats';
+import { addCoinDays,coinDaySeriesMaxDays,coinDaySpanDays,coinPageSize,coinSource,enumerateCoinDays,matchesOrigin,type CoinDay,type CoinMissingDayRange,type CoinMovement,type CoinOrigin,type CoinStats } from '../shared/coin-stats';
 import { chileLocal } from '../shared/schedule';
 import { realizedCost } from '../shared/history-stats';
 import { chileDayRange } from './history';
@@ -14,23 +14,30 @@ interface CoinQuery {environment:Environment;symbol:string;from:string;to:string
 // attribution revision and the manual ledger revision (fills, managed marks, releases).
 // Page is not part of the identity, so consecutive pages reuse one aggregate with no extra
 // FIFO passes. Coverage and protection activity are time-sensitive and always read fresh.
-// The cache is bounded by entries and total movements, with LRU eviction.
-interface CoinAggregate {rows:CoinMovement[];days:CoinStats['days'];sources:CoinStats['sources'];summary:CoinStats['summary']}
+// The cache is bounded by entries and total weight, with LRU eviction. M36b: weight is
+// movements plus the daily series points (measured ~145 retained bytes per movement at
+// 20k/100k synthetic scale, series a small share), so a single aggregate that alone
+// exceeds the entry budget is served but never retained.
+interface CoinAggregate {rows:CoinMovement[];days:CoinStats['days'];missingDayRanges?:CoinMissingDayRange[];sources:CoinStats['sources'];summary:CoinStats['summary']}
 const COIN_CACHE_MAX_ENTRIES=8;
-const COIN_CACHE_MAX_ROWS=250_000;
-const COIN_CACHE_MAX_ENTRY_ROWS=100_000;
+const COIN_CACHE_MAX_WEIGHT=250_000;
+const COIN_CACHE_MAX_ENTRY_WEIGHT=100_000;
+export interface CoinCacheLimits{maxEntries?:number;maxWeight?:number;maxEntryWeight?:number}
+export function coinAggregateWeight(aggregate:{rows:readonly unknown[];days:readonly unknown[]}){
+  return aggregate.rows.length+aggregate.days.length;
+}
 const coinCacheByStore=new WeakMap<Store,Map<string,CoinAggregate>>();
 const coinCacheCounters={hits:0,misses:0};
 export function coinStatsCacheStats(store?:Store){
   const cache=store?coinCacheByStore.get(store):undefined;
-  let rows=0;
-  if(cache)for(const aggregate of cache.values())rows+=aggregate.rows.length;
-  return {entries:cache?.size??0,rows,hits:coinCacheCounters.hits,misses:coinCacheCounters.misses};
+  let rows=0,weight=0;
+  if(cache)for(const aggregate of cache.values()){rows+=aggregate.rows.length;weight+=coinAggregateWeight(aggregate);}
+  return {entries:cache?.size??0,rows,weight,hits:coinCacheCounters.hits,misses:coinCacheCounters.misses};
 }
 export function resetCoinStatsCacheStats(){coinCacheCounters.hits=0;coinCacheCounters.misses=0;}
 
 function computeCoinAggregate(store:Store,query:CoinQuery,capture:{scope:string;capturing:boolean;segment?:string}|undefined,profileId:string|undefined,start:string,until:string):CoinAggregate{
-  const {environment,symbol,from,origin}=query;
+  const {environment,symbol,from,to,origin}=query;
   const rows:CoinMovement[]=[];
   for(const bot of store.coinHistory(environment,symbol,start,until,profileId)){
     const source=coinSource(bot),kind=bot.status;
@@ -78,15 +85,45 @@ function computeCoinAggregate(store:Store,query:CoinQuery,capture:{scope:string;
     days.set(day,daily);
   }
   let balance=new Decimal(0),peak=balance,maxDrop=balance;
-  const series=Array.from(days,([day,{net,count}])=>{
-    balance=balance.add(net);
+  // Enumerate every calendar day of the requested range (edges included) so a
+  // day without counted closings is explicit instead of looking like a valid
+  // zero. Its net is 0 and accumulated carries the balance, but hasClosings
+  // is false and totals/maxDrop only move on days with closings. Ranges over
+  // the enumeration cap keep active days only and report missing stretches.
+  const activeDays=[...days.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0);
+  const spanDays=coinDaySpanDays(from,to);
+  const enumerated=spanDays>0&&spanDays<=coinDaySeriesMaxDays?enumerateCoinDays(from,to):[];
+  const allDays=[...new Set([...enumerated,...activeDays.map(([day])=>day)])].sort();
+  const series:CoinDay[]=[];
+  for(const day of allDays){
+    const active=days.get(day);
+    if(!active){
+      series.push({day,net:0,accumulated:balance.toNumber(),count:0,hasClosings:false});
+      continue;
+    }
+    balance=balance.add(active.net);
     peak=Decimal.max(peak,balance);
     maxDrop=Decimal.max(maxDrop,peak.sub(balance));
-    return {day,net:net.toNumber(),accumulated:balance.toNumber(),count};
-  });
+    series.push({day,net:active.net.toNumber(),accumulated:balance.toNumber(),count:active.count,hasClosings:true});
+  }
+  let missingDayRanges:CoinMissingDayRange[]|undefined;
+  if(spanDays>coinDaySeriesMaxDays){
+    missingDayRanges=[];
+    const pushRange=(rangeFrom:string,rangeTo:string)=>{
+      if(rangeFrom<=rangeTo)missingDayRanges!.push({from:rangeFrom,to:rangeTo,days:coinDaySpanDays(rangeFrom,rangeTo)});
+    };
+    let cursor=from;
+    for(const [day] of activeDays){
+      if(day<from)continue;
+      if(day>to)break;
+      if(cursor<day)pushRange(cursor,addCoinDays(day,-1));
+      cursor=addCoinDays(day,1);
+    }
+    if(cursor<=to)pushRange(cursor,to);
+  }
   const sourceResult=({net,count}:ReturnType<typeof bucket>)=>({net:net.toNumber(),count});
   return {
-    rows,days:series,
+    rows,days:series,missingDayRanges,
     sources:{robot:sourceResult(sources.robot),manual:sourceResult(sources.manual),
       observed:sourceResult(sources.observed),tiers:sourceResult(sources.tiers)},
     summary:{net:balance.toNumber(),cost:cost.toNumber(),percent:!missingCost&&cost.gt(0)?balance.div(cost).mul(100).toNumber():undefined,
@@ -95,7 +132,10 @@ function computeCoinAggregate(store:Store,query:CoinQuery,capture:{scope:string;
   };
 }
 
-function readCoinStatsAttempt(store:Store,query:CoinQuery,capture:{scope:string;capturing:boolean;segment?:string}|undefined,profileId:string|undefined,attempt:number):CoinStats{
+function readCoinStatsAttempt(store:Store,query:CoinQuery,capture:{scope:string;capturing:boolean;segment?:string}|undefined,profileId:string|undefined,attempt:number,limits?:CoinCacheLimits):CoinStats{
+  const maxEntries=limits?.maxEntries??COIN_CACHE_MAX_ENTRIES;
+  const maxWeight=limits?.maxWeight??COIN_CACHE_MAX_WEIGHT;
+  const maxEntryWeight=limits?.maxEntryWeight??COIN_CACHE_MAX_ENTRY_WEIGHT;
   const {environment,symbol,from,to,origin}=query;
   const [start,until]=chileDayRange(from,to);
   const identityStamp=store.identityStamp();
@@ -111,18 +151,18 @@ function readCoinStatsAttempt(store:Store,query:CoinQuery,capture:{scope:string;
     coinCacheCounters.misses++;
     aggregate=computeCoinAggregate(store,query,capture,profileId,start,until);
     if(store.identityStamp()!==identityStamp){
-      if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1);
+      if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1,limits);
       throw new Error('La identidad de la cuenta cambió durante la lectura');
     }
     computed=true;
-    if(aggregate.rows.length<=COIN_CACHE_MAX_ENTRY_ROWS){
+    if(coinAggregateWeight(aggregate)<=maxEntryWeight){
       perStore.set(cacheKey,aggregate);
-      let totalRows=0;
-      for(const entry of perStore.values())totalRows+=entry.rows.length;
-      while(perStore.size>COIN_CACHE_MAX_ENTRIES||totalRows>COIN_CACHE_MAX_ROWS){
+      let totalWeight=0;
+      for(const entry of perStore.values())totalWeight+=coinAggregateWeight(entry);
+      while(perStore.size>maxEntries||totalWeight>maxWeight){
         const oldest=perStore.keys().next().value;
         if(oldest===undefined)break;
-        totalRows-=perStore.get(oldest)!.rows.length;
+        totalWeight-=coinAggregateWeight(perStore.get(oldest)!);
         perStore.delete(oldest);
       }
     }
@@ -140,16 +180,16 @@ function readCoinStatsAttempt(store:Store,query:CoinQuery,capture:{scope:string;
     activity:store.protectionActivity.snapshot(profileId===undefined?undefined:[profileId]).entries.filter(entry=>entry.symbol===symbol&&entry.environment===environment
       &&entry.at>=Date.parse(start)&&entry.at<Date.parse(until)),
     count:rows.length,page,movements:[...rows].reverse().slice((page-1)*coinPageSize,page*coinPageSize),
-    days:aggregate.days,sources:aggregate.sources,
+    days:aggregate.days,missingDayRanges:aggregate.missingDayRanges,sources:aggregate.sources,
     summary:aggregate.summary,
   };
   if(computed&&store.identityStamp()!==identityStamp){
     perStore.delete(cacheKey);
-    if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1);
+    if(attempt<1)return readCoinStatsAttempt(store,query,capture,profileId,attempt+1,limits);
   }
   return result;
 }
 
-export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string;capturing:boolean;segment?:string},profileId?:string):CoinStats{
-  return readCoinStatsAttempt(store,query,capture,profileId,0);
+export function readCoinStats(store:Store,query:CoinQuery,capture?:{scope:string;capturing:boolean;segment?:string},profileId?:string,limits?:CoinCacheLimits):CoinStats{
+  return readCoinStatsAttempt(store,query,capture,profileId,0,limits);
 }

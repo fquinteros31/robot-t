@@ -316,6 +316,9 @@ test('credential replacement HTTP flow rejects the old shortcut, keeps the UID o
     const foreign=await post('/settings/binance/prepare',{environment:'real',intent:'replace',apiKey:'HttpForeignKey00001',apiSecret:'HttpSecret00000003'});
     assert.equal(foreign.status,409);
     assert.equal(foreign.body.code,'UID_MISMATCH');
+    // M28 case: a rejected substitution never deletes the previous connection.
+    assert.equal(api.store.get('credentials-real')!==undefined,true,'rejected replacement keeps the previous credentials');
+    assert.equal(personalAccountFor(api.store.db,'real')!.credentialVersion,1,'rejected replacement keeps the previous version');
 
     const prepared=await post('/settings/binance/prepare',{environment:'real',intent:'replace',apiKey:'HttpReplaceKey00001',apiSecret:'HttpSecret00000002'});
     assert.equal(prepared.status,200);

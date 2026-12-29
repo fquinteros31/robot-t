@@ -189,6 +189,19 @@ export class TelegramAlerts {
       error, delivery: scope ? this.store.telegramTrades.report(scope) : undefined };
   }
 
+  deliveryReport() {
+    const gateway = this.gateway();
+    const scope = gateway ? gateway.manualPnlScope ?? 'real' : undefined;
+    return scope ? this.store.telegramTrades.report(scope) : undefined;
+  }
+
+  private recordHealthOutcome(status: 'temporary-error' | 'uncertain', reason: string) {
+    try {
+      const scope = this.gateway()?.manualPnlScope ?? 'real';
+      this.store.telegramTrades.recordOutcome({ scope, kind: 'health', status, reason: reason.slice(0, 80), at: this.now(), data: {} });
+    } catch { /* health outcomes must never break the check loop */ }
+  }
+
   private persistDestination(destination: Destination, stepPercent: number) {
     const previous = this.saved();
     let old: Destination | undefined;
@@ -306,7 +319,7 @@ export class TelegramAlerts {
     const sameRevision = () => this.saved()?.revision === saved.revision;
     let ip: string;
     try { ({ ip } = await publicIp()); }
-    catch { return; }
+    catch { this.recordHealthOutcome('temporary-error', 'public-ip-unavailable'); return; }
     if (!sameRevision() || !isIPv4(ip)) return;
 
     let state = this.store.get<PublicIpState>(publicIpKey);
@@ -325,6 +338,7 @@ export class TelegramAlerts {
       state = { current: state.current, previous: state.previous };
     } catch (error) {
       const retryAfter = error instanceof TelegramDeliveryError ? error.retryAfterMs : 0;
+      this.recordHealthOutcome(error instanceof TelegramDeliveryError && error.uncertain ? 'uncertain' : 'temporary-error', error instanceof TelegramDeliveryError ? error.code : 'send-failed');
       state = { ...state, retryAt: this.now() + Math.max(5 * 60_000, retryAfter) };
     }
     if (sameRevision()) this.store.set(publicIpKey, state);
@@ -336,10 +350,15 @@ export class TelegramAlerts {
     const gateway=getGateway();
     if(!gateway)return;
     const current=()=>this.saved()?.revision===saved.revision&&getGateway()===gateway;
-    await checkBinance({
-      store:this.store,gateway,revision:saved.revision,current,publicIp,now:this.now,
-      send:text=>sendTelegram(this.request,this.destination(saved),text),
-    });
+    try {
+      await checkBinance({
+        store:this.store,gateway,revision:saved.revision,current,publicIp,now:this.now,
+        send:text=>sendTelegram(this.request,this.destination(saved),text),
+      });
+    } catch (error) {
+      this.recordHealthOutcome('temporary-error', error instanceof TelegramDeliveryError ? error.code : 'connection-check-failed');
+      throw error;
+    }
   }
 
   async tick() {

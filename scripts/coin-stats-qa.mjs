@@ -16,12 +16,14 @@ try{
   const base={config,status:'COMPLETED',environment:'testnet',capitalReserved:'50',entrySubmitted:true,exitSubmitted:true,tradingDisabled:true,createdAt:now,updatedAt:now,buyCost:'50',finishedAt:now};
   store.save({...base,id:randomUUID(),realizedPnl:'2'});
   store.save({...base,id:randomUUID(),manualPosition:true,realizedPnl:'-1'});
+  store.save({...base,id:randomUUID(),environment:'real',realizedPnl:'7'});
   const [todayStart]=chileDayRange(day,day);
   const gapStart=Date.parse(todayStart)+3_600_000;
   store.manualPnl.connect('qa-profile','seg-qa-1',gapStart);
   store.manualPnl.disconnect('qa-profile','seg-qa-1',gapStart+15*60_000);
   store.manualPnl.connect('qa-profile','seg-qa-2',gapStart+45*60_000);
   let coinStatsRequests=0,holdSolGate=null,releaseSolHistory=()=>{},solHistoryReached=false,solHistoryCompleted=false;
+  let failHistoryWithCursor=false,omitHistoryMarkers=false,historyGate=null,releaseHistory=()=>{},historyReached=false;
   const bot={...base,id:randomUUID(),status:'MONITORING_ONLY',finishedAt:undefined,manualPosition:true,
     config:{...config,stopProtection:{name:'Plan de prueba',tiers:[{rise:2},{rise:5}]}},
     stopProtection:{reached:0,applied:0,fallback:false},averageBuyPrice:'50',sellableQty:'1',price:'52',
@@ -30,6 +32,13 @@ try{
     {kind:'reached',at:Date.parse(now),data:{kind:'reached',tierIndex:0,peakPrice:'52',buyPrice:'50',observedVia:'live'}},
     {kind:'tier',at:Date.parse(now)+1000,data:{kind:'tier',tierIndex:0,orderId:77,stopPrice:'49',fallback:false,remainingQty:'0.5'}},
   ],'');
+  const botReal={...bot,id:randomUUID(),environment:'real'};
+  // M07/M08: 200 price events on day 1 push today's tier events to page 2,
+  // while today's chart marker must still come from markersByDay on page 1.
+  const bulkAt=Date.parse(day.slice(0,8)+'01T15:00:00.000Z');
+  store.protectionActivity.recordHistorical(bot,Array.from({length:200},(_,i)=>(
+    {kind:'price',at:bulkAt+i*1000,data:{kind:'price',level:String(i+1),direction:'up',price:'52'}}
+  )), '');
   browser=await launchQaBrowser();
   const page=await browser.newPage({viewport:{width:1440,height:950}});
   pageForFailure=page;
@@ -41,14 +50,18 @@ try{
     assert.equal(route.request().method(),'GET');
     let data=[];
     if(path==='/api/session')data={csrf:'fixture'};
-    if(path==='/api/settings')data={environment:'demo',availableModes:{demo:true,testnet:true},profiles:[]};
-    if(path==='/api/dashboard')data=baseDashboard({bots:[bot],historyVersion:`qa:${store.historyRevision()}`});
+    else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+    else if(path==='/api/daily-pnl/manual')data=null;
+    if(path==='/api/settings')data={environment:'demo',availableModes:{demo:true,testnet:true,real:true},profiles:[]};
+    if(path==='/api/dashboard')data=baseDashboard({bots:[bot,botReal],historyVersion:`qa:${store.historyRevision()}`});
     if(path==='/api/presets/state')data={presets:[]};
     if(path==='/api/activations'||path==='/api/activation-operations')data=[];
-    if(path==='/api/stop-protection/positions')data=[bot];
+    if(path==='/api/stop-protection/positions')data=q.get('view')==='versioned'?(q.get('since')==='qa-positions-v1'?{version:'qa-positions-v1'}:{version:'qa-positions-v1',positions:[bot,botReal]}):[bot,botReal];
     if(path==='/api/stop-protection/unprotected')data={rows:[],pending:false};
     if(path==='/api/stop-protection/activity')data={entries:[],stepPercent:2};
-    if(path==='/api/stop-protection/history')data=store.protectionActivity.history(undefined,{environment:q.get('environment'),symbol:q.get('symbol'),from:q.get('from')??undefined,to:q.get('to')??undefined,size:Number(q.get('size')??50)});
+    if(path==='/api/stop-protection/history'&&q.get('cursor')&&failHistoryWithCursor){failHistoryWithCursor=false;await route.fulfill({status:500,json:{error:'Historial no disponible en la prueba'}});return;}
+    if(path==='/api/stop-protection/history'&&historyGate&&q.get('symbol')==='BTCUSDT'){const gate=historyGate;historyGate=null;historyReached=true;await gate;}
+    if(path==='/api/stop-protection/history')data=store.protectionActivity.history(undefined,{environment:q.get('environment'),symbol:q.get('symbol'),from:q.get('from')??undefined,to:q.get('to')??undefined,cursor:q.get('cursor')??undefined,markers:!omitHistoryMarkers&&q.get('markers')==='1',size:Number(q.get('size')??50)});
     if(path==='/api/daily-pnl/robots')data=readDailyRobotPnl(store,q.get('environment'),q.get('day'));
     if(path==='/api/public-ip')data={ip:'203.0.113.1',checkedAt:Date.now()};
     if(path==='/api/coin-symbols')data=store.historySymbols(q.get('environment'));
@@ -57,12 +70,12 @@ try{
       if(q.get('symbol')==='SOLUSDT'&&holdSolGate){const gate=holdSolGate;holdSolGate=null;solHistoryReached=true;await gate;solHistoryCompleted=true;}
       data=readCoinStats(store,{...Object.fromEntries(q),page:Number(q.get('page'))},{scope:'qa-profile',capturing:true,segment:'seg-qa-2'});
     }
-    const knownPaths=['/api/session','/api/settings','/api/dashboard','/api/presets/state','/api/stop-protection/positions','/api/stop-protection/unprotected','/api/stop-protection/activity','/api/daily-pnl/robots','/api/public-ip','/api/coin-symbols','/api/coin-stats','/api/activations','/api/activation-operations','/api/stop-protection/history'];
+    const knownPaths=['/api/session','/api/settings','/api/dashboard','/api/presets/state','/api/stop-protection/positions','/api/stop-protection/unprotected','/api/stop-protection/activity','/api/daily-pnl/robots','/api/public-ip','/api/coin-symbols','/api/coin-stats','/api/activations','/api/activation-operations','/api/stop-protection/history','/api/emergency','/api/stop-protection/activity','/api/stop-protection/positions','/api/stop-protection/unprotected','/api/stop-protection/history','/api/activation-operations','/api/daily-pnl/manual','/api/daily-pnl/robots','/api/public-ip'];
     if(!knownPaths.includes(path)){unmocked.push(`${route.request().method()} ${path}`);try{await route.fulfill({status:404,json:{code:'QA_UNMOCKED_API',error:`Unmocked API route ${path}`}});}catch{/* Aborted late responses are discarded by the page. */}return;}
     try{await route.fulfill({json:data});}catch{/* Aborted late responses are discarded by the page. */}
   });
   await page.goto(server.url,{waitUntil:'domcontentloaded'});
-  await page.getByRole('button',{name:'Ver estadísticas de SOLUSDT'}).first().click();
+  await page.locator('tr').filter({hasText:'Binance Testnet'}).getByRole('button',{name:'Ver estadísticas de SOLUSDT'}).click();
   const panel=page.locator('.coin-page'),net=panel.locator('.coin-metrics strong').first();
   await expect(panel.getByLabel('Desde',{exact:true})).toHaveValue(day.slice(0,8)+'01');
   await expect(panel.getByLabel('Hasta',{exact:true})).toHaveValue(day);
@@ -76,9 +89,71 @@ try{
   await expect(panel.getByRole('heading',{name:/Historial de tramos/})).toBeVisible();
   await expect(panel.locator('.coin-history-marker')).toHaveCount(1);
   const chronology=panel.getByRole('region',{name:'Cronología de tramos'});
-  await expect(chronology).toContainText('Tramo alcanzado (observado)');
+  await expect(chronology).toContainText('Nivel ↑ 1%');
   await chronology.focus();
   assert.equal(await chronology.evaluate(el=>document.activeElement===el),true,'history chronology must be keyboard focusable');
+  // M07/M08: 202 events paginate 200+2; today's marker is present on page 1 via markersByDay.
+  await expect(chronology.locator('li')).toHaveCount(200);
+  await expect(panel.getByText(/Eventos 1–200 de 202/)).toBeVisible();
+  await expect(panel.locator('.coin-history-marker')).toHaveCount(1,'today marker comes from markersByDay while page 1 only shows price events');
+  await panel.getByRole('button',{name:'Siguientes',exact:true}).click();
+  await expect(chronology.locator('li')).toHaveCount(2);
+  await expect(panel.getByText(/Eventos 201–202 de 202/)).toBeVisible();
+  await expect(chronology).toContainText('Tramo aplicado 1');
+  await expect(chronology).toContainText('Tramo alcanzado (observado)');
+  await panel.getByRole('button',{name:'Anteriores',exact:true}).click();
+  await expect(chronology.locator('li')).toHaveCount(200);
+  // M04: free entry respects the internal selector; explicit links remount with their environment.
+  await panel.getByLabel('Entorno del análisis').selectOption('real');
+  await expect(panel.getByLabel('Entorno del análisis')).toHaveValue('real');
+  await expect(net).toHaveText('+7,00');
+  await expect(page.getByLabel('Cuenta mostrada')).toHaveValue('demo');
+  await panel.getByLabel('Entorno del análisis').selectOption('testnet');
+  await expect(net).toHaveText('+1,00');
+  await page.getByRole('button',{name:'Asegurar tramos',exact:true}).click();
+  await page.locator('tr').filter({hasText:'Binance Real'}).getByRole('button',{name:'Ver estadísticas de SOLUSDT'}).click();
+  await expect(panel.getByLabel('Entorno del análisis')).toHaveValue('real','SOL Real link must open exactly Real');
+  await expect(net).toHaveText('+7,00');
+  await expect(page.getByLabel('Cuenta mostrada')).toHaveValue('demo');
+  await page.getByRole('button',{name:'Asegurar tramos',exact:true}).click();
+  await page.locator('tr').filter({hasText:'Binance Testnet'}).getByRole('button',{name:'Ver estadísticas de SOLUSDT'}).click();
+  await expect(panel.getByLabel('Entorno del análisis')).toHaveValue('testnet','SOL Testnet link must remount back to Testnet');
+  await expect(net).toHaveText('+1,00');
+  // M07: a failed second page keeps page 1 and retries; new events while paging
+  // offer a restart from the beginning instead of jumping pages.
+  failHistoryWithCursor=true;
+  await panel.getByRole('button',{name:'Siguientes',exact:true}).click();
+  await expect(panel.getByText(/Historial no disponible en la prueba/)).toBeVisible();
+  await expect(panel.getByRole('button',{name:'Reintentar historial de tramos',exact:true})).toBeVisible();
+  await expect(chronology.locator('li')).toHaveCount(200);
+  await panel.getByRole('button',{name:'Reintentar historial de tramos',exact:true}).click();
+  await expect(chronology.locator('li')).toHaveCount(2);
+  await expect(panel.getByText(/Eventos 201–202 de 202/)).toBeVisible();
+  store.protectionActivity.recordHistorical(bot,[{kind:'tier',at:Date.now()+5000,data:{kind:'tier',tierIndex:1,orderId:78,stopPrice:'50',fallback:false,remainingQty:'0.5'}}],'');
+  await panel.getByRole('button',{name:'Actualizar',exact:true}).click();
+  await expect(panel.getByText(/Hay cambios más recientes mientras recorres el historial/)).toBeVisible();
+  await panel.getByRole('button',{name:'Actualizar desde el inicio',exact:true}).click();
+  await expect(chronology.locator('li')).toHaveCount(200);
+  await expect(panel.getByText(/Eventos 1–200 de 203/)).toBeVisible();
+  // M08: an older server without the aggregate warns instead of inventing markers.
+  omitHistoryMarkers=true;
+  await panel.getByRole('button',{name:'Actualizar',exact:true}).click();
+  await expect(panel.getByText(/Marcadores parciales/)).toBeVisible();
+  omitHistoryMarkers=false;
+  await panel.getByRole('button',{name:'Actualizar',exact:true}).click();
+  await expect(panel.getByText(/Marcadores parciales/)).toHaveCount(0);
+  // M07: changing symbol discards the in-flight history of the previous one.
+  historyGate=new Promise(resolve=>{releaseHistory=resolve;});
+  await panel.getByLabel('Moneda',{exact:true}).fill('BTCUSDT');
+  await panel.getByRole('button',{name:'Buscar'}).click();
+  await expect.poll(()=>historyReached,{timeout:5000}).toBe(true);
+  await panel.getByLabel('Moneda',{exact:true}).fill('SOLUSDT');
+  await panel.getByRole('button',{name:'Buscar'}).click();
+  await expect(chronology.locator('li')).toHaveCount(200);
+  releaseHistory();
+  await page.waitForTimeout(600);
+  await expect(chronology.locator('li')).toHaveCount(200);
+  await expect(panel.getByText(/Eventos 1–200 de 203/)).toBeVisible();
   for(const width of [1440,768,360]){
     await page.setViewportSize({width,height:900});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'horizontal overflow at '+width);
@@ -105,10 +180,10 @@ try{
     store.save({...base,id,realizedPnl:'1'});
   }
   await panel.getByRole('button',{name:'Actualizar'}).click();
-  await expect(panel.locator('.coin-table tbody tr')).toHaveCount(25);
+  await expect(panel.locator('.coin-movements .coin-table tbody tr')).toHaveCount(25);
   await expect(net).toHaveText('+25,00');
   await panel.getByRole('button',{name:'Siguiente',exact:true}).click();
-  await expect(panel.locator('.coin-table tbody tr')).toHaveCount(1);
+  await expect(panel.locator('.coin-movements .coin-table tbody tr')).toHaveCount(1);
   await expect(net).toHaveText('+25,00','totals stay the same on every page');
   store.deleteHistory(seededIds[0]);
   store.deleteHistory(seededIds[1]);
@@ -116,7 +191,7 @@ try{
   await panel.getByRole('button',{name:'Actualizar'}).click();
   await expect(panel.getByRole('heading',{name:'Movimientos (24)'})).toBeVisible();
   assert.equal(await panel.getByRole('button',{name:'Anterior',exact:true}).count(),0,'with one synced page there is no previous page to navigate to');
-  await expect(panel.locator('.coin-table tbody tr')).toHaveCount(24);
+  await expect(panel.locator('.coin-movements .coin-table tbody tr')).toHaveCount(24);
   await expect(net).toHaveText('+23,00');
   await expect.poll(()=>coinStatsRequests,{timeout:5000}).toBeGreaterThan(requestsBeforeSync);
   await page.waitForTimeout(800);
@@ -135,7 +210,7 @@ try{
   store.save({...base,id:randomUUID(),realizedPnl:'5',finishedAt:`${firstDay}T15:00:00.000Z`});
   store.save({...base,id:randomUUID(),realizedPnl:'-5',finishedAt:`${secondDay}T15:00:00.000Z`});
   await panel.getByRole('button',{name:'Actualizar'}).click();
-  const slider=panel.getByRole('slider',{name:'Día con resultados'});
+  const slider=panel.getByRole('slider',{name:'Día del gráfico'});
   await expect(slider).toBeVisible();
   await slider.focus();
   await page.keyboard.press('Home');
@@ -233,7 +308,7 @@ try{
   await expect(panel.locator('.coin-metrics strong').nth(3)).toHaveText('+1,88');
   await slider.press('Home');
   await expect(panel.getByRole('img',{name:/Resultado acumulado.*01\/11\/2026, -4,8/})).toBeVisible();
-  await panel.getByRole('button',{name:'Día con resultados siguiente'}).click();
+  await panel.getByRole('button',{name:'Día siguiente'}).click();
   await expect(panel.getByRole('img',{name:/Resultado acumulado.*02\/11\/2026, -2,2/})).toBeVisible();
   await expect(panel.getByRole('img',{name:/Resultado diario.*02\/11\/2026, \+2,6/})).toBeVisible();
   await slider.press('End');
@@ -262,6 +337,58 @@ try{
   await dailyPlot.hover({position:{x:62,y:42}});
   await expect(panel.locator('.coin-tooltip')).toContainText('01/11/2026');
   await expect(panel.locator('.coin-scrub output')).toContainText('01/11/2026');
+
+  // M24: days without closings inside the range (and at both edges) are marked
+  // in both charts and in «Ver valores por día», are selectable, and stay
+  // distinct from a valid zero day. 31/10 and 05/11 are edges, 02/11 is the
+  // internal gap, 03/11 is a closing day whose net is a valid 0.
+  const gapConfig={...config,symbol:'GAPUSDT'};
+  for(const [finishedAt,realizedPnl] of [
+    ['2026-11-01T15:00:00.000Z','5'],
+    ['2026-11-03T15:00:00.000Z','0'],
+    ['2026-11-04T15:00:00.000Z','-2'],
+  ])store.save({...base,id:randomUUID(),config:gapConfig,finishedAt,realizedPnl});
+  // At this desktop width the filter controls are shown directly.
+  await panel.getByLabel('Moneda',{exact:true}).fill('GAPUSDT');
+  await panel.getByRole('button',{name:'Buscar'}).click();
+  await panel.getByLabel('Desde',{exact:true}).fill('2026-10-31');
+  await panel.getByLabel('Hasta',{exact:true}).fill('2026-11-05');
+  await expect(net).toHaveText('+3,00');
+  await expect(panel.locator('.coin-chart-note')).toContainText('3 días con cierres');
+  await expect(panel.locator('.coin-chart-note')).toContainText('3 días sin cierres');
+  await expect(panel.locator('.coin-charts figure').last().locator('rect')).toHaveCount(3,'only days with closings draw a daily bar');
+  await expect(panel.locator('.coin-no-closing-marker')).toHaveCount(6,'one hollow diamond per unclosed day in each chart');
+  for(const missingDay of ['2026-10-31','2026-11-02','2026-11-05']){
+    await expect(panel.locator('.coin-no-closing-marker[data-day="'+missingDay+'"]')).toHaveCount(2);
+  }
+  await expect(panel.locator('.coin-scrub output')).toContainText('04/11/2026','cursor defaults to the last day with closings, not the trailing unclosed edge');
+  const gapSlider=panel.getByRole('slider',{name:'Día del gráfico'});
+  await expect(gapSlider).toBeVisible();
+  await gapSlider.evaluate(element=>{
+    const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')?.set;
+    setter?.call(element,'2');
+    element.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  await expect(panel.locator('.coin-scrub output')).toContainText('02/11/2026');
+  await expect(panel.locator('.coin-scrub')).toContainText('Sin cierres');
+  await expect(gapSlider).toHaveAttribute('aria-valuetext',/sin cierres/);
+  await expect(panel.getByRole('img',{name:/sin cierres/})).toHaveCount(2);
+  await expect(panel.locator('.coin-charts figure').first().locator('figcaption')).toContainText('Sin cierres');
+  await expect(panel.locator('.coin-no-closing-marker.is-selected')).toHaveCount(2);
+  await panel.locator('.coin-day-table summary').click();
+  const missingRow=panel.locator('.coin-day-table tbody tr[data-day="2026-11-02"]');
+  await expect(missingRow).toContainText('— Sin cierres');
+  await expect(missingRow).toHaveAttribute('aria-current','date','selected unclosed day is linked from chart to table');
+  const zeroRow=panel.locator('.coin-day-table tbody tr[data-day="2026-11-03"]');
+  await expect(zeroRow).not.toContainText('Sin cierres');
+  await expect(zeroRow.locator('td').nth(3)).toHaveText('1','valid zero day keeps its closing count');
+  await panel.locator('.coin-day-table tbody tr[data-day="2026-11-04"]').click();
+  await expect(panel.locator('.coin-scrub output')).toContainText('04/11/2026');
+  await expect(panel.locator('.coin-no-closing-marker.is-selected')).toHaveCount(0);
+  await missingRow.click();
+  await expect(panel.locator('.coin-scrub output')).toContainText('02/11/2026');
+  await expect(missingRow).toHaveAttribute('aria-current','date');
+  await expect(panel.locator('.coin-no-closing-marker.is-selected')).toHaveCount(2);
   assert.deepEqual(errors,[]);
   assert.deepEqual(rejected,[],'external requests must be rejected');
   assert.deepEqual(unmocked,[],'unmocked API routes must fail explicitly');

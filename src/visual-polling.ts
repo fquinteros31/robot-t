@@ -13,14 +13,20 @@ export interface VisualPollingOptions {
   run: () => Promise<boolean>;
   keepWhenHidden?: boolean;
   initialDelayMs?: number;
+  /** Intervalo vigente evaluado al programar cada ronda (p. ej. respaldo en curso). */
+  getIntervalMs?: () => number;
+  /** Si devuelve true tras una ronda, la sonda se detiene sin reprogramar. */
+  stopWhen?: () => boolean;
 }
 
-export function startVisualPolling({ intervalMs, run, keepWhenHidden = false, initialDelayMs }: VisualPollingOptions): () => void {
+export function startVisualPolling({ intervalMs, run, keepWhenHidden = false, initialDelayMs, getIntervalMs, stopWhen }: VisualPollingOptions): () => void {
   let stopped = false;
   let running = false;
   let failures = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const baseDelay = () => getIntervalMs?.() ?? intervalMs;
   const clear = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+  const halt = () => { stopped = true; clear(); };
   const schedule = (delay: number) => {
     if (stopped) return;
     clear();
@@ -28,7 +34,8 @@ export function startVisualPolling({ intervalMs, run, keepWhenHidden = false, in
   };
   const tick = async () => {
     if (stopped || running) return;
-    if (document.hidden && !keepWhenHidden) { schedule(intervalMs); return; }
+    if (stopWhen?.()) { halt(); return; }
+    if (document.hidden && !keepWhenHidden) { schedule(baseDelay()); return; }
     running = true;
     try {
       failures = await run() ? 0 : Math.min(failures + 1, 10);
@@ -37,7 +44,8 @@ export function startVisualPolling({ intervalMs, run, keepWhenHidden = false, in
     } finally {
       running = false;
     }
-    schedule(visualPollDelay(intervalMs, failures));
+    if (stopWhen?.()) { halt(); return; }
+    schedule(visualPollDelay(baseDelay(), failures));
   };
   const onVisibility = () => {
     if (stopped || document.hidden) return;

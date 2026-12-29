@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loginThrottle, parseLiveApproval } from '../server/vps';
+import { loginThrottle, markVpsLivePolicyPending, parseLiveApproval } from '../server/vps';
 import { Store } from '../server/store';
 import { applyInstallationLimits, readTradingPolicy, updateTradingPolicy } from '../server/trading-policy';
-import { entryPauseState, setEntryPause } from '../server/entry-pause';
+import { entriesPaused, entryPauseState, policyConfirmationState, resumeEntries, setEntryPause } from '../server/entry-pause';
 import { ProductionStartupGate } from '../server/production-config';
 import { BacktestWorkQueue } from '../server/backtest-work';
 
@@ -40,6 +40,34 @@ test('a successful startup check preserves a manual pause',async()=>{
       evaluate:()=>({ok:true,checks:[],failures:0,checkedAt:new Date().toISOString(),lockedUntilReady:true})});
     await gate.start();
     assert.deepEqual(entryPauseState(store),pause);
+  }finally{store.close();}
+});
+
+test('policy confirmation pending is independent from manual pause and installation block',async()=>{
+  const store=new Store(':memory:');
+  try{
+    // Perfil nuevo: la política aprobada aún no está confirmada en este perfil.
+    assert.equal(markVpsLivePolicyPending(store,'v1'),true);
+    assert.equal(markVpsLivePolicyPending(store,'v1'),false,'misma versión no vuelve a abrir la confirmación');
+    assert.equal(policyConfirmationState(store)?.pending,true);
+    assert.equal(entriesPaused(store),true);
+    assert.equal(entryPauseState(store).paused,false,'la política pendiente no es una pausa manual');
+
+    // Un chequeo de instalación correcto no confirma la política.
+    let resumeCalls=0;
+    const gate=new ProductionStartupGate({store,runtime:{resumeAdmissions:()=>resumeCalls++},activationQueue:{resume:()=>resumeCalls++},
+      evaluate:()=>({ok:true,checks:[],failures:0,checkedAt:new Date().toISOString(),lockedUntilReady:true})});
+    await gate.start();
+    assert.equal(entriesPaused(store),true,'policy pending sobrevive al chequeo correcto');
+    assert.equal(resumeCalls,0);
+
+    // Reanudar confirma la política y levanta la pausa manual, pero el
+    // bloqueo de instalación (compuerta fallida) permanece.
+    setEntryPause(store,true,{by:'owner',reason:'Pausa del propietario'});
+    const after=resumeEntries(store,{by:'owner'});
+    assert.equal(after.admitted,true);
+    assert.equal(entryPauseState(store).paused,false);
+    assert.equal(policyConfirmationState(store)?.pending,false);
   }finally{store.close();}
 });
 

@@ -67,15 +67,21 @@ test('production example config has no secrets and readiness validates domain, T
   const fakeEnv = { SPOT_GOOGLE_CLIENT_ID: 'fake-client', SPOT_GOOGLE_CLIENT_SECRET: 'fake-secret', SPOT_VAULT_KEY_PROVIDER_TOKEN: 'fake-provider-token', SPOT_CONTROL_TOKEN: 'fake-control-token' };
   const evidence: ProductionInstallationEvidence = {
     env: fakeEnv,
-    tls: { hostname: config.publicOrigin ? new URL(config.publicOrigin).hostname : '', valid: true, protocol: 'https', notAfter: '2027-06-01T00:00:00Z', certificateReadable: true, privateKeyReadable: true },
+    provenance: { source: 'installation-verifier', checkedAt: new Date(now).toISOString(), maxAgeMs: 7 * 24 * 60 * 60_000, result: 'pass' },
+    tls: { hostname: config.publicOrigin ? new URL(config.publicOrigin).hostname : '', valid: true, protocol: 'https', notAfter: '2027-06-01T00:00:00Z', certificateReadable: true, terminatedByProxy: true, privateKeyAccessibleToWeb: false },
     keyProvider: { reference: config.keyProvider.reference, available: true, readWriteVerified: true },
-    permissions: { dataDirectoryOwnerOnly: true, logsDirectoryOwnerOnly: true, configFileOwnerOnly: true, dataDirectoryWritable: true, logsDirectoryWritable: true },
+    permissions: { dataDirectoryOwnerOnly: true, logsDirectoryOwnerOnly: true, configFileOwnerOnly: true, dataDirectoryWritable: true, logsDirectoryWritable: true, users: [{ user: 'robot-t', ownerOnly: true, writable: true }, { user: 'robot-t-engine', ownerOnly: true, writable: true }] },
+    isolation: { separateOperatingSystemUsers: true, separateDataDirectories: true, webCannotReadPrivateKey: true },
+    singleInstance: { lockHeld: true, verifiedAt: new Date(now).toISOString() },
+    backupRestore: { restorable: true, verifiedAt: new Date(now).toISOString(), profiles: 1 },
     policy: { maxOrderUsdt: 1000, maxExposureUsdt: 5000 },
     network: { listeningAddresses: ['127.0.0.1'], publicPortHttps: true, devServerPortsClosed: true, proxyLoopbackOnly: true },
   };
   const report = evaluateProductionReadiness({ config, evidence, now: () => now });
   assert.equal(report.ok, true);
-  assert.equal(report.checks.length, 8);
+  assert.equal(report.checks.length, 12);
+  assert.equal(report.evidenceSource, 'installation-verifier');
+  assert.ok(report.evidenceExpiresAt && Date.parse(report.evidenceExpiresAt) > now);
   assert.equal(report.lockedUntilReady, true);
   assert.equal(JSON.stringify(report).includes('fake-secret'), false);
   assert.equal(JSON.stringify(report).includes('fake-provider-token'), false);
@@ -89,6 +95,22 @@ test('production example config has no secrets and readiness validates domain, T
     ['limits', { policy: { maxOrderUsdt: 1000, maxExposureUsdt: 10000 } }],
     ['network', { network: { ...evidence.network!, listeningAddresses: ['0.0.0.0'] } }],
     ['network', { network: { ...evidence.network!, devServerPortsClosed: false } }],
+    ['tls', { tls: { ...evidence.tls!, privateKeyAccessibleToWeb: true } }],
+    ['tls', { tls: { ...evidence.tls!, terminatedByProxy: false } }],
+    ['permissions', { permissions: { ...evidence.permissions!, users: [] } }],
+    ['permissions', { permissions: { ...evidence.permissions!, users: [{ user: 'robot-t', ownerOnly: false, writable: true }] } }],
+    ['provenance', { provenance: { ...evidence.provenance!, source: 'web' } }],
+    ['provenance', { provenance: { ...evidence.provenance!, synthetic: true } }],
+    ['provenance', { provenance: { ...evidence.provenance!, result: 'fail' } }],
+    ['provenance', { provenance: { ...evidence.provenance!, checkedAt: new Date(now - 30 * 24 * 60 * 60_000).toISOString() } }],
+    ['provenance', { provenance: undefined }],
+    ['isolation', { isolation: { ...evidence.isolation!, webCannotReadPrivateKey: false } }],
+    ['isolation', { isolation: undefined }],
+    ['single-instance', { singleInstance: { lockHeld: false } }],
+    ['single-instance', { singleInstance: undefined }],
+    ['backup-restore', { backupRestore: { ...evidence.backupRestore!, restorable: false } }],
+    ['backup-restore', { backupRestore: undefined }],
+    ['backup-restore', { backupRestore: { ...evidence.backupRestore!, verifiedAt: new Date(now - 365 * 24 * 60 * 60_000).toISOString() } }],
   ];
   for (const [expected, patch] of failures) {
     const failed = evaluateProductionReadiness({ config, evidence: { ...evidence, ...patch }, now: () => now });

@@ -10,6 +10,7 @@ import { loginThrottle } from './vps';
 import { publicIpReader } from './public-ip';
 import { Vault, type Credentials } from './security';
 import type { ServiceLifecycle } from './service-drain';
+import type { EngineInstanceLock } from './engine-instance-lock';
 import type { CredentialApprovalVerifier } from './credential-rotation';
 import type { AccessMode } from './access-mode';
 import type { AuthService } from './auth';
@@ -20,6 +21,9 @@ import { ProfileDirectoryRegistry } from './profile-directories';
 import { ProfileHost } from './profile-host';
 import { hasEncryptedSecrets } from './backup-restore';
 import { migrateProfileIdentity } from './profile-identity';
+import type { EngineSendClient } from './engine-read';
+import type { EngineScope } from './worker-access';
+import type { Environment } from '../shared/types';
 
 export const DEFAULT_API_PORT=4002;
 
@@ -54,12 +58,21 @@ interface ServiceOptions {
   publicOrigin?:string;
   lifecycle?:ServiceLifecycle;
   onCoordinatedShutdown?:()=>void;
+  /**
+   * M46 unique ownership, acquired by the caller (server/index.ts) before
+   * startService opens any runtime. Verified before the primary profile
+   * starts and released only after the coordinated shutdown completes.
+   */
+  instanceLock?:EngineInstanceLock;
   /** New profiles receive their own directory below this root; defaults to backupDirectory. */
   profileDirectoryRoot?:string;
   profileDirectoryRegistry?:ProfileDirectoryRegistry;
   openProfileStore?:(input:ProfileResourceInput)=>Store;
   createProfileRuntime?:(input:ProfileResourceInput&{store:Store})=>Runtime;
   openProfileTelegramVault?:(input:ProfileResourceInput)=>Pick<Vault,'encryptText'|'decryptText'>;
+  separatedMode?:boolean;
+  privateEngineClient?:EngineSendClient;
+  resolveEngineScope?:(environment:Environment)=>EngineScope;
 }
 
 function closeListener(server:Server){
@@ -106,6 +119,8 @@ export async function startService(options:ServiceOptions){
         await host?.stop();
         await closeListener(server);
         host?.close();
+        // M46: ownership ends only after contexts and stores are closed.
+        options.instanceLock?.release();
       }catch(error){
         let primary:ProfileContext|undefined;
         try{primary=host?.context('personal');}catch{/* Best effort diagnostics. */}
@@ -156,6 +171,9 @@ export async function startService(options:ServiceOptions){
         webauthn:options.webauthn,
         approvalNow:options.approvalNow,
         startupGate:options.startupGate,
+        separatedMode:options.separatedMode,
+        privateEngineClient:options.privateEngineClient,
+        resolveEngineScope:options.resolveEngineScope,
       });
     };
     host=new ProfileHost({
@@ -185,6 +203,9 @@ export async function startService(options:ServiceOptions){
         approvalNow:options.approvalNow,
         startupGate:options.startupGate,
         lifecycle:options.lifecycle,
+        separatedMode:options.separatedMode,
+        privateEngineClient:options.privateEngineClient,
+        resolveEngineScope:options.resolveEngineScope,
         onShutdown:async()=>{
           if(typeof process.send==='function'){
             process.send({type:'coordinated-shutdown',instanceId:host?.context('personal')?.lifecycle.instanceId});
@@ -195,6 +216,8 @@ export async function startService(options:ServiceOptions){
       }),
       createProfile,
     });
+    // M46: a second process fails here, before any profile timer starts.
+    options.instanceLock?.assertOwned();
     const context=await host.start();
     const {app,activationQueue,lifecycle}=context;
     const permitLogin=loginThrottle();
@@ -216,7 +239,7 @@ export async function startService(options:ServiceOptions){
     };
     started=true;
     return {
-      port,server,activationQueue,lifecycle,
+      port,server,activationQueue,lifecycle,instanceLockId:options.instanceLock?.instanceId,
       startupGate:context.startupGate,startupReport:context.startupReport,
       environment:()=>host!.primary.runtime.environment,
       health:()=>host!.primary.health.snapshot(),
@@ -230,7 +253,12 @@ export async function startService(options:ServiceOptions){
       catch{/* Best effort on startup failure. */}
       finally{
         try{host?.close();}
-        finally{await closeListener(server).catch(()=>{});}
+        finally{
+          await closeListener(server).catch(()=>{});
+          // Startup failed after contexts closed: free the instance for the
+          // next explicit start instead of leaving a stale holder behind.
+          try{options.instanceLock?.release();}catch{/* Best effort. */}
+        }
       }
     }
   }

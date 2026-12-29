@@ -6,13 +6,16 @@ import { diagnosticContext, diagnosticFields, diagnostics, wasDiagnosticErrorLog
 import { prepareImmediateRetry } from './immediate-retry';
 import { retryDeadline } from './activation-deadline';
 import { isActiveRun } from '../shared/execution-state';
-import { presetStateViews, savePresetConfiguration } from './preset-state';
+import { presetMarketVersion, presetStateViews, protectedPositions, protectionPositionsVersion, stopProtectionPositionView, type PresetMarketIdentitySource, type PresetMarketRow } from './preset-state';
 import { ActivationQueue } from './activation-queue';
 import { ActivationOperationConflict, ActivationOperations } from './activation-operations';
-import { ActivationProposals, ExecutionConfirmationError, requireLegacyActivationAllowed, requirePresetConfirmation } from './activation-service';
+import { ActivationProposals, ExecutionConfirmationError, requirePresetConfirmation } from './activation-service';
 import { activationPending, type ActivationProposal, type ActivationReceipt } from '../shared/activations';
-import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, readDailyRobotPnl, removeStoppedTracking } from './history';
-import { readCoinStats } from './coin-stats';
+import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, removeStoppedTracking } from './history';
+import { registerHistoryRoutes } from './routes/history';
+import { registerDiagnosticsRoutes, registerSystemRoutes } from './routes/system';
+import { registerBacktestRoutes } from './routes/backtest';
+import { registerPresetRoutes } from './routes/presets';
 import express from 'express';
 import helmet from 'helmet';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -25,19 +28,14 @@ import { Demo } from './demo';
 import type { Runtime } from './runtime';
 import { checkSpotAccess } from './spot-access';
 import { vpsInfo } from './vps';
-import { presetIdentity, newestRunFirst } from '../shared/robot-kind';
 import { withoutInactiveRise } from '../shared/config-dependencies';
 import { configSchema, D } from './rules';
 import { chileStartTime, chileToUtc, todayChileSchedule } from '../shared/schedule';
-import { applyFixedCapital, blocksPresetDeletion, presetsInGroup } from '../shared/presets';
-import { deletePresetGroup } from './preset-groups';
-import { buildImportPreview, importPresetsAtomic, patchPresetQuickAtomic, updateBulkCapitalAtomic } from './preset-service';
+import { applyFixedCapital, presetsInGroup } from '../shared/presets';
 import type { Bot, BotConfig, Environment, RobotPreset, RobotPresetView } from '../shared/types';
-import { runBacktest } from './backtest';
-import { backtestSchema } from './backtest-validation';
 import { BacktestQueueFullError, type BacktestWorkQueue } from './backtest-work';
 import { BacktestBudgetError } from '../shared/backtest-work';
-import type { OptimizationJobs } from './backtest-optimization';
+import { OptimizationNotFoundError, type OptimizationJobs } from './backtest-optimization';
 import type { BacktestHistoryCache } from './backtest-history-cache';
 import { probabilitySession, type ProbabilityReader } from './probability';
 import { BackgroundRead } from './background-read';
@@ -63,7 +61,10 @@ import type { AccessMode } from './access-mode';
 import { ActionApproval, ActionApprovalError, approvalRequestDigest } from './action-approval';
 import { MAX_POLICY_USDT, TradingPolicyError, defaultTradingPolicy, readTradingPolicy, updateTradingPolicy } from './trading-policy';
 import { routePolicy } from './route-policy';
-import { entryPauseState, isEntryPauseError, setEntryPause } from './entry-pause';
+import { isAdmissionBlockedError, isEntryPauseError, publicAdmissionState, resumeEntries, setEntryPause } from './entry-pause';
+import { registerEarlySeparatedRoutes, registerLateSeparatedRoutes, separatedModeGuard } from './separated-routes';
+import type { EngineSendClient } from './engine-read';
+import type { EngineScope } from './worker-access';
 
 
 export interface AppDependencies {
@@ -90,12 +91,23 @@ export interface AppDependencies {
   registryProfileId?: string;
   actionApproval: ActionApproval;
   onShutdown?: () => Promise<void>;
+  /**
+   * Modo web separado (M44/M45/M46): si es true (o SPOT_SEPARATED_WEB=1/true
+   * cuando no se pasa la opción), las rutas migradas del catálogo se sirven
+   * solo por `privateEngineClient` y las no migradas se bloquean fail-closed.
+   * Sin esta opción el modo local conserva el motor incrustado intacto.
+   */
+  separatedMode?: boolean;
+  privateEngineClient?: EngineSendClient;
+  /** Scope perfil/entorno/cuenta/versión resuelto en servidor; nunca desde la página. */
+  resolveEngineScope?: (environment: Environment) => EngineScope;
 }
 
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
   historyCache, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
   lifecycle, onShutdown, telegram, unprotectedSpot, credentialRotation, accessMode='local', auth, registryProfileId='personal', actionApproval,
+  separatedMode: separatedModeOption, privateEngineClient, resolveEngineScope: resolveEngineScopeOption,
 }: AppDependencies) {
   const remoteAccess=accessMode!=='local';
   if(remoteAccess&&!auth)throw new Error('El modo de acceso remoto requiere el servicio de autenticación');
@@ -121,7 +133,6 @@ export function createApp({
   };
   const environmentSchema=z.enum(['demo','testnet','real']);
   const externalEnvironmentSchema=z.enum(['testnet','real']);
-  const presetSchema=z.object({revision:z.number().int().nonnegative().optional(),sortOrder:z.number().int().min(-999999999).max(999999999),environment:environmentSchema,config:configSchema,afterSalePositionId:z.uuid().nullable().optional(),afterSaleExternal:z.object({buyOrderId:z.number().int().positive(),exitOrderId:z.number().int().positive(),acceptExistingQuantity:z.boolean().optional()}).strict().nullable().optional()}).strict();
   const configuredStart=(value?:string)=>value?chileStartTime(value):undefined;
 
   const storedConfig=(config:BotConfig):BotConfig=>({...withoutInactiveRise(config),reservePercent:0,cancelDropPercent:config.loop?undefined:config.cancelDropPercent,scheduledLocal:configuredStart(config.scheduledLocal)});
@@ -135,12 +146,18 @@ export function createApp({
     const value=store.get<unknown>(marketOpeningKey);
     return isMarketOpeningTime(value)?value:DEFAULT_MARKET_OPENING_TIME;
   }
-  async function presetViews():Promise<RobotPresetView[]> {
+  // M35: M04 market complement built only from the preset rows plus the shared
+  // market snapshots (same cadence as before). It never computes run history,
+  // so ?view=market does not repeat the summaries already fetched from
+  // /presets/state. The legacy /presets response overlays these rows on the
+  // operational views exactly as before.
+  function presetMarketRows(presets:readonly PresetMarketIdentitySource[]):PresetMarketRow[] {
     const now=new Date(),day=probabilitySession(now),openingTime=marketOpeningTime(),window=sessionWindow(now,openingTime);
     const probabilities=new Set<string>(),sessions=new Set<string>();
-    const views=presetStateViews(store,activationQueue.list(),undefined,environment=>runtime.profileFor(environment)).map(fresh=>{
-      const {environment,config}=fresh,symbol=config.symbol;
-      if(config.loop)return {...fresh,config:storedConfig(config)};
+    const rows=presets.map(preset=>{
+      const {environment,config}=preset,symbol=config.symbol;
+      const identity={id:preset.id,environment,revision:preset.revision,updatedAt:preset.updatedAt,config:{symbol,...(config.loop?{loop:true as const}:{})}};
+      if(config.loop)return {...identity,changes:{}};
       const probabilityKey=`${symbol}:${day}`,sessionKey=`${environment}:${symbol}:${window.day}:${openingTime}`;
       probabilities.add(probabilityKey);
       sessions.add(sessionKey);
@@ -150,13 +167,22 @@ export function createApp({
         const gateway=runtime.get(environment).gateway;
         return gateway.sessionStats?.(symbol,window)??gateway.sessionChange?.(symbol,window).then(change=>({change}))??Promise.resolve({});
       },window.live?60_000:5*60_000);
-      return {...fresh,config:storedConfig(config),changes:{session:session.value?.change,sessionLowDistance:session.value?.distanceToLow},
+      return {...identity,changes:{session:session.value?.change,sessionLowDistance:session.value?.distanceToLow},
         marketOpeningTime:openingTime,probability:probability.value,probabilityError:probability.error?requestErrorMessage(new Error(probability.error)):probability.pending&&!probability.value?'Consultando historial de Binance':undefined,
         marketError:session.error?requestErrorMessage(new Error(session.error)):session.pending&&!session.value?'Actualizando datos de mercado':undefined};
     });
     probabilitySnapshots.retain(probabilities);
     sessionSnapshots.retain(sessions);
-    return views;
+    return rows;
+  }
+  async function presetViews():Promise<RobotPresetView[]> {
+    const views=presetStateViews(store,activationQueue.list(),undefined,environment=>runtime.profileFor(environment));
+    const market=new Map(presetMarketRows(views).map(row=>[row.id,row]));
+    return views.map(fresh=>{
+      if(fresh.config.loop)return {...fresh,config:storedConfig(fresh.config)};
+      const row=market.get(fresh.id)!;
+      return {...fresh,config:storedConfig(fresh.config),changes:row.changes,marketOpeningTime:row.marketOpeningTime,probability:row.probability,probabilityError:row.probabilityError,marketError:row.marketError};
+    });
   }
   async function playPreset(preset:RobotPreset,requestId:string=randomUUID(),prepared=false,startDeadlineAt?:string){
     if(preset.afterSalePositionId||preset.afterSaleExternal)throw new Error('Este robot está configurado para esperar una venta. Inícialo mediante su opción de espera');
@@ -226,6 +252,15 @@ export function createApp({
   const currentProfileId=()=>store.usesProfileIdentity()?personalProfileRecord(store.db)?.profileId??'personal':'personal';
   const currentProfileName=()=>store.usesProfileIdentity()?personalProfileRecord(store.db)?.name??'Personal':'Personal';
   const currentContextVersion=()=>store.get<string>(contextVersionKey)!;
+  const separatedMode=separatedModeOption??(process.env.SPOT_SEPARATED_WEB==='1'||process.env.SPOT_SEPARATED_WEB==='true');
+  const resolveEngineScope=resolveEngineScopeOption??((environment:Environment):EngineScope=>{
+    const account=store.usesProfileIdentity()?personalAccountFor(store.db,environment):undefined;
+    return {
+      profileId:currentProfileId(),environment,
+      accountId:account?.accountId??`account:${environment}`,
+      credentialVersion:account?.credentialVersion??0,
+    };
+  });
   const origins=new Set(allowedOrigins);
   const hosts=new Set(allowedOrigins.map(origin=>new URL(origin).host));
   const cookieValue=(req:express.Request,name:string)=>{
@@ -308,6 +343,10 @@ export function createApp({
     if(contextRejected(req,res))return;
     next();
   });
+  // M44/M45/M46: tras sesión/CSRF/contexto, la guarda del catálogo bloquea
+  // las rutas no migradas antes de tocar datos; las migradas continúan hacia
+  // aprobación/drenaje y sus handlers separados. En local no se registra.
+  if(separatedMode)app.use('/api',separatedModeGuard({client:privateEngineClient}));
   if(remoteAccess){
     const authHostGuard=(req:express.Request,res:express.Response)=>{
       if(hosts.has(req.headers.host??''))return true;
@@ -434,7 +473,7 @@ export function createApp({
     for(const key of ['presetId','repeatPresetId','requestId']){
       if(typeof body[key]==='string')addId(body[key]);
     }
-    if(policyPath==='/api/presets/capital'||(req.method==='DELETE'&&policyPath==='/api/presets')){
+    if((policyPath==='/api/presets/capital'||(req.method==='DELETE'&&policyPath==='/api/presets'))&&!(Array.isArray(body.expected)&&body.expected.length)){
       const rawScope=typeof req.query.scope==='string'?req.query.scope:undefined;
       const scope=rawScope==='scheduled'||rawScope==='immediate'||rawScope==='repeat'?rawScope:undefined;
       const list=scope?presetsInGroup(store.presets(),scope):store.presets();
@@ -565,6 +604,11 @@ export function createApp({
     (res.locals as Record<string,unknown>).actionApproved=true;
     return next();
   });
+  if(separatedMode)registerEarlySeparatedRoutes(app,{
+    client:privateEngineClient,resolveScope:resolveEngineScope,
+    actorFor:req=>currentActor(req),defaultEnvironment:()=>runtime.environment,
+    selectedEnvironment:value=>selected(value),executionConfig,
+  });
   const invitationOwner=(req:express.Request,res:express.Response)=>{
     if(!remoteAccess||!auth){
       res.status(409).json({code:'INVITATIONS_UNAVAILABLE',error:'Las invitaciones requieren acceso con Google.'});
@@ -623,7 +667,15 @@ export function createApp({
   });
   const emergencyState=()=>{
     const openEntries=store.liveBots().filter(bot=>bot.entrySubmitted&&!bot.buyCost&&(!bot.entryOrder||!['FILLED','CANCELED','REJECTED','EXPIRED','EXPIRED_IN_MATCH'].includes(bot.entryOrder.status))).length;
-    return {...entryPauseState(store),openEntries,queuedActivations:activationQueue.list().filter(activationPending).length};
+    // M42: solo el contrato público viaja al navegador; el actor interno
+    // (`by`) queda en el almacenamiento y no se expone en la respuesta.
+    // M48: `paused` cubre pausa manual y política pendiente (reanudables con
+    // llave); el bloqueo de instalación va aparte y nunca lo levanta resume.
+    return {
+      ...publicAdmissionState(store),
+      openEntries,
+      queuedActivations:activationQueue.list().filter(activationPending).length,
+    };
   };
   app.get('/api/emergency',(_req,res)=>res.json(emergencyState()));
   app.post('/api/emergency/pause',(req,res)=>{
@@ -632,11 +684,13 @@ export function createApp({
     res.json(emergencyState());
   });
   app.post('/api/emergency/resume',(req,res)=>{
-    setEntryPause(store,false,{by:currentActor(req).userId});
+    // M48: la reanudación levanta solo la pausa manual y la política
+    // pendiente; un bloqueo de instalación permanece y se informa tal cual.
+    const admission=resumeEntries(store,{by:currentActor(req).userId});
     activationQueue.resume();
     afterSaleStarts.tick();
     runtime.resumeAdmissions();
-    res.json({...emergencyState(),queueResumed:true});
+    res.json({...emergencyState(),queueResumed:admission.admitted,installationBlocked:admission.installationBlocked});
   });
   app.get('/api/approvals/:id',(req,res)=>{
     const id=z.uuid().parse(req.params.id);
@@ -688,22 +742,7 @@ export function createApp({
     res.json(actionApproval.consumeRecoveryCode({userId:actor.userId,profileId:actor.profileId},body.code));
   });
   const readPublicIp=publicIpReader(request);
-  app.get('/api/public-ip',async(_req,res)=>{
-    try{res.json(await readPublicIp());}
-    catch{res.status(503).json({error:'No se pudo verificar la IP pública del servidor'});}
-  });
-  app.get('/api/system',async(_req,res)=>{
-    const storage=await backups.status();
-    res.json({storage,...health.snapshot(),activationQueueFaulted:activationQueue.faulted,priority:runtime.priority(),environment:runtime.environment,
-      stream:runtime.get().gateway.streamStatus,denied:runtime.deniedEnvironments(),
-      server:{responding:true,time:new Date().toISOString()},environments:health.environmentSnapshots(runtime,activationQueue.list())});
-  });
-  app.post('/api/system/backup',(_req,res)=>{
-    if(backups.running)return res.status(409).json({error:'Hay una comprobación de respaldo en curso. Revisa el último resultado.'});
-    if(!backgroundGate.allowed())return res.status(409).json({error:'Hay una ejecución prioritaria. Intenta respaldar más tarde.'});
-    void backups.run(true);
-    res.status(202).json({accepted:true});
-  });
+  registerSystemRoutes(app,{readPublicIp,backups,health,activationQueue,telegram,runtime,backgroundGate,store});
   const checkMaintenance=()=>maintenanceSafety(store.liveBots(),Date.now(),{
     runningJobs:activationQueue.list().filter(job=>job.status==='running').length,
     activeWork:lifecycle?.activeWork??0,
@@ -713,6 +752,11 @@ export function createApp({
     const admission=req.method==='POST'&&(req.path==='/activations'||req.path==='/activations/prepare'||req.path==='/presets/play-many'||req.path==='/bots'||req.path==='/after-sale/prepare'||/^\/presets\/[^/]+\/play$/.test(req.path)||/^\/presets\/[^/]+\/after-sale$/.test(req.path));
     if(admission)return res.status(503).json({code:'SERVICE_DRAINING',error:'El servicio está en mantenimiento. Inténtalo de nuevo al terminar.'});
     next();
+  });
+  if(separatedMode)registerLateSeparatedRoutes(app,{
+    client:privateEngineClient,resolveScope:resolveEngineScope,
+    actorFor:req=>currentActor(req),defaultEnvironment:()=>runtime.environment,
+    selectedEnvironment:value=>selected(value),executionConfig,
   });
   app.post('/api/service/drain',async(req,res)=>{
     if(!lifecycle)return res.status(501).json({error:'Control de mantenimiento no disponible en esta instancia.'});
@@ -738,7 +782,7 @@ export function createApp({
     res.status(202).json(result);
   });
   app.get('/api/health',(_req,res)=>res.json({ok:true,environment:runtime.environment,priority:runtime.priority(),...(lifecycle?{instanceId:lifecycle.instanceId,state:lifecycle.state,readyToStop:lifecycle.state==='readyToStop'}:{}),...health.snapshot()}));
-  app.post('/api/diagnostics/client',(req,res)=>{const entries=z.object({entries:z.array(z.record(z.string(),z.unknown())).max(20)}).strict().parse(req.body).entries;for(const entry of entries)diagnostics.log('warn','CLIENT_DIAGNOSTIC',{source:'browser',client:entry});res.status(204).end();});
+  registerDiagnosticsRoutes(app);
   // Short responses let form polls retry later without holding a connection or contacting Binance.
   app.use('/api',(req,res,next)=>{
     const optionalRead=req.method==='GET'&&(['/symbols','/coin-stats','/coin-symbols'].includes(req.path)||req.path.startsWith('/price/')||req.path.startsWith('/market-minimum/'))||req.method==='POST'&&['/settings/test','/bots/preview'].includes(req.path);
@@ -799,8 +843,19 @@ export function createApp({
     res.json(profile);
   });
   const currentActivityProfiles=()=>(['demo','testnet','real'] as const).map(environment=>runtime.profileFor(environment)).filter((profile):profile is string=>profile!==undefined);
-  app.get('/api/stop-protection/positions',(_req,res)=>{
-    res.json(store.liveBots().filter(bot=>(!!bot.config.stopProtection||bot.manualSaleWatch)&&!!bot.buyCost&&store.profileVisible(bot.id,runtime.profileFor(bot.environment))));
+  // M35: optional versioned read. Without `view` the legacy bare array is
+  // returned unchanged. The version is opaque and instance-bound (epoch,
+  // bots revision, attribution and operational profile identity), so a
+  // restart/profile change never matches a held client version.
+  const positionsEpoch=randomUUID();
+  app.get('/api/stop-protection/positions',(req,res)=>{
+    const query=z.object({view:z.literal('versioned').optional(),since:z.string().min(1).max(256).optional()}).strict()
+      .refine(q=>q.view!==undefined||q.since===undefined,'since requiere view=versioned').parse(req.query);
+    const resolveProfile=(environment:Environment)=>runtime.profileFor(environment);
+    if(query.view===undefined)return res.json(protectedPositions(store,resolveProfile));
+    const version=protectionPositionsVersion(store,positionsEpoch,resolveProfile);
+    if(query.since===version)return res.json({version});
+    res.json({version,positions:protectedPositions(store,resolveProfile).map(stopProtectionPositionView)});
   });
   app.get('/api/stop-protection/activity',(_req,res)=>res.json(store.protectionActivity.snapshot(currentActivityProfiles())));
   app.put('/api/stop-protection/activity',(req,res)=>{
@@ -809,9 +864,10 @@ export function createApp({
     res.json(store.protectionActivity.snapshot(currentActivityProfiles()));
   });
   app.get('/api/stop-protection/history',(req,res)=>{
-    const parsed=z.object({environment:environmentSchema,symbol:protectionSymbol,from:z.iso.date().optional(),to:z.iso.date().optional(),cursor:z.string().max(64).optional(),size:z.coerce.number().int().min(1).max(200).default(50)})
+    const parsed=z.object({environment:environmentSchema,symbol:protectionSymbol,from:z.iso.date().optional(),to:z.iso.date().optional(),cursor:z.string().regex(/^\d+:\d+$/).refine(value=>value.split(':').every(part=>Number.isSafeInteger(Number(part))),'Cursor de historial inválido').max(64).optional(),markers:z.enum(['1','true']).optional(),size:z.coerce.number().int().min(1).max(200).default(50)})
       .refine(q=>!q.from||!q.to||q.from<=q.to,'Selecciona un intervalo de fechas válido').parse(req.query);
-    res.json(store.protectionActivity.history(currentActivityProfiles(),parsed));
+    const {markers,...historyQuery}=parsed;
+    res.json(store.protectionActivity.history(currentActivityProfiles(),{...historyQuery,markers:markers!==undefined}));
   });
   app.get('/api/stop-protection/unprotected',(req,res)=>{
     res.json(unprotectedSpot.snapshot(runtime.get(selected(req.query.environment)).gateway,req.query.refresh==='true'));
@@ -924,37 +980,9 @@ export function createApp({
       deniedEnvironments:runtime.deniedEnvironments(),botsVersion,bots:unchanged?undefined:compact?active:store.viewSnapshot().bots.filter(bot=>store.profileVisible(bot.id,runtime.profileFor(bot.environment))),
       historyVersion,historyRevision,historyCount:historyRevision===undefined?undefined:store.historyCount(historyRevision,store.usesProfileIdentity()?{demo:runtime.profileFor('demo'),testnet:runtime.profileFor('testnet'),real:runtime.profileFor('real')}:undefined),terminalBots});
   });
-  app.get('/api/history', (req,res)=>{
-    const query=z.object({environment:z.enum(['all','demo','testnet','real']),result:z.enum(['all','completed','cancelled','missed','error']),
-      symbol:z.string().max(40).default(''),day:z.iso.date().optional(),size:z.coerce.number().int().min(1).max(100).default(25),
-      cursor:z.string().min(1).max(100).optional(),overviewRevision:z.coerce.number().int().nonnegative().optional()}).parse(req.query);
-    const {size,cursor,overviewRevision,...filter}=query;
-    res.json(readHistory(filter,size,cursor,overviewRevision));
-  });
-  app.get('/api/coin-symbols',(req,res)=>{
-    const environment=environmentSchema.parse(req.query.environment);
-    const capture=runtime.manualCapture(environment);
-    const symbols=new Set([...store.historySymbols(environment,runtime.profileFor(environment)),...(capture?store.manualPnl.symbols(capture.scope):[])]);
-    res.json([...symbols].filter(symbol=>/^[A-Z0-9]+USDT$/.test(symbol)).sort());
-  });
-  app.get('/api/coin-stats',(req,res)=>{
-    const query=z.object({
-      environment:environmentSchema,symbol:z.string().max(40).pipe(protectionSymbol),
-      from:z.iso.date(),to:z.iso.date(),
-      origin:z.enum(['both','robot','manual']).default('both'),page:z.coerce.number().int().positive().default(1),
-    }).refine(q=>q.from<=q.to&&q.from>='0100-01-01'&&q.to<'9999-12-31','Selecciona un intervalo de fechas válido').parse(req.query);
-    res.json(readCoinStats(store,query,runtime.manualCapture(query.environment),runtime.profileFor(query.environment)));
-  });
-  app.get('/api/daily-pnl/robots',(req,res)=>{
-    const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
-    res.json(readDailyRobotPnl(store,environment,day,runtime.profileFor(environment)));
-  });
-  app.get('/api/daily-pnl/manual',(req,res)=>{
-    const {environment,day}=z.object({environment:environmentSchema,day:z.iso.date()}).parse(req.query);
-    res.json(runtime.manualDailyPnl(environment,day)??null);
-  });
+  registerHistoryRoutes(app,{store,readHistory,profileFor:environment=>runtime.profileFor(environment),manualCapture:environment=>runtime.manualCapture(environment),manualDailyPnl:(environment,day)=>runtime.manualDailyPnl(environment,day),environmentSchema,protectionSymbol});
   // Older open tabs must not keep launching wallet/history scans after this update.
-  // LEGACY wallet tabs keep 410; see docs/LEGADO_CARTERA.md before removing consumers.
+  // Older wallet tabs expect HTTP 410. See tests/legacy-compat.test.ts.
   app.get(['/api/portfolio','/api/portfolio/prices'],(_req,res)=>res.status(410).json({error:'La consulta de activos fue retirada. Recarga la página para ver únicamente el saldo USDT y tus robots.'}));
   const symbolReaders=new Map<Environment,SymbolReader>();
   app.get('/api/symbols',async(req,res)=>{
@@ -971,34 +999,7 @@ export function createApp({
     const price=await runtime.get(selected(req.query.environment)).historicalMinimum(symbol,days);
     res.json({price});
   });
-  app.post('/api/backtest',async(req,res)=>{
-    const body=backtestSchema.parse(req.body);
-    const controller=new AbortController();
-    const abort=()=>{if(!res.writableEnded)controller.abort(new DOMException('Cliente desconectado','AbortError'));};
-    res.on('close',abort);
-    try{
-      const result=await backtestQueue.run(controller.signal,signal=>runBacktest(body,request,historyCache,backgroundGate.wait,signal));
-      if(!res.destroyed&&!res.writableEnded)res.json(result);
-    }catch(error){
-      if(controller.signal.aborted||error instanceof Error&&error.name==='AbortError'){
-        if(res.destroyed||res.writableEnded||res.headersSent)return;
-        res.status(503).json({code:'BACKTEST_CANCELLED',error:controller.signal.aborted?'La prueba fue cancelada porque el cliente se desconectó.':'La prueba fue cancelada porque el servicio se está cerrando.'});
-        return;
-      }
-      throw error;
-    }finally{res.off('close',abort);}
-  });
-  app.post('/api/backtest/optimizations',(req,res)=>res.status(202).json(optimizationJobs.create(req.body)));
-  app.get('/api/backtest/optimizations/:id',(req,res)=>res.json(optimizationJobs.get(z.uuid().parse(req.params.id))));
-  app.get('/api/backtest/optimizations/:id/files/:kind',(req,res)=>{
-    const file=optimizationJobs.file(z.uuid().parse(req.params.id),z.enum(['results','market','guide']).parse(req.params.kind));
-    res.setHeader('Cache-Control','no-store');res.download(file.path,file.filename);
-  });
-  app.get('/api/backtest/optimizations/:id/coins/:symbol/files/:kind',(req,res)=>{
-    const file=optimizationJobs.file(z.uuid().parse(req.params.id),z.enum(['results','market','guide']).parse(req.params.kind),z.string().regex(/^[A-Z0-9]+USDT$/).parse(req.params.symbol));
-    res.setHeader('Cache-Control','no-store');res.download(file.path,file.filename);
-  });
-  app.post('/api/backtest/optimizations/:id/cancel',(req,res)=>res.json(optimizationJobs.cancel(z.uuid().parse(req.params.id))));
+  registerBacktestRoutes(app,{backtestQueue,optimizationJobs,request,historyCache,backgroundGate});
   const operations=new ActivationOperations(store,activationQueue);
   runtime.activationPreparing=environment=>operations.environmentBusy(environment);
   app.get('/api/activations',(_req,res)=>res.json(activationQueue.list()));
@@ -1184,26 +1185,6 @@ export function createApp({
     if(job)diagnosticFields({presetId:job.presetId,environment:job.environment,symbol:job.symbol});
     res.json(activationQueue.cancel(id));
   });
-  app.post('/api/presets/:id/play',async(req,res)=>{
-    const current=store.preset(z.uuid().parse(req.params.id));
-    assertPresetAvailable(current.id);
-    requireLegacyActivationAllowed(current);
-    const preset=afterSaleStarts.prepareStart(current);
-    if(waitsForSale(preset)){res.status(202).json(await afterSaleStarts.armConfigured(preset.id));return;}
-    res.status(201).json(await playPreset(preset));
-  });
-  app.post('/api/presets/:id/stop',async(req,res)=>{
-    const id=z.uuid().parse(req.params.id);const preset=store.preset(id);
-    if(preset.afterSale){afterSaleStarts.cancel(id);res.json({ok:true});return;}
-    const active=store.liveBots().filter(b=>b.presetId===id&&isActiveRun(b)).sort(newestRunFirst)[0];
-    if(!preset.loopEnabled&&!active)throw new Error('Este robot no tiene una ejecución activa');
-    if(active)diagnosticFields({presetId:id,botId:active.id,executionId:active.id,environment:active.environment,symbol:active.config.symbol,phase:'cancel'});
-    if(preset.loopEnabled||preset.loopStartingActivationId)store.updatePresetState(id,current=>({...current,loopEnabled:false,loopStartingActivationId:undefined,loopRetryAt:undefined,loopRetryCount:undefined,loopError:undefined}),'ROBOT_LOOP_STOPPED_BY_USER');
-    if(!active){res.json({ok:true});return;}
-    const engine=runtime.botEngine(active.id);const requested=engine.requestStop(active.id);
-    trackCancel(engine.cancel(active.id),{botId:active.id,presetId:id,environment:active.environment,symbol:active.config.symbol});
-    res.status(202).json({ok:true,pending:!requested.tradingDisabled,bot:requested});
-  });
   app.get('/api/presets/state',(req,res)=>{
     const jobs=activationQueue.list();
     const version=createHash('sha256').update(JSON.stringify([
@@ -1212,101 +1193,18 @@ export function createApp({
     if(req.query.since===version)return res.json({version});
     res.json({version,presets:presetStateViews(store,jobs,undefined,environment=>runtime.profileFor(environment))});
   });
-  app.get('/api/presets',async(_req,res)=>res.json(await presetViews()));
-  app.post('/api/presets/play-many',async(req,res)=>{const ids=z.object({ids:z.array(z.uuid()).min(1).max(500)}).strict().parse(req.body).ids;for(const id of ids){assertPresetAvailable(id);requireLegacyActivationAllowed(store.preset(id));}const results=[];for(const id of ids){try{const preset=afterSaleStarts.prepareStart(store.preset(id));if(waitsForSale(preset))await afterSaleStarts.armConfigured(id);else await playPreset(preset);results.push({id,ok:true});}catch(e){results.push({id,ok:false,error:e instanceof Error?e.message:'No se pudo activar'});}}res.json({activated:results.filter(r=>r.ok).length,failed:results.filter(r=>!r.ok).length,results});});
+  app.get('/api/presets',async(req,res)=>{
+    const query=z.object({view:z.literal('market').optional(),since:z.string().min(1).max(256).optional()}).strict()
+      .refine(q=>q.view!==undefined||q.since===undefined,'since requiere view=market').parse(req.query);
+    if(query.view===undefined)return res.json(await presetViews());
+    const rows=presetMarketRows(store.presets());
+    const version=presetMarketVersion(dashboardEpoch,rows);
+    if(query.since===version)return res.json({version});
+    res.json({version,presets:rows});
+  });
   const queuedPresetIds=()=>new Set(activationQueue.list().filter(activationPending).map(j=>j.presetId));
   const busyPresetIds=()=>new Set(store.presets().filter(p=>operations.busy(p.id)).map(p=>p.id));
-  const expectedImportSchema=z.array(z.object({id:z.uuid().optional(),revision:z.number().int().nonnegative().optional(),rowNumber:z.number().int().min(2).optional()}).strict()).max(500).optional();
-  app.put('/api/presets/capital',async(req,res)=>{
-    const body=z.object({capital:z.number().finite().positive().max(1_000_000_000),expected:z.array(z.object({id:z.uuid(),revision:z.number().int().nonnegative()}).strict()).max(500).optional()}).strict().parse(req.body);
-    const scope=z.enum(['scheduled','immediate','repeat']).optional().parse(req.query.scope);
-    const result=await updateBulkCapitalAtomic(store,{capital:body.capital,scope,expected:body.expected,busyPresetIds,validateMarkets:validatePresets});
-    res.json(result);
-  });
-  app.delete('/api/presets',async(req,res)=>{const scope=z.enum(['scheduled','immediate','repeat']).parse(req.query.scope);res.json({deleted:deletePresetGroup(store,scope,new Set([...queuedPresetIds(),...busyPresetIds()]))});});
-  app.post('/api/presets/import/preview',(req,res)=>{
-    const parsed=z.object({presets:z.array(presetSchema).min(1).max(500)}).strict().parse(req.body).presets;
-    const rows=parsed.map(({revision:_rev,...row})=>({...row,config:storedConfig(row.config)}));
-    const jsonBytes=Buffer.byteLength(JSON.stringify({presets:parsed}),'utf8');
-    res.json(buildImportPreview(store,rows,{queuedPresetIds:queuedPresetIds(),busyPresetIds:busyPresetIds(),jsonBytes}));
-  });
-  app.post('/api/presets/import',async(req,res)=>{
-    const body=z.object({presets:z.array(presetSchema).min(1).max(500),expected:expectedImportSchema}).strict().parse(req.body);
-    const rows=body.presets.map(({revision:_rev,...row})=>({...row,config:storedConfig(row.config)}));
-    const jsonBytes=Buffer.byteLength(JSON.stringify(req.body),'utf8');
-    const result=await importPresetsAtomic(store,rows,{
-      expected:body.expected,
-      queuedPresetIds,
-      busyPresetIds,
-      validateSelection:preset=>afterSaleStarts.validateSelection(preset),
-      validateMarkets:validatePresets,
-      jsonBytes,
-    });
-    res.json(result);
-  });
-  app.patch('/api/presets/:id',async(req,res)=>{
-    const id=z.uuid().parse(req.params.id);
-    const body=z.object({
-      revision:z.number().int().nonnegative(),
-      sortOrder:z.number().int().min(-999999999).max(999999999).optional(),
-      capital:z.number().finite().positive().max(1_000_000_000).optional(),
-    }).strict().refine(v=>v.sortOrder!==undefined||v.capital!==undefined,'Indica número o monto a actualizar').parse(req.body);
-    const saved=await patchPresetQuickAtomic(store,id,body,{assertAvailable:assertPresetAvailable,validateMarkets:validatePresets});
-    activationQueue.updatePresetSnapshot(saved);
-    if(saved.afterSale)store.updatePresetState(id,current=>current.afterSale?{...current,afterSale:{...current.afterSale,config:{...structuredClone(saved.config),scheduledLocal:undefined}}}:current,'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED');
-    res.json(saved);
-  });
-  app.post('/api/presets',async(req,res)=>{const body=z.object({id:z.uuid(),preset:presetSchema}).strict().parse(req.body);const {revision:_revision,...rest}=body.preset;const normalized={...rest,config:storedConfig(rest.config)};const identity=presetIdentity(normalized.config);if(store.presets().some(p=>p.id===body.id||presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);const now=new Date().toISOString();const preset:RobotPreset={id:body.id,identity,revision:0,...normalized,createdAt:now,updatedAt:now};afterSaleStarts.validateSelection(preset);const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);const saved=store.createPreset(preset);res.status(201).json({...saved,validationDeferred:deferred.length>0});});
-  app.put('/api/presets/:id',async(req,res)=>{
-    const id=z.uuid().parse(req.params.id);
-    const rawRevision=typeof req.body==='object'&&req.body!==null?(req.body as {revision?:unknown}).revision:undefined;
-    if(rawRevision===undefined){
-      res.status(400).json({code:'PRESET_REVISION_REQUIRED',error:'Falta la revisión de la configuración del robot. Recarga el robot e inténtalo de nuevo.'});
-      return;
-    }
-    const revision=z.number().int().nonnegative().safeParse(rawRevision);
-    if(!revision.success){
-      res.status(400).json({code:'VALIDATION_ERROR',error:'La revisión de la configuración debe ser un entero no negativo. Recarga el robot e inténtalo de nuevo.'});
-      return;
-    }
-    const expectedRevision=revision.data;
-    const parsed=presetSchema.parse(req.body);
-    const {revision:_revision,...rest}=parsed;
-    const body={...rest,config:storedConfig(rest.config)};
-    assertPresetAvailable(id);
-    const current=store.preset(id);
-    const assertRevision=(fresh:RobotPreset)=>{
-      if(expectedRevision!==(fresh.revision??0))throw new PresetConflictError('La configuración del robot cambió mientras se editaba. Recarga el robot e inténtalo de nuevo.');
-    };
-    assertRevision(current);
-    if(body.config.symbol!==current.config.symbol)throw new Error('La moneda no se puede cambiar después de crear el robot');
-    if(Boolean(body.config.loop)!==Boolean(current.config.loop))throw new Error('El tipo de robot queda fijo; crea otro robot para cambiar de tipo');
-    const identity=presetIdentity(body.config);
-    if(store.presets().some(p=>p.id!==id&&presetIdentity(p.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);
-    const hasAfterSalePositionId=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSalePositionId');
-    const hasAfterSaleExternal=typeof req.body==='object'&&req.body!==null&&Object.prototype.hasOwnProperty.call(req.body,'afterSaleExternal');
-    const preset:RobotPreset={...current,...body,identity,updatedAt:new Date().toISOString()};
-    if((hasAfterSalePositionId&&preset.afterSalePositionId!==current.afterSalePositionId)||(hasAfterSaleExternal&&JSON.stringify(preset.afterSaleExternal)!==JSON.stringify(current.afterSaleExternal))||preset.environment!==current.environment)afterSaleStarts.validateSelection(preset);
-    const deferred=await validatePresets([{...preset,manualSaleDraft:req.query.manualSaleDraft==='true'}]);
-    assertPresetAvailable(id);
-    const latest=store.preset(id);
-    assertRevision(latest);
-    if(latest.environment!==body.environment&&activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de cambiar su entorno');
-    const waitingActivationId=z.uuid().optional().parse(req.query.waitingActivationId);
-    const proposalId=z.uuid().optional().parse(req.query.proposalId);
-    if(waitingActivationId){
-      const fresh=store.preset(id);
-      requirePresetConfirmation(fresh,z.string().optional().parse(req.query.confirmedVersion));
-      if(fresh.environment==='real'||proposalId){
-        proposals.consume(proposalId,{kind:'updateWaiting',presetId:fresh.id,waitingActivationId,environment:fresh.environment,revision:fresh.revision??0,updatedAt:fresh.updatedAt,config:body.config});
-      }
-    }
-    if(waitingActivationId&&activationQueue.list().some(job=>job.id===waitingActivationId))throw new Error('La venta ya activó la repetición. Revisa la activación en la cola.');
-    const saved=savePresetConfiguration(store,preset,waitingActivationId?'REPEAT_AFTER_SALE_CONFIGURATION_UPDATED':undefined,waitingActivationId,{expectedRevision,hasAfterSalePositionId,hasAfterSaleExternal});
-    activationQueue.updatePresetSnapshot(saved);
-    res.json({...saved,validationDeferred:deferred.length>0});
-  });
-  app.delete('/api/presets/:id',async(req,res)=>{const id=z.uuid().parse(req.params.id);assertPresetAvailable(id);if(activationQueue.pending(id))throw new Error('Cancela la activación en cola antes de eliminar este robot');if(store.preset(id).afterSale||store.preset(id).loopEnabled||store.liveBots().some(b=>b.presetId===id&&blocksPresetDeletion(b)))throw new Error('Detén la ejecución antes de eliminar esta configuración');store.deletePreset(id);res.json({ok:true});});
+  registerPresetRoutes(app,{store,storedConfig,validatePresets,assertPresetAvailable,queuedPresetIds,busyPresetIds,afterSaleStarts,activationQueue,proposals,playPreset,waitsForSale,runtime,trackCancel});
   app.post('/api/bots/preview',async(req,res)=>{const body=z.object({config:configSchema,environment:environmentSchema}).strict().parse(req.body);res.json(await runtime.get(body.environment).preview(executionConfig(body.config)));});
   app.post('/api/bots',async(req,res)=>{const body=z.object({requestId:z.uuid(),config:configSchema,environment:environmentSchema}).strict().parse(req.body);if(body.environment==='real')throw new ExecutionConfirmationError('Para crear y activar un robot real, guarda primero su configuración y confirma desde la tabla de robots.');res.status(201).json(await runtime.exclusive(()=>runtime.get(body.environment).create(executionConfig(body.config),body.requestId)));});
   app.post('/api/bots/:id/cancel',(req,res)=>{
@@ -1343,12 +1241,13 @@ export function createApp({
   }
   app.use((error:unknown,req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     diagnostics.log('error','API_ERROR',{method:req.method,path:req.path,environment:req.query.environment??req.body?.environment,botId:req.params.id,config:req.body?.config??req.body?.preset?.config},error);
-    const status=error instanceof ServiceDrainingError?503:isEntryPauseError(error)?423:error instanceof ActionApprovalError?error.status:error instanceof TradingPolicyError?error.status:error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof CredentialRotationError?(['PROPOSAL_NOT_FOUND'].includes(error.code)?404:['APPROVAL_REJECTED','APPROVAL_UNAVAILABLE'].includes(error.code)?403:['UID_MISMATCH','STALE_VERSION','ACCOUNT_CHANGED','ACCOUNT_ALREADY_LINKED','PENDING_WORK','REPLACEMENT_REQUIRES_APPROVAL','ACCOUNT_IN_USE'].includes(error.code)?409:400):error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
-    const code=error instanceof ServiceDrainingError?'SERVICE_DRAINING':isEntryPauseError(error)?'ENTRY_PAUSED':error instanceof ActionApprovalError?error.code:error instanceof TradingPolicyError?error.code:error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof CredentialRotationError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
+    const payloadTooLarge=(error as {type?:unknown})?.type==='entity.too.large'||(error as {status?:unknown})?.status===413;
+    const status=payloadTooLarge?413:error instanceof OptimizationNotFoundError?404:error instanceof ServiceDrainingError?503:isAdmissionBlockedError(error)?423:isEntryPauseError(error)?423:error instanceof ActionApprovalError?error.status:error instanceof TradingPolicyError?error.status:error instanceof ExecutionConfirmationError||error instanceof ActivationOperationConflict||error instanceof PresetConflictError?409:error instanceof CredentialRotationError?(['PROPOSAL_NOT_FOUND'].includes(error.code)?404:['APPROVAL_REJECTED','APPROVAL_UNAVAILABLE'].includes(error.code)?403:['UID_MISMATCH','STALE_VERSION','ACCOUNT_CHANGED','ACCOUNT_ALREADY_LINKED','PENDING_WORK','REPLACEMENT_REQUIRES_APPROVAL','ACCOUNT_IN_USE'].includes(error.code)?409:400):error instanceof BacktestQueueFullError?429:error instanceof BacktestBudgetError?422:error instanceof z.ZodError?400:marketErrorStatus(error);
+    const code=payloadTooLarge?'PAYLOAD_TOO_LARGE':error instanceof OptimizationNotFoundError?error.code:error instanceof ServiceDrainingError?'SERVICE_DRAINING':isAdmissionBlockedError(error)?error.code:isEntryPauseError(error)?'ENTRY_PAUSED':error instanceof ActionApprovalError?error.code:error instanceof TradingPolicyError?error.code:error instanceof ExecutionConfirmationError?'REAL_CONFIRMATION_REQUIRED':error instanceof PresetConflictError?error.code:error instanceof CredentialRotationError?error.code:error instanceof ActivationOperationConflict?'ACTIVATION_CONFLICT':error instanceof BacktestQueueFullError||error instanceof BacktestBudgetError?error.code:error instanceof z.ZodError?'VALIDATION_ERROR':'REQUEST_ERROR';
     res.status(status).json({
       code,
       requestId:res.getHeader('X-Request-Id'),
-      error:error instanceof z.ZodError?error.issues.map(i=>i.path[0]==='presets'&&typeof i.path[1]==='number'?`Fila ${i.path[1]+1} · ${i.path.slice(2).join('.')}: ${i.message}`:i.message).join('\n'):error instanceof Error?error.message:'Error interno',
+      error:payloadTooLarge?'El cuerpo de la solicitud supera el límite de 512 KiB. Reduce el tamaño del archivo e inténtalo de nuevo.':error instanceof z.ZodError?error.issues.map(i=>i.path[0]==='presets'&&typeof i.path[1]==='number'?`Fila ${i.path[1]+1} · ${i.path.slice(2).join('.')}: ${i.message}`:i.message).join('\n'):error instanceof Error?error.message:'Error interno',
     });
   });
   return { app, activationQueue, afterSaleStarts, dispose:()=>{admissionSubscription?.();} };

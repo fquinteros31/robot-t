@@ -22,6 +22,17 @@ test('session rise stops both drop modes and a later fall never resumes them',as
   f.quote('57000');await f.engine.runPursuits();await f.engine.runLoopRestarts();b=f.store.bot(b.id);assert.equal(b.loopRiseStopped,true);assert.equal(f.store.bots().length,1);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM demo_orders').get()!.n,0);
  }finally{f.store.close();}}
 });
+test('exact decimal limit: just below does not stop, equality stops once, and a later fall never resumes',async()=>{
+ const f=await fixture({loopStopRisePercent:5});try{
+  assert.equal(f.first.loopSessionStartPrice,'60000');
+  f.quote('62999.9999');await f.engine.runPursuits();assert.equal(f.store.bot(f.first.id).loopRiseStopped,undefined);assert.equal(f.store.preset(f.presetId).loopEnabled,true);
+  const stoppedAt=new Date(f.clock()).toISOString();
+  f.quote('63000');await f.engine.runPursuits();const b=f.store.bot(f.first.id);
+  assert.equal(b.loopRiseStopped,true);assert.equal(b.loopRiseStoppedAt,stoppedAt);assert.match(b.error!,/subida de 5% desde el precio inicial de sesión 60000/);assert.equal(f.store.preset(f.presetId).loopEnabled,false);
+  f.quote('60000');await f.engine.runPursuits();await f.engine.runLoopRestarts();
+  assert.equal(f.store.bot(b.id).loopRiseStopped,true);assert.equal(f.store.bot(b.id).loopRiseStoppedAt,stoppedAt);assert.equal(f.store.bots().length,1);
+ }finally{f.store.close();}
+});
 test('timeout attempts and server restart preserve the first session price',async()=>{
  const f=await fixture();try{f.quote('63000');f.advance(60000);await f.engine.runPursuits();await f.settle();const next=f.store.bots().find(bot=>bot.id!==f.first.id)!;assert.equal(next.dropReferencePrice,'63000');assert.equal(next.loopSessionStartPrice,'60000');f.quote('64800');await new Engine(f.store,f.gateway,f.clock).runPursuits();assert.equal(f.store.bot(next.id).loopRiseStopped,true);assert.equal(f.store.preset(f.presetId).loopEnabled,false);}finally{f.store.close();}
 });

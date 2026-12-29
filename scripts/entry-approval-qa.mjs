@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { expect } from '@playwright/test';
 import { baseDashboard, captureQaFailure, installQaExternalGuard, launchQaBrowser, startQaStaticServer } from './qa-server.mjs';
 
 // Isolated: loopback static build + mocked stateful API. Covers P05 passkeys,
@@ -55,6 +56,7 @@ try{
     Object.defineProperty(navigator,'credentials',{configurable:true,value:{
       async get(options){
         window.__qaAuthCalls++;
+        if(window.__qaHoldAuth)await window.__qaAuthGate;
         const challenge=options?.publicKey?.challenge;
         const id='cred-1';
         return {
@@ -94,7 +96,7 @@ try{
   const approvalRequests=[];
   const pendingApprovals=new Set();
   let approvalSequence=0;
-  let paused=false,reason='',passkeyList=[],recoveryRemaining=0,registrationSequence=0,resumeCalls=0;
+  let paused=false,reason='',passkeyList=[],recoveryRemaining=0,registrationSequence=0,resumeCalls=0,emergencyGetMode='ok',sessionExpiredEmergency=false,sessionEndpointExpired=false;
   const usedRecoveryCodes=new Set();
 
   const emergencyState=()=>({paused,...(reason?{reason}:{}),openEntries:paused?1:0,queuedActivations:paused?2:0});
@@ -119,14 +121,23 @@ try{
     pendingApprovals.delete(body.approvalId);
   };
 
-  await page.route('**/api/**',async route=>{
+  const handleApiRoute=async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname,method=request.method();
+    if(path==='/api/diagnostics/client'){await route.fulfill({status:204});return;}
     if(path==='/api/session'){
+      if(sessionEndpointExpired){await route.fulfill({status:401,json:{code:'AUTH_REQUIRED',error:'Inicia sesión con Google para continuar.',mode:'vps'}});return;}
       await route.fulfill({json:{csrf:'qa-csrf',screenId:'screen-qa',profileId:'personal',profile:{profileId:'personal',name:'Personal'},contextVersion:'ctx-qa',mode:'local'}});
       return;
     }
     if(method!=='GET')assert.equal(request.headers()['x-csrf-token'],'qa-csrf');
-    if(path==='/api/emergency'&&method==='GET'){await route.fulfill({json:emergencyState()});return;}
+    if(path==='/api/emergency'&&method==='GET'){
+      if(sessionExpiredEmergency){await route.fulfill({status:403,json:{code:'LOCAL_SESSION_EXPIRED',error:'Tu sesión venció. Vuelve a iniciar sesión para continuar.'}});return;}
+      if(emergencyGetMode==='fail'){await route.fulfill({status:503,json:{code:'QA_DOWN',error:'sin conexión simulada'}});return;}
+      if(emergencyGetMode==='empty'){await route.fulfill({json:{}});return;}
+      if(emergencyGetMode==='stale'){await new Promise(resolve=>setTimeout(resolve,900));await route.fulfill({json:{paused:false,openEntries:0,queuedActivations:0}});return;}
+      if(emergencyGetMode==='nocounters'){await route.fulfill({json:{paused:true}});return;}
+      await route.fulfill({json:emergencyState()});return;
+    }
     if(path==='/api/emergency/pause'&&method==='POST'){
       const body=request.postDataJSON();
       paused=true;reason=body.reason||'';mutations.push('pause');
@@ -188,7 +199,8 @@ try{
     if(await commonApi(route,path,request))return;
     unexpected.push(`${method} ${path}`);
     await route.fulfill({status:404,json:{code:'QA_UNMOCKED_API',error:'Unexpected route'}});
-  });
+  };
+  await page.route('**/api/**',handleApiRoute);
 
   await page.goto(server.url,{waitUntil:'domcontentloaded'});
   await page.getByRole('button',{name:'Configuración',exact:true}).click();
@@ -198,14 +210,14 @@ try{
 
   // Pause is allowed with the session only and reports already-sent entry orders.
   await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).click();
-  await page.getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
   await page.getByText(/Órdenes de entrada ya enviadas.*1.*Activaciones en cola: 2/).waitFor();
   assert.deepEqual(mutations,['pause']);
   assert.equal(approvalRequests.length,0,'pause must not ask for a passkey');
 
   // Resume returns 428; the client shows the summary and completes WebAuthn once.
   await page.getByRole('button',{name:'Reanudar entradas',exact:true}).click();
-  await page.getByText('Entradas nuevas habilitadas',{exact:false}).waitFor();
+  await page.locator('.emergency-card').getByText('Entradas nuevas habilitadas',{exact:false}).waitFor();
   assert.equal(resumeCalls,1);
   assert.deepEqual(approvalRequests,['Reanudar nuevas entradas']);
   assert.equal(mutations.filter(item=>item==='resume').length,1);
@@ -256,9 +268,200 @@ try{
   assert.ok(approvalRequests.includes('Retirar llave de acceso'));
   assert.equal(await page.locator('.passkeys-card li').count(),1);
 
+  // M01: a failed/empty emergency read must not claim entries are enabled.
+  emergencyGetMode='fail';
+  const pausesBeforeFailedRead=mutations.filter(item=>item==='pause').length;
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.getByText('No se pudo confirmar el estado de las entradas',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'Reintentar consulta',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Reanudar entradas',exact:true}).count(),0,'resume requires a confirmed pause');
+  // Pause can still be requested while the read fails; the POST is sent once.
+  await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  assert.equal(mutations.filter(item=>item==='pause').length,pausesBeforeFailedRead+1);
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).waitFor();
+  emergencyGetMode='ok';
+
+  // M01: a slow stale GET (paused:false) overtaken by a successful pause POST
+  // must be discarded by generation; the loading text shows meanwhile.
+  paused=false;reason='';
+  emergencyGetMode='stale';
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.getByText('Consultando pausa…',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await page.waitForTimeout(1300);
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).waitFor();
+  emergencyGetMode='ok';
+  emergencyGetMode='nocounters';
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.locator('.emergency-card').getByText(/Órdenes de entrada ya enviadas que aún pueden ejecutarse: Sin información/).waitFor();
+  await page.locator('.emergency-card').getByText(/Activaciones en cola: Sin información/).waitFor();
+  emergencyGetMode='ok';
+
+  // M10: changing the profile context (via another tab's storage broadcast)
+  // while WebAuthn authentication is pending must discard the approval:
+  // the approved request is never sent to the server.
+  const page2=await context.newPage();
+  await page2.goto(server.url,{waitUntil:'domcontentloaded'});
+  const authCallsBefore=await page.evaluate(()=>window.__qaAuthCalls);
+  const resumeCallsBefore=resumeCalls;
+  await page.evaluate(()=>{window.__qaHoldAuth=true;window.__qaAuthGate=new Promise(resolve=>{window.__qaReleaseAuth=resolve;});});
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).click();
+  await expect.poll(async()=>page.evaluate(()=>window.__qaAuthCalls),{timeout:5000}).toBe(authCallsBefore+1);
+  await page.evaluate(()=>{window.__qaScopeChanged=new Promise(resolve=>window.addEventListener('spot-profile-changed',()=>resolve(true),{once:true}));});
+  await page2.evaluate(()=>localStorage.setItem('spot.context-scope','other-profile'));
+  await page.evaluate(()=>window.__qaScopeChanged);
+  await page.evaluate(()=>window.__qaReleaseAuth());
+  await page.waitForTimeout(800);
+  assert.equal(resumeCalls,resumeCallsBefore,'approval must never be sent after the context changed');
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).waitFor();
+  await page2.close();
+
+  // M13: topbar pause from Robots, persistent strip in Historial, «Revisar
+  // pausa» landing on the emergency card, two-tab sync and expired session.
+  const m13ResumeBefore=resumeCalls;
+  const m13ApprovalsBefore=approvalRequests.length;
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas habilitadas',{exact:false}).waitFor();
+  assert.equal(resumeCalls,m13ResumeBefore+1);
+  assert.equal(approvalRequests.length,m13ApprovalsBefore+1);
+  await expect.poll(()=>page.locator('.emergency-strip').count()).toBe(0);
+  await page.getByRole('button',{name:'Pausar entradas',exact:true}).waitFor();
+
+  const tabB=await context.newPage();tabB.setDefaultTimeout(10_000);
+  tabB.on('pageerror',error=>errors.push(error.message));
+  await installQaExternalGuard(tabB,server.url,rejected,{allowHosts:['fonts.googleapis.com','fonts.gstatic.com']});
+  await tabB.route('**/api/**',handleApiRoute);
+  await tabB.goto(server.url,{waitUntil:'domcontentloaded'});
+  await tabB.getByRole('button',{name:'Pausar entradas',exact:true}).waitFor();
+  await tabB.evaluate(()=>{window.__m13Marker='tab-b';});
+
+  // Pause from the topbar while staying in Robots (no passkey, no navigation).
+  await page.bringToFront();
+  await page.getByRole('button',{name:'Robots',exact:true}).click();
+  await page.getByRole('heading',{name:'Robots configurados',exact:true}).waitFor();
+  const pausesBeforeTopbar=mutations.filter(item=>item==='pause').length;
+  const approvalsBeforeTopbar=approvalRequests.length;
+  const topbarPause=page.getByRole('button',{name:'Pausar entradas',exact:true});
+  await topbarPause.waitFor();
+  assert.equal(await topbarPause.isEnabled(),true);
+  assert.equal(await page.locator('.emergency-strip').count(),0);
+  await topbarPause.click();
+  await page.locator('.emergency-strip').filter({hasText:'Entradas pausadas'}).waitFor();
+  await page.locator('.emergency-strip').getByText(/Entradas ya enviadas que aún pueden ejecutarse: 1/).waitFor();
+  await page.locator('.emergency-strip').getByText(/Activaciones en cola: 2/).waitFor();
+  assert.equal(mutations.filter(item=>item==='pause').length,pausesBeforeTopbar+1);
+  assert.equal(approvalRequests.length,approvalsBeforeTopbar,'topbar pause must not ask for a passkey');
+  assert.equal(await page.getByRole('button',{name:'Pausar entradas',exact:true}).count(),0,'confirmed pause hides the topbar button');
+  await page.getByRole('heading',{name:'Robots configurados',exact:true}).waitFor();
+
+  // Second tab in the same context syncs the pause without reloading.
+  await tabB.bringToFront();
+  await tabB.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await tabB.locator('.emergency-strip').filter({hasText:'Entradas pausadas'}).waitFor();
+  assert.equal(await tabB.evaluate(()=>window.__m13Marker),'tab-b','second tab must sync without a reload');
+  assert.equal(await tabB.getByRole('button',{name:'Pausar entradas',exact:true}).count(),0);
+
+  // The strip stays visible after switching to Historial.
+  await page.bringToFront();
+  await page.getByRole('button',{name:'Historial',exact:true}).click();
+  await page.getByRole('heading',{name:'Historial',exact:true}).waitFor();
+  await page.locator('.emergency-strip').filter({hasText:'Entradas pausadas'}).waitFor();
+  await page.locator('.emergency-strip').getByText(/Activaciones en cola: 2/).waitFor();
+  await page.locator('.emergency-strip').getByRole('button',{name:'Revisar pausa',exact:true}).waitFor();
+
+  // «Revisar pausa» lands on (scrolls to) the emergency card in Configuración.
+  await page.locator('.emergency-strip').getByRole('button',{name:'Revisar pausa',exact:true}).click();
+  await page.getByRole('heading',{name:'Configuración',exact:true}).waitFor();
+  await page.locator('#emergency .emergency-card').waitFor();
+  await page.getByRole('heading',{name:'Pausa de emergencia',exact:true}).waitFor();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await expect.poll(async()=>page.evaluate(()=>{
+    const rect=document.getElementById('emergency')?.getBoundingClientRect();
+    return !!rect&&rect.top>=-4&&rect.top<window.innerHeight&&rect.bottom>0;
+  }),{timeout:8000}).toBe(true);
+  const m13Landing=await page.evaluate(()=>{
+    const active=document.activeElement;
+    return {hash:location.hash,tag:active?.tagName??'',inCard:!!document.querySelector('#emergency .emergency-card')?.contains(active)};
+  });
+  assert.equal(m13Landing.hash,'#emergency');
+  assert.ok(m13Landing.tag==='H1'||m13Landing.inCard,'anchor landing must focus the heading or the emergency card');
+
+  // Resume from the card; the second tab syncs back to unpaused without reloading.
+  const resumesBeforeSync=resumeCalls;
+  await page.getByRole('button',{name:'Reanudar entradas',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas habilitadas',{exact:false}).waitFor();
+  assert.equal(resumeCalls,resumesBeforeSync+1);
+  await expect.poll(()=>page.locator('.emergency-strip').count()).toBe(0);
+  await tabB.bringToFront();
+  await tabB.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await tabB.getByRole('button',{name:'Pausar entradas',exact:true}).waitFor();
+  assert.equal(await tabB.evaluate(()=>window.__m13Marker),'tab-b','second tab must sync the resume without a reload');
+  assert.equal(await tabB.locator('.emergency-strip').count(),0);
+  await tabB.close();
+  await page.bringToFront();
+
+  // Re-pause so the expired-session check runs against a confirmed pause.
+  const pausesBeforeRepause=mutations.filter(item=>item==='pause').length;
+  await page.getByRole('button',{name:'Pausar entradas',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  assert.equal(mutations.filter(item=>item==='pause').length,pausesBeforeRepause+1);
+
+  // Expired session (403 LOCAL_SESSION_EXPIRED on the emergency read): the UI
+  // must keep the last known paused value as stale, offer neither «enabled»
+  // nor resume, send no mutation and stay navigable.
+  const mutationsBeforeExpiry=[...mutations];
+  const approvalsBeforeExpiry=approvalRequests.length;
+  const resumesBeforeExpiry=resumeCalls;
+  sessionExpiredEmergency=true;
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await page.locator('.emergency-card').getByText('No se pudo confirmar el estado de las entradas',{exact:false}).waitFor();
+  await page.locator('.emergency-card').getByText(/Tu sesión venció/).waitFor();
+  await page.locator('.emergency-card').getByText(/Último valor conocido: pausadas/).waitFor();
+  await page.locator('.emergency-strip').filter({hasText:'Sin actualizar'}).waitFor();
+  await page.getByRole('button',{name:'Reintentar consulta',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Reanudar entradas',exact:true}).count(),0,'an unconfirmed pause must not offer resume');
+  assert.deepEqual(mutations,mutationsBeforeExpiry);
+  assert.equal(approvalRequests.length,approvalsBeforeExpiry);
+  assert.equal(resumeCalls,resumesBeforeExpiry);
+  await page.getByRole('button',{name:'Historial',exact:true}).click();
+  await page.getByRole('heading',{name:'Historial',exact:true}).waitFor();
+  await page.locator('.emergency-strip').filter({hasText:'Sin actualizar'}).waitFor();
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.getByRole('heading',{name:'Configuración',exact:true}).waitFor();
+  sessionExpiredEmergency=false;
+  await page.getByRole('button',{name:'Reintentar consulta',exact:true}).click();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await expect.poll(async()=>(await page.locator('.emergency-strip').innerText()).includes('Sin actualizar')).toBe(false);
+
+  // Expired session endpoint (401 on /api/session): safe login screen, no app
+  // chrome and no mutation; restoring the session recovers without a crash.
+  sessionEndpointExpired=true;
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByRole('heading',{name:'Tu espacio de trading',exact:true}).waitFor();
+  await page.getByRole('link',{name:'Continuar con Google',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Configuración',exact:true}).count(),0,'expired session must not show the app shell');
+  assert.equal(await page.getByRole('button',{name:'Pausar entradas',exact:true}).count(),0);
+  assert.deepEqual(mutations,mutationsBeforeExpiry);
+  assert.equal(resumeCalls,resumesBeforeExpiry);
+  sessionEndpointExpired=false;
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByRole('button',{name:'Configuración',exact:true}).click();
+  await page.getByRole('heading',{name:'Pausa de emergencia',exact:true}).waitFor();
+  await page.locator('.emergency-card').getByText('Entradas nuevas pausadas',{exact:false}).waitFor();
+  await page.locator('.emergency-strip').filter({hasText:'Entradas pausadas'}).waitFor();
+
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);assert.deepEqual(rejected,[]);
   await context.close();
-  console.log('Entry approval QA passed: emergency pause/resume with passkey summary, first and second passkeys, recovery codes, lost-device revoke and mobile layout.');
+  console.log('Entry approval QA passed: emergency pause/resume with passkey summary, first and second passkeys, recovery codes, lost-device revoke, M13 topbar pause / persistent strip / Revisar pausa landing / two-tab sync / expired session, and mobile layout.');
 }catch(error){await captureQaFailure(pageForFailure,{script:'entry-approval-qa.mjs',error}).catch(()=>{});throw error;}finally{await browser?.close();await server.close();}

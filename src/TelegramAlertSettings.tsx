@@ -3,6 +3,9 @@ import {
   DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP, type TelegramAlertOutcomeKind, type TelegramAlertOutcomeStatus, type TelegramAlertSettings,
 } from '../shared/telegram-alerts';
 import { api, getClientSession } from './api';
+import {
+  classifyTelegramTestFailure, maskChatLabel, telegramChatLabel, telegramLastOutcomeLabel,
+} from './settings-access';
 import { Alert } from './ui-common';
 
 const path = '/settings/telegram';
@@ -17,6 +20,7 @@ const kindLabels: Record<TelegramAlertOutcomeKind, string> = {
   trade: 'aviso de compra/venta',
   level: 'aviso de nivel o tramo',
   test: 'mensaje de prueba',
+  health: 'salud de la conexión',
 };
 const reasonLabels: Record<string, string> = {
   ok: 'Telegram confirmó la entrega.',
@@ -42,7 +46,8 @@ export function TelegramAlertSettingsCard() {
 
   const applySettings = useCallback((saved: TelegramAlertSettings) => {
     setSettings(saved);
-    setChatId(saved.chatId);
+    // The summary never shows the full chat: keep only the masked label.
+    setChatId(telegramChatLabel(saved));
     setStep(String(saved.stepPercent));
   }, []);
 
@@ -61,9 +66,18 @@ export function TelegramAlertSettingsCard() {
 
   useEffect(() => {
     const controller = new AbortController();
+    // Entering Configuración only reads settings (GET); it never sends a test.
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  // Token, typed chat and pairing code are sensitive: clear them on unmount
+  // or profile change so they never linger in another profile's page.
+  useEffect(() => {
+    const clear = () => { setToken(''); setChatId(''); setCode(''); setPairing(undefined); };
+    window.addEventListener('spot-profile-changed', clear);
+    return () => { window.removeEventListener('spot-profile-changed', clear); clear(); };
+  }, []);
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -100,14 +114,36 @@ export function TelegramAlertSettingsCard() {
     setBusy(true);
     setNotice('');
     setError('');
+    const wasConfigured = !!settings?.configured;
     try {
       await api(path + '/test', settings?.configured?{}:destination);
-      setNotice('Mensaje de prueba enviado.');
+      setNotice('Prueba enviada y confirmada por Telegram.');
+      clearSensitiveAfterTest();
+      // Refresh the delivery report (read-only GET) so the last test outcome
+      // is classified in the summary; this does not send another test. Only
+      // for a saved destination, so typed local fields are not discarded.
+      if (wasConfigured) await load();
     } catch (failure) {
-      setError((failure as Error).message);
+      const message = (failure as Error).message;
+      const kind = classifyTelegramTestFailure(message);
+      const classified = kind === 'unconfirmed'
+        ? 'Prueba enviada sin confirmar: Telegram no confirmó el envío. Revisa el chat antes de volver a enviar.'
+        : kind === 'rejected'
+          ? 'Prueba rechazada por Telegram. Revisa el token, el Chat ID y el acceso del bot al chat.'
+          : kind === 'rate-limited'
+            ? 'Prueba limitada por Telegram temporalmente; espera un momento antes de reintentar.'
+            : `La prueba falló sin confirmar: ${message}`;
+      clearSensitiveAfterTest();
+      if (wasConfigured) await load();
+      setError(classified);
     } finally {
       setBusy(false);
     }
+  }
+
+  function clearSensitiveAfterTest() {
+    // A sent test keeps the saved destination; typed secrets are not retained.
+    setToken('');
   }
 
   async function remove() {
@@ -147,16 +183,17 @@ export function TelegramAlertSettingsCard() {
     {settings?.configured ? <>
       <div className="configured active-connection telegram-active" role="status" aria-label="Telegram activo">
         <strong className="active-badge">✓ Telegram activo</strong>
+        <span>Destino vinculado <strong>{telegramChatLabel(settings)}</strong></span>
         <span>Bot <strong>Token ingresado (oculto)</strong></span>
-        <span>Chat ID <strong>{settings.chatId}</strong></span>
         <span>Paso del P/L <strong>{settings.stepPercent}%</strong></span>
       </div>
+      <p className="hint">Este destino está vinculado solo a tu perfil actual; cambiar de perfil no comparte este chat ni este bot.</p>
       <p className="hint">Ya hay una configuración de Telegram ingresada y activa. Para agregar una nueva, elimina primero la configuración actual.</p>
       {deleting ? <div className="inline-confirm"><span>¿Eliminar la configuración de Telegram?</span><button className="button danger" disabled={busy} onClick={() => void remove()}>Confirmar eliminación</button><button className="button secondary" disabled={busy} onClick={() => setDeleting(false)}>Volver</button></div>
         : <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void test()}>Enviar mensaje de prueba</button><button type="button" className="text-danger" disabled={busy} onClick={() => setDeleting(true)}>Eliminar configuración de Telegram</button></div>}
     </> : pairing ? <form onSubmit={save}>
       <fieldset disabled={busy}>
-        <p className="hint">Enviamos un código al chat {pairing.chatLabel}. Tienes 5 minutos para confirmar el destino de los avisos.</p>
+        <p className="hint">Enviamos un código al chat {maskChatLabel(pairing.chatLabel)}. Tienes 5 minutos para confirmar el destino de los avisos.</p>
         <label className="field">Código de Telegram<input autoComplete="one-time-code" inputMode="numeric" required pattern="[0-9]{6}" maxLength={6} value={code} onChange={event=>setCode(event.target.value)}/></label>
         <div className="settings-actions">
           <button className="button primary" disabled={code.length!==6}>Confirmar y activar alertas</button>
@@ -179,8 +216,9 @@ export function TelegramAlertSettingsCard() {
       </fieldset>
     </form>}
     {settings?.delivery && <div className="telegram-delivery-report" aria-label="Resultado de las entregas de Telegram">
+      <p><strong>Destino:</strong> {settings.configured ? <>vinculado a tu perfil · {telegramChatLabel(settings)} (oculto)</> : 'sin vincular'} · <strong>Token:</strong> {settings.configured ? 'ingresado (oculto)' : 'sin ingresar'}</p>
       {settings.delivery.last ? <>
-        <p><strong>Último resultado:</strong> {outcomeLabels[settings.delivery.last.status]} ({kindLabels[settings.delivery.last.kind]}) · {new Date(settings.delivery.last.at).toLocaleString('es-CL', { timeZone: 'America/Santiago' })} Chile</p>
+        <p><strong>Último resultado:</strong> {settings.delivery.last.kind === 'test' ? 'Prueba de Telegram: ' : ''}{telegramLastOutcomeLabel(settings.delivery.last)} ({outcomeLabels[settings.delivery.last.status]} · {kindLabels[settings.delivery.last.kind]}) · {new Date(settings.delivery.last.at).toLocaleString('es-CL', { timeZone: 'America/Santiago' })} Chile</p>
         <p className="hint">{reasonLabels[settings.delivery.last.reason] ?? settings.delivery.last.reason}</p>
       </> : <p className="hint">Todavía no hay resultados de entregas registrados.</p>}
       {settings.delivery.total > 0 && <>

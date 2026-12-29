@@ -1,30 +1,14 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
+import {startVisualPolling} from './visual-polling';
 import {api} from './api';
-import { OPERATIONAL_STATUS_DETAILS, STATUS_LABELS, statusLabels } from '../shared/status-summary';
-import type {Environment} from '../shared/types';
+import { OPERATIONAL_STATUS_DETAILS, STATUS_LABELS, statusLabels, deriveAttention, buildDiagnosticText } from '../shared/status-summary';
+import { decodePublicSystemStatus, type PublicSystemStatus } from '../shared/system-status-contract';
+import { publicDiagnosticFromError } from '../shared/public-diagnostic';
 import './system-status.css';
 
-type EnvironmentHealth={
-  environment:Environment;configured:boolean;engineReady:boolean;stream:string;
-  streamUpdatedAt?:string;streamAgeMs?:number;lastReconcileAt?:string;lastReconcileOk?:boolean;
-  lastReconcileDurationMs?:number;lastReconcileError?:string;lastBalanceAt?:string;lastBalanceError?:string;
-  lastBalancePending?:boolean;readsPaused:boolean;pauseReason?:string;pendingJobs:number;unconfirmedSales:number;
-};
-type Status={
-  activationQueueFaulted?:boolean;
-  mode:string;uptimeSeconds:number;environment:Environment;stream:string;denied:Environment[];
-  priority:{paused:boolean;reason?:string};
-  eventLoop:{maxMs:number;p99Ms:number;utilization:number};
-  server?:{responding:boolean;time:string};
-  environments?:EnvironmentHealth[];
-  storage:{
-    running:boolean;deferred:boolean;deferredAt?:string;deferredReason?:string;error?:string;count:number;
-    databaseBytes:number;walBytes:number;freeBytes:number;
-    last?:{time:number;auto:boolean};checkpoint?:{log:number;checkpointed:number};
-    verification?:{file:string;at:string;integrityOk:boolean;logicalOk:boolean;problems:Array<{code:string;message:string}>};
-    rehearsal?:{at?:string;ok?:boolean;code?:string;keyStatus?:string};
-  };
-};
+// M42: el contrato portable y su adaptador runtime viven en shared/; la
+// respuesta se valida campo a campo antes de pintar el diagnóstico.
+type Status=PublicSystemStatus;
 const envName={real:'Real',testnet:'Testnet',demo:'Prueba local'};
 const mib=(n:number)=>(n/1024**2).toLocaleString('es-CL',{maximumFractionDigits:1})+' MiB';
 const date=(n:number)=>new Date(n).toLocaleString('es-CL',{timeZone:'America/Santiago'});
@@ -51,33 +35,44 @@ export function SystemStatus(){
   const [requestError,setRequestError]=useState('');
   const [sending,setSending]=useState(false);
   const [refresh,setRefresh]=useState(0);
+  const [lastApiError,setLastApiError]=useState<{code?:string;requestId?:string}>({});
+  const [diagnosticCopied,setDiagnosticCopied]=useState(false);
+  const backupRunningRef=useRef(false);
   useEffect(()=>{
-    let active=true,timer:ReturnType<typeof setTimeout>;
-    async function poll(){
-      let delay=15000;
-      try{
-        const next=await api<Status>('/system');
-        if(!next?.storage||!next.eventLoop)throw new Error('Diagnóstico no disponible');
-        if(active){setData(next);setError('');}
-        if(next.storage.running)delay=2500;
-      }catch{if(active)setError('No se pudo actualizar el diagnóstico. Los datos anteriores pueden estar desactualizados.');}
-      if(active)timer=setTimeout(poll,delay);
-    }
-    void poll();
-    return()=>{active=false;clearTimeout(timer);};
+    let active=true;
+    const stop=startVisualPolling({
+      intervalMs:15000,
+      getIntervalMs:()=>backupRunningRef.current?2500:15000,
+      run:async()=>{
+        try{
+          const next=decodePublicSystemStatus(await api<unknown>('/system'));
+          if(!next)throw new Error('Diagnóstico no disponible');
+          if(active){setData(next);setError('');}
+          backupRunningRef.current=!!next.storage.running;
+          return true;
+        }catch(error){if(active){setError('No se pudo actualizar el diagnóstico. Los datos anteriores pueden estar desactualizados.');setLastApiError(publicDiagnosticFromError(error));}return false;}
+      },
+    });
+    return()=>{active=false;stop();};
   },[refresh]);
   async function create(){
     setSending(true);setRequestError('');
-    try{await api('/system/backup',{});}
-    catch(e){setRequestError((e as Error).message);}
+    try{
+      const ack=await api<unknown>('/system/backup',{});
+      const accepted=ack===undefined||!!ack&&typeof ack==='object'&&!Array.isArray(ack)&&(ack as {accepted?:unknown}).accepted===true;
+      if(!accepted)throw new Error('No se pudo confirmar el inicio del respaldo. Revisa el diagnóstico antes de repetirlo.');
+    }
+    catch(e){setRequestError((e as Error).message);setLastApiError(publicDiagnosticFromError(e));}
     finally{setSending(false);setRefresh(id=>id+1);}
   }
   const storage=data?.storage;
   const environmentLabel=envName[data?.environment??'demo'];
   const lastCheck=data?new Date():undefined;
+  const attentionItems=data?deriveAttention({installation:data.installation,backupMarks:storage?.backupMarks,environments:data.environments,denied:data.denied,activationQueueFaulted:data.activationQueueFaulted,priorityPaused:data.priority.paused,storageError:storage?.error,storageRunning:storage?.running,telegram:data.telegram}):[];
+  const diagnosticText=buildDiagnosticText({code:lastApiError.code,requestId:lastApiError.requestId,mode:data?.mode,environment:data?.environment,checkedAt:lastCheck??new Date()});
   return <details className="system-status">
-    <summary>Estado del sistema y respaldos
-      <span>{error?'Sin actualizar':data?.activationQueueFaulted?'Cola de activaciones pausada':storage?.running?'Respaldando…':storage?.error?'Revisar respaldo':
+    <summary>Estado y copias
+      <span>{error?'Sin actualizar':data?.activationQueueFaulted?'Cola de activaciones pausada':storage?.running?'Respaldando…':storage?.error?'Revisar respaldo':storage?.backupMarks?.rehearsalStatus==='pending-or-failed'?'Restauración pendiente o fallida':
         data?.denied.length?'Revisar acceso':storage?.last?'Última copia · '+date(storage.last.time):data?'Sin copias verificadas':'Consultando…'}</span>
     </summary>
     {(error||requestError)&&<p role="alert">{error||requestError}<small>Entorno: {environmentLabel} · Par: sistema · Última comprobación: {lastCheck?date(lastCheck.getTime()):'sin registro'} (Chile) · Acción válida: revisar el diagnóstico o reintentar la actualización.</small></p>}
@@ -91,7 +86,11 @@ export function SystemStatus(){
         <div><dt>Registro de cambios de SQLite</dt><dd>{mib(storage.walBytes)}</dd></div>
         <div><dt>Espacio libre</dt><dd>{(storage.freeBytes/1024**3).toLocaleString('es-CL',{maximumFractionDigits:1})} GiB</dd></div>
         <div><dt>Respaldos locales</dt><dd>{storage.count}{storage.last&&(storage.last.auto?' · Último automático':' · Último manual')}</dd></div>
+        {data.installation&&<div><dt>Acreditación de instalación</dt><dd>{data.installation.status==='blocked'?'Bloqueada':'Acreditada'}{data.installation.reason?` · ${data.installation.reason}`:''}{data.installation.at?` · ${dateValue(data.installation.at)} (Chile)`:data.installation.checkedAt?` · Comprobada ${dateValue(data.installation.checkedAt)} (Chile)`:''}{data.installation.policyPending?` · Política pendiente${data.installation.policyAt?` · ${dateValue(data.installation.policyAt)} (Chile)`:''}`:''}</dd></div>}
       </dl>
+      <section className="system-status-attention" aria-label="Requieren atención"><h3>Requieren atención</h3>
+        {attentionItems.length?<ol>{attentionItems.map(item=><li key={item.key}><strong>{item.title}</strong>{item.environment&&<span> · {item.environment}</span>}{item.evidence&&<small> · Última evidencia: {dateValue(item.evidence)}</small>}<span> · {item.impact}</span><small> Acción válida: {item.action}</small></li>)}</ol>:<p>Sin incidencias que requieran atención.</p>}
+      </section>
       <section className="system-status-environments" aria-label="Estado del servidor y por entorno">
         <h3>Servidor y motores</h3>
         <p><strong>Servidor local responde:</strong> {data.server?.responding?'Sí':data.server?'No':'Sin dato'}{data.server?.time?` · ${dateValue(data.server.time)} (Chile)`:''}. La respuesta HTTP local no confirma que cada motor esté listo para operar.</p>
@@ -120,10 +119,20 @@ export function SystemStatus(){
       {storage.last&&<p>Última copia creada ({storage.last.auto?'automática':'manual'}) · {date(storage.last.time)} (Chile · {ageLabel(storage.last.time)})</p>}
       {storage.verification?<p>Integridad comprobada: {storage.verification.integrityOk?'Sí':'No'} · Relaciones verificadas: {storage.verification.logicalOk?'Sí':'No'} · {dateValue(storage.verification.at)} (Chile){storage.verification.problems.length>0?` · Problemas: ${storage.verification.problems.map(problem=>problem.code).join(', ')}`:''}</p>:<p>Integridad comprobada: sin registro para la última copia</p>}
       {storage.rehearsal?<p>Restauración ensayada: {storage.rehearsal.ok?'correcta':'con observaciones'}{storage.rehearsal.at?` · ${dateValue(storage.rehearsal.at)} (Chile)`:''}{storage.rehearsal.code?` · ${storage.rehearsal.code}`:''}{storage.rehearsal.keyStatus?` · Clave: ${storage.rehearsal.keyStatus}`:''}</p>:<p>Restauración ensayada: sin ensayo registrado</p>}
+      {storage.backupMarks&&<section className="system-status-backup-marks" aria-label="Marcas de copia, subida, restauración y avisos"><h3>Copias y recuperación</h3>
+        <p>Última copia local verificada: {storage.backupMarks.localVerifiedOk?'Sí':'No'}{storage.backupMarks.localVerifiedAt?` · ${dateValue(storage.backupMarks.localVerifiedAt)} (Chile)`:' · sin registro'}.</p>
+        <p>Última subida externa: {storage.backupMarks.externalUploadOk?'Confirmada':'Sin confirmación'}{storage.backupMarks.externalUploadAt?` · ${dateValue(storage.backupMarks.externalUploadAt)} (Chile)`:' · sin registro'}. La subida por sí sola no demuestra que la copia se pueda restaurar.</p>
+        <p>{storage.backupMarks.rehearsalLabel}: {storage.backupMarks.rehearsalProven?'Restauración probada vigente':'sin restauración probada vigente'}{storage.backupMarks.rehearsedAt?` · Último ensayo ${dateValue(storage.backupMarks.rehearsedAt)} (Chile)`:' · sin ensayo registrado'}.</p>
+        <p>Último aviso entregado: {storage.backupMarks.lastAlertDeliveredAt?`${dateValue(storage.backupMarks.lastAlertDeliveredAt)} (Chile)`:'sin registro'}.</p>
+      </section>}
       {storage.error&&<p role="alert">{storage.error}<small>Entorno: {environmentLabel} · Par: sistema · Última comprobación: {date(Date.now())} (Chile) · Acción válida: revisar el respaldo antes de reintentar.</small></p>}
       {storage.deferred&&<p>Respaldo aplazado{storage.deferredAt?` · ${dateValue(storage.deferredAt)} (Chile)`:''}{storage.deferredReason?` · Causa: ${storage.deferredReason}`:''}. Si era manual, vuelve a solicitarlo.</p>}
       <button type="button" className="button secondary" disabled={!!error||sending||storage.running||data.priority.paused} onClick={create}>{storage.running||sending?'Preparando respaldo…':'Crear respaldo ahora'}</button>
     </>}
     <button type="button" className="button secondary" onClick={()=>setRefresh(id=>id+1)}>Actualizar diagnóstico</button>
+    <details className="system-diagnostic-copy"><summary>Copiar diagnóstico</summary>
+      <pre>{diagnosticText}</pre>
+      <button type="button" className="button secondary" onClick={async()=>{try{await navigator.clipboard.writeText(diagnosticText);setDiagnosticCopied(true);}catch{setDiagnosticCopied(false);}}}>{diagnosticCopied?'Copiado':'Copiar diagnóstico'}</button>
+    </details>
   </details>;
 }

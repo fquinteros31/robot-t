@@ -19,6 +19,7 @@ import {
   nextCheckAt,
   openCancellationReason,
   pendingEntryBudget,
+  sessionRiseReached,
   sumFills,
 } from '../shared/engine-policy';
 import { updateDropWindow } from '../shared/drop-window';
@@ -51,7 +52,7 @@ import type { ExecutionReport } from './execution-report';
 import { purchaseTime, readProtectionPeak } from './protection-peaks';
 import { hasCapitalFallback } from '../shared/entry-capital';
 import { accountByScope, identityActive, knownLedgerScope, personalAccountFor } from './profile-identity';
-import { entriesPaused, EntryPauseError, isEntryPauseError } from './entry-pause';
+import { assertEntriesAllowed, entriesPaused, isEntryPauseError } from './entry-pause';
 import { assertTradingOrderAllowed } from './trading-policy';
 
 export class Engine {
@@ -122,7 +123,7 @@ export class Engine {
     );
   }
   get criticalWorkActive(){return this.activating>0||this.scheduleRunning;}
-  private assertEntryAllowed(){if(entriesPaused(this.store))throw new EntryPauseError();}
+  private assertEntryAllowed(){assertEntriesAllowed(this.store);}
   private assertTradingLimit(amount:Decimal.Value,excludeBotId?:string){
     return assertTradingOrderAllowed(this.store,{environment:this.gateway.environment,orderUsdt:amount,excludeBotId,profileId:this.profileKey()});
   }
@@ -1554,7 +1555,7 @@ export class Engine {
   private checkLoopRise(bot:Bot,current:string){
     if(bot.loopRiseStopped)return true;
     if(!bot.config.loop||!bot.config.loopStopRisePercent||!bot.loopSessionStartPrice)return false;
-    if(D(current).lt(D(bot.loopSessionStartPrice).mul(D(1).add(D(bot.config.loopStopRisePercent).div(100)))))return false;
+    if(!sessionRiseReached(current,bot.loopSessionStartPrice,bot.config.loopStopRisePercent))return false;
     bot.loopRiseStopped=true;bot.loopRiseStoppedAt=new Date(this.now()).toISOString();bot.error=loopRiseMessage(bot);
     // Persist the stop intent first so recovery still cancels a pending BUY after a crash.
     this.store.save(bot,'LOOP_SESSION_RISE_LIMIT_REACHED');this.disableLoop(bot);return true;

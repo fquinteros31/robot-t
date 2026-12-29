@@ -11,7 +11,25 @@
 }
 body { background:#091310; color:#e6f0eb }
 :where(a,button,input,select,summary,textarea,[tabindex]):focus-visible {
-  outline:3px solid #94eec7; outline-offset:3px;
+  outline:3px solid var(--focus); outline-offset:3px;
+}
+.skip-link {
+  position:absolute; left:16px; top:-48px; z-index:60;
+  background:var(--surface); color:var(--ink); border:1px solid var(--line);
+  border-radius:var(--radius-control); padding:10px 14px; font-size:13px;
+}
+.skip-link:focus-visible { top:12px }
+.status-message { display:flex; align-items:flex-start; gap:8px; flex-wrap:wrap; padding:12px 14px; margin-bottom:16px; border-radius:var(--radius-control); font-size:13px; line-height:1.6 }
+.status-message-action { width:100% }
+.topbar-more>summary { display:none }
+@media (min-width:701px) {
+  .topbar .topbar-more { display:flex; align-items:center; gap:12px }
+  .topbar-more>*:not(summary) { display:flex; align-items:center }
+}
+.emergency-strip { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+@media (forced-colors:active) {
+  :where(a,button,input,select,summary,textarea,[tabindex]):focus-visible { outline:3px solid Highlight; outline-offset:2px }
+  .button,.preset-conflict { border:1px solid ButtonText }
 }
 .horizontal-shell .sidebar {
   display:flex; align-items:center; flex-flow:row nowrap; gap:clamp(12px,2vw,36px);
@@ -56,7 +74,7 @@ body { background:#091310; color:#e6f0eb }
 .topbar .protection-alert-step .field { display:flex; align-items:center; gap:6px; margin:0; width:auto; color:#b9d1c5; font-size:13px; white-space:nowrap }
 .topbar .protection-alert-step input { width:72px; min-height:38px }
 .protection-alert-step-error { color:#efb68e; font-size:12px }
-.topbar .account-selector[data-mode=real] { background:#402b1c; color:#ffd697; border:1px solid #b87c45 }
+.topbar .account-selector[data-mode=real] { background:var(--real-bg); color:var(--real-text); border:1px solid #b87c45 }
 .horizontal-shell .content { padding:30px clamp(16px,2.2vw,40px) 56px }
 .horizontal-shell .page-heading { align-items:center; margin-bottom:24px; gap:18px }
 .page-heading h1 { line-height:1.16; letter-spacing:-.045em; font-size:clamp(26px,2.5vw,38px) }
@@ -65,7 +83,8 @@ body { background:#091310; color:#e6f0eb }
   font-size:13px; line-height:1.6; color:var(--muted);
 }
 .horizontal-shell .page-heading p { max-width:76ch; margin-top:7px; font-size:14px }
-.horizontal-shell .button { border-radius:8px }
+.horizontal-shell .button { border-radius:var(--radius-control); min-height:var(--control-h) }
+@media (pointer:coarse) { .horizontal-shell .button { min-height:var(--control-h-touch) } }
 .horizontal-shell .page-heading .button,.workspace-settings .button,.login-card .button { font-size:13px; min-height:42px }
 .horizontal-shell .button.primary,.login-card .button.primary {
   color:#0c3225; font-weight:700; background:var(--action); border-color:transparent;
@@ -78,7 +97,7 @@ body { background:#091310; color:#e6f0eb }
 .horizontal-shell :is(.field,.history-filter label,.bstocks-controls label,.backtest-fields label) { color:#c0d4cb; font-size:13px }
 .horizontal-shell .field :is(input,select):not([type=checkbox]):not([type=radio]) { border-radius:8px; color:#edf7f1 }
 .horizontal-shell :is(.settings-card,.metric,.empty-state,.history-card,.capital-panel,.robots-usdt-balance) {
-  border-radius:15px; border-color:var(--line); background-color:var(--surface);
+  border-radius:var(--radius-panel); border-color:var(--line); background-color:var(--surface);
 }
 .horizontal-shell .capital-panel,.horizontal-shell .robots-usdt-balance {
   background:linear-gradient(112deg,#19392e,#10231d 64%); border-color:#315244;
@@ -86,7 +105,7 @@ body { background:#091310; color:#e6f0eb }
 .capital-panel .balance-main { padding-bottom:2px }
 .capital-panel :is(.label,small),.horizontal-shell .metric span,.robots-usdt-balance small { color:#b8cec3; font-size:12px }
 .horizontal-shell .robots-usdt-balance strong { color:#b1f7d4 }
-.horizontal-shell .robots-usdt-balance strong.negative { color:#ff9c95 }
+.horizontal-shell .robots-usdt-balance strong.negative { color:var(--danger-text) }
 .horizontal-shell .metric strong,.capital-panel strong,.robots-usdt-balance strong { font-variant-numeric:tabular-nums }
 .horizontal-shell :is(.bstocks-controls,.history-filter) {
   background:#10201b; border-radius:12px; padding:16px; border:1px solid var(--line);
@@ -137,6 +156,18 @@ body { background:#091310; color:#e6f0eb }
 .workspace-settings #emergency .settings-card>p { margin-bottom:12px }
 .robot-grant { justify-content:space-between; padding:12px; font-size:13px; background:#173f2d; border-radius:10px; color:var(--accent) }
 .invitations-card form { display:grid; grid-template-columns:1fr 1fr auto; align-items:end; gap:10px }
+.settings-group-heading { font-size:15px; margin:6px 0 0; color:var(--accent) }
+.settings-summary-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:10px 18px; margin:0 0 12px }
+.settings-summary-list>div { display:grid; gap:2px }
+.settings-summary-list dt { font-size:11px; color:#b0cbbc }
+.settings-summary-list dd { margin:0; font-size:13px; color:#f0fcf6; overflow-wrap:anywhere }
+.replacement-steps { display:flex; flex-wrap:wrap; align-items:center; gap:6px; list-style:none; margin:14px 0 0; padding:0; font-size:13px; color:#b0cbbc }
+.replacement-steps .is-current { color:#f0fcf6; font-weight:600 }
+.replacement-steps .is-done { color:#7fd6a8 }
+.replacement-review-details { display:grid; gap:6px; margin:8px 0 }
+.replacement-review-details>div { display:flex; flex-wrap:wrap; gap:4px 10px }
+.replacement-review-details dt { font-size:12px; color:#b0cbbc }
+.replacement-review-details dd { margin:0; font-size:13px; color:#f0fcf6 }
 .workspace-settings .stop-profiles .presets-scroll { max-height:420px; overflow:auto }
 .workspace-settings .stop-profile-table th { position:sticky; top:0; background:#193229; z-index:1 }
 .workspace-settings .stop-profile-table :is(input:not([type=checkbox]),select) { border:1px solid #395648; border-radius:6px; padding:7px; background:#0b1813; font-size:13px; min-width:90px }
@@ -178,9 +209,15 @@ body { background:#091310; color:#e6f0eb }
   .profile-link { max-width:35vw }
   .horizontal-shell .topbar { padding-block:10px; justify-content:space-between }
   .topbar .account-selector { order:1; max-width:55%; margin:0 }
-  .topbar .sound-toggle { order:2; margin:0; font-size:12px }
+  .topbar .emergency-pause-button { order:2; margin:0 }
   .topbar .daily-pnl { order:3; width:100%; justify-content:space-between; gap:6px; font-size:12px; padding-top:8px; border-top:1px solid var(--line) }
-  .topbar .protection-alert-step { order:4; width:100% }
+  /* M11: the <details> is the breakdown's containing block; make it full-width (keeping "Desglose" right-aligned) so the panel anchored at left:0 stays inside the viewport at 512/320/180px. */
+  .topbar .daily-pnl-details { flex-basis:100%; width:100%; text-align:right }
+  .topbar .daily-pnl-breakdown { inset-inline:0 auto; left:0; right:auto }
+  .topbar .topbar-more { order:4; width:100% }
+  .topbar .topbar-more>summary { display:block; cursor:pointer; font-size:13px; padding-block:6px }
+  .topbar .sound-toggle { margin:0; font-size:12px }
+  .topbar .protection-alert-step { width:100% }
   .horizontal-shell .content { padding-top:22px }
   .horizontal-shell .page-heading { align-items:flex-start; gap:14px; flex-wrap:wrap; margin-bottom:18px }
   .horizontal-shell .page-heading p { max-width:none; font-size:13px }
@@ -208,4 +245,169 @@ body { background:#091310; color:#e6f0eb }
   .topbar .daily-pnl { font-size:11px }
   .horizontal-shell .settings-grid .segmented { width:100%; display:grid; grid-template-columns:1fr 1fr }
   .horizontal-shell .page-heading .button { padding-inline:12px }
+}
+/* M15 table views: same subset in header and body via data-column. */
+.presets-table[data-view="operacion"] :is(th,td)[data-column="probability"],
+.presets-table[data-view="operacion"] :is(th,td)[data-column="session"],
+.presets-table[data-view="operacion"] :is(th,td)[data-column="retorno_1d"],
+.presets-table[data-view="operacion"] :is(th,td)[data-column="racha_roja"] { display:none }
+.presets-table[data-view="mercado"] :is(th,td)[data-column="start"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="capital"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="trailing"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="cancelDrop"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="pursuit"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="repeatWindow"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="exit"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="pnl"],
+.presets-table[data-view="mercado"] :is(th,td)[data-column="lastExecution"] { display:none }
+.presets-table[data-view="operacion"] { min-width:980px }
+.presets-table[data-view="mercado"] { min-width:720px }
+.mobile-complete-toggle { display:none }
+/* M16: on phones the same single table renders as cards (no duplicate controls). The toggle cell, its button and the selection bar only exist visually at ≤700px. */
+.mobile-details-toggle { display:none }
+.mobile-selection-bar { display:none }
+.presets-table :is(th,td)[data-column="detailsToggle"] { display:none }
+@media (max-width:700px) {
+  .mobile-complete-toggle { display:inline-flex }
+  /* Fixed selection bar with safe area; the panel reserves room so it never covers the last card. */
+  .mobile-selection-bar { display:flex; position:fixed; left:10px; right:10px; bottom:0; z-index:60; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border:1px solid var(--line); border-radius:12px 12px 0 0; background:#10261c; box-shadow:0 -8px 24px #0009 }
+  .mobile-selection-bar [role="status"] { flex-basis:100%; font-weight:700 }
+  .mobile-selection-bar [role="alert"] { flex-basis:100%; font-size:12px; color:#f0a08a }
+  .mobile-selection-bar .button { flex:1 1 120px; min-height:40px; justify-content:center }
+  .presets-panel.mobile-selection-active { padding-bottom:calc(132px + env(safe-area-inset-bottom)) }
+  .presets-panel:not(.force-complete) .presets-scroll { overflow:visible; border:0; background:transparent }
+  .presets-panel:not(.force-complete) .presets-table { display:block; width:100%; min-width:0 }
+  .presets-panel:not(.force-complete) .presets-table thead { display:none }
+  .presets-panel:not(.force-complete) .presets-table tbody { display:flex; flex-direction:column; gap:12px }
+  .presets-panel:not(.force-complete) .presets-table tbody tr { display:flex; flex-wrap:wrap; gap:10px 12px; padding:14px 12px; border:1px solid var(--line); border-radius:12px; background:#0e1c16 }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.picked-row { background:#122a20; border-color:#58c590 }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.picked-row>:is(td,th) { background:transparent }
+  .presets-panel:not(.force-complete) .presets-table tbody :is(td,th) { position:static; box-shadow:none; width:auto; min-width:0; padding:0; border:0; background:transparent; overflow-wrap:anywhere }
+  .presets-panel:not(.force-complete) .presets-table .mobile-row-status { display:none }
+  /* Primary columns stay visible in card mode even when the M15 view hides them on desktop. */
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="sortOrder"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="symbol"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="start"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="capital"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="exit"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="status"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="pnl"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="controls"] { display:block }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="sortOrder"] { order:1; flex:0 0 auto; display:flex; align-items:center; gap:8px }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="symbol"] { order:2; flex:1 1 110px }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="status"] { order:3; flex:0 1 auto; max-width:46% }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="start"] { order:4; flex:1 1 42% }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="capital"] { order:5; flex:1 1 42% }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="exit"] { order:6; flex:1 1 42% }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="pnl"] { order:7; flex:1 1 42% }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="detailsToggle"] { order:8; flex:1 1 100%; display:block }
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="controls"] { order:10; flex:1 1 100% }
+  .presets-panel:not(.force-complete) .presets-table .pick-robot { margin:0; flex:0 0 auto }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="start"]::before,
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="capital"]::before,
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="exit"]::before,
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="status"]::before,
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="pnl"]::before { display:block; margin-bottom:4px; font-size:10px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:#95aa9d }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="start"]::before { content:"Inicio" }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="capital"]::before { content:"Monto" }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="exit"]::before { content:"Salida" }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="status"]::before { content:"Estado" }
+  .presets-panel:not(.force-complete) .presets-table :is(td,th)[data-column="pnl"]::before { content:"P/L abierto · Últimas 3" }
+  /* Details panel: rules, executions and market columns, only when the row is expanded. */
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="trailing"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="cancelDrop"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="pursuit"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="repeatWindow"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="active"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="probability"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="session"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="retorno_1d"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="racha_roja"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr :is(td,th)[data-column="lastExecution"] { display:none }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="trailing"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="cancelDrop"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="pursuit"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="repeatWindow"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="active"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="probability"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="session"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="retorno_1d"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="racha_roja"],
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="lastExecution"] { display:block; order:9; flex:1 1 100%; border-top:1px solid var(--line); padding-top:10px }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="trailing"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="cancelDrop"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="pursuit"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="repeatWindow"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="active"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="probability"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="session"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="retorno_1d"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="racha_roja"]::before,
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="lastExecution"]::before { display:block; margin-bottom:4px; font-size:10px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:#95aa9d }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="trailing"]::before { content:"Entrada · trailing y activación" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="cancelDrop"]::before { content:"Límites del open y plazo" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="pursuit"]::before { content:"Persecución por caída" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="repeatWindow"]::before { content:"Repetición · ventana y compras" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="active"]::before { content:"Activo · en ejecución" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="probability"]::before { content:"Probabilidad" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="session"]::before { content:"Sesión" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="retorno_1d"]::before { content:"Retornos 1 y 3 días" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="racha_roja"]::before { content:"Racha roja · mov. fuerte" }
+  .presets-panel:not(.force-complete) .presets-table tbody tr.details-open :is(td,th)[data-column="lastExecution"]::before { content:"Última ejecución" }
+  .mobile-details-toggle { display:inline-flex; width:100%; min-height:40px; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; border:1px solid var(--line); border-radius:9px; background:#12261c; color:#e5eee8; font:inherit; font-weight:700; cursor:pointer }
+  .mobile-details-toggle::after { content:"▾" }
+  .mobile-details-toggle[aria-expanded="true"]::after { content:"▴" }
+  /* Card actions: primary/pending-exit actions full width; with two or fewer buttons everything stacks full width instead of squeezed halves. */
+  .presets-panel:not(.force-complete) .presets-table .table-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; min-width:0 }
+  .presets-panel:not(.force-complete) .presets-table .table-actions .button { width:100%; min-height:40px; justify-content:center }
+  .presets-panel:not(.force-complete) .presets-table .table-actions .primary,
+  .presets-panel:not(.force-complete) .presets-table .table-actions .danger,
+  .presets-panel:not(.force-complete) .presets-table .table-actions .review-exit-button { grid-column:1/-1 }
+  .presets-panel:not(.force-complete) .presets-table .table-actions:not(:has(> button:nth-child(3))) { grid-template-columns:minmax(0,1fr) }
+  .presets-panel:not(.force-complete) .presets-table .table-actions:not(:has(> button:nth-child(3))) .button { grid-column:1/-1 }
+  .presets-panel:not(.force-complete) .presets-table .delete-actions>small { grid-column:1/-1 }
+}
+/* M29: guide index/search and CSV import preview aids. */
+.guide-index ul { display:flex; flex-wrap:wrap; gap:6px 14px; margin:0 0 16px; padding-left:18px }
+.guide-index a { color:var(--action); text-decoration:none }
+.guide-index a:hover { text-decoration:underline }
+.guide-search { display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px }
+.guide-search label { font-weight:700 }
+.guide-search input { flex:1 1 280px; min-width:0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink) }
+.guide-search .hint { flex-basis:100% }
+.guide-search-results { flex-basis:100%; margin:0; font-weight:700 }
+.guide-table tr:target { background:#1d3329 }
+.guide-example .button { margin:2px 0 10px }
+.csv-error-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin-top:8px }
+.csv-error-actions a { color:inherit; font-weight:700 }
+.csv-rule-panel { margin-top:10px; padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink) }
+.csv-rule-panel:focus { outline:3px solid var(--accent); outline-offset:2px }
+.csv-preview-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0 }
+.csv-preview-filters .button { min-height:36px; padding:8px 12px }
+.csv-preview-filters .hint { flex-basis:100% }
+.csv-correct-row { margin-top:6px; min-height:34px; padding:7px 10px }
+.csv-preview-row-target td { background:#1d3329 }
+.presets-table tr:focus { outline:3px solid var(--accent); outline-offset:-3px }
+/* M25: bStocks column groups, two-line updated time, mobile priority columns. */
+.bstocks-table .bstocks-group-row th { text-align:center; white-space:nowrap }
+.bstock-time { display:block; white-space:nowrap }
+@media (max-width:700px) {
+  .bstocks-table .bstocks-group-row { display:none }
+  .bstocks-table table { min-width:0 }
+  .bstocks-table .bstock-robots { min-width:110px }
+  .bstocks-table :is(th,td)[data-column="probability"],
+  .bstocks-table :is(th,td)[data-column="retorno_1d"],
+  .bstocks-table :is(th,td)[data-column="retorno_3d"],
+  .bstocks-table :is(th,td)[data-column="sessionLowDistance"],
+  .bstocks-table :is(th,td)[data-column="sessionRetracement"],
+  .bstocks-table :is(th,td)[data-column="interval"],
+  .bstocks-table :is(th,td)[data-column="intervalLowDistance"],
+  .bstocks-table :is(th,td)[data-column="intervalRetracement"],
+  .bstocks-table :is(th,td)[data-column="distance"],
+  .bstocks-table :is(th,td)[data-column="athDistance"],
+  .bstocks-table :is(th,td)[data-column="atlDistance"],
+  .bstocks-table :is(th,td)[data-column="streak"],
+  .bstocks-table :is(th,td)[data-column="movimiento_fuerte_5d"],
+  .bstocks-table :is(th,td)[data-column="volume"],
+  .bstocks-table :is(th,td)[data-column="at"] { display:none }
 }

@@ -24,6 +24,9 @@ import type { AuthService } from './auth';
 import { ActionApproval, type WebAuthnAdapter } from './action-approval';
 import { ProductionStartupGate, type ProductionReadinessReport } from './production-config';
 import type { AccountClaimGuard } from './account-registry';
+import type { EngineSendClient } from './engine-read';
+import type { EngineScope } from './worker-access';
+import type { Environment } from '../shared/types';
 
 export interface ProfileContextOptions {
   sharedQueue?: BacktestWorkQueue;
@@ -52,6 +55,9 @@ export interface ProfileContextOptions {
   startupGate?: { evaluate: () => Promise<ProductionReadinessReport> | ProductionReadinessReport; lockReason?: string };
   onShutdown?: () => Promise<void>;
   onCoordinatedShutdown?: () => void;
+  separatedMode?: boolean;
+  privateEngineClient?: EngineSendClient;
+  resolveEngineScope?: (environment: Environment) => EngineScope;
 }
 
 export interface ProfileContext {
@@ -141,6 +147,9 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     registryProfileId: options.profileId,
     actionApproval,
     onShutdown: options.onShutdown,
+    separatedMode: options.separatedMode,
+    privateEngineClient: options.privateEngineClient,
+    resolveEngineScope: options.resolveEngineScope,
   });
   const { app, activationQueue, afterSaleStarts } = createdApp;
   const startupGate = options.startupGate

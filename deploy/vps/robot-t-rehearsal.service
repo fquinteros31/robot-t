@@ -1,0 +1,27 @@
+[Unit]
+Description=Ensayo de recuperación de robot-t en destino vacío (manual, sin arranque automático)
+# M49 point 3: rehearsing a restore must never run alongside production,
+# never reach the order network, and never start at boot. This unit has no
+# [Install] section on purpose: it only runs when an operator starts it by
+# hand after preparing an empty destination. PrivateNetwork gives the
+# rehearsal no external network at all (order network disabled).
+Conflicts=robot-t.service
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=robot-t
+WorkingDirectory=/opt/robot-t/current
+EnvironmentFile=/etc/robot-t/private/rehearsal.env
+ExecStart=/bin/sh -c '/usr/bin/node --import tsx scripts/restore-rehearsal.mjs "$REHEARSAL_SOURCE" "$REHEARSAL_DESTINATION" --record "$REHEARSAL_RECORD"'
+StateDirectory=robot-t-backup
+StateDirectoryMode=0755
+UMask=0077
+TimeoutStartSec=30min
+PrivateTmp=true
+PrivateNetwork=true
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/robot-t /var/lib/robot-t-keys
+CapabilityBoundingSet=

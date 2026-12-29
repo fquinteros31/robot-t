@@ -213,3 +213,20 @@ test('optimization and individual backtests reuse persisted dates when only robo
     assert.match(second.historySource!,/2 días desde caché local, 0 descargados/);assert.equal(first.combinations,second.combinations);assert.equal(reads,2);
   }finally{await dir.close();}
 });
+
+test('snapshot reports bounded memory and disk counts without retaining flights after reads settle',async()=>{
+  const dir=await directory();
+  try{
+    const cache=new BacktestHistoryCache(dir.path,undefined,8);
+    const session=await cache.session('10:30:00','10:30:04');
+    await session.read(query,async()=>rows());
+    const afterOne=cache.snapshot();
+    assert.equal(afterOne.memoryEntries,1);assert.equal(afterOne.memorySamples,4);assert.equal(afterOne.inFlight,0);
+    assert.equal(afterOne.diskFiles,1);assert.ok(afterOne.diskBytes>0);assert.ok(afterOne.memorySamples<=afterOne.maxMemorySamples);
+    await session.read({...query,symbol:'SNAPSHOT2USDT'},async()=>rows());
+    await session.read({...query,symbol:'SNAPSHOT3USDT'},async()=>rows());
+    const afterEviction=cache.snapshot();
+    assert.ok(afterEviction.memorySamples<=8,'memory samples stay within the configured budget');
+    assert.equal(afterEviction.inFlight,0);
+  }finally{await dir.close();}
+});

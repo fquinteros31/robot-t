@@ -1,10 +1,60 @@
+import { createHash } from 'node:crypto';
 import type { ActivationJob } from '../shared/activations';
 import { activationPending } from '../shared/activations';
 import { isActiveRun, presetExecuting } from '../shared/execution-state';
 import { newestRunFirst } from '../shared/robot-kind';
 import { presetIdentity } from '../shared/robot-kind';
-import type { Environment, RobotPresetView } from '../shared/types';
+import { LIVE_PROPAGATED_FIELDS } from '../shared/config-dependencies';
+import type { Bot, Environment, MarketChanges, RobotPreset, RobotPresetView, SessionProbability } from '../shared/types';
 import { Store } from './store';
+
+// M35: protected positions visible to the current profiles (legacy full rows).
+export function protectedPositions(store:Store,resolveProfile?:(environment:Environment)=>string|undefined):Bot[]{
+  return store.liveBots().filter(bot=>(!!bot.config.stopProtection||bot.manualSaleWatch)&&!!bot.buyCost&&store.profileVisible(bot.id,resolveProfile?.(bot.environment)));
+}
+
+// M35 measurement: with live price ticks the engine saves each protected bot
+// about once per second (seenAt gate), so botRevision() changes between
+// consecutive 1s polls in essentially every live round; it only stays stable
+// when no tick/step saves bots. The version below follows that revision (plus
+// attribution and the operational profile identity), so the short-circuit
+// mainly saves the payload in quiet periods. In live periods the saving comes
+// from the trimmed DTO in stopProtectionPositionView instead.
+export function protectionPositionsVersion(store:Store,epoch:string,resolveProfile?:(environment:Environment)=>string|undefined):string{
+  const scopes=(['demo','testnet','real'] as const).map(environment=>[environment,resolveProfile?.(environment)??null]);
+  return createHash('sha256').update(JSON.stringify([epoch,store.botRevision(),store.attributionRevision(),scopes])).digest('hex');
+}
+
+// Fields read by the positions page and its shared helpers (edition,
+// calculations and sale resolution). Everything else (entry internals,
+// realised/fees, loop runtime, lifecycle duplicates) is dropped from the
+// versioned DTO; the legacy array response keeps full Bot rows.
+const POSITION_DTO_FIELDS=['id','presetId','environment','config','status','createdAt','updatedAt','tradingDisabled','userStopRequested','externalExit','manualPosition','manualSaleWatch','buyCost','sellableQty','averageBuyPrice','price','priceUpdatedAt','priceError','error','entryOrder','exitOrder','exitOrderHistory','stopProtection','loopCumulativePnlPercent','loopCumulativePnlUsdt'] as const;
+export function stopProtectionPositionView(bot:Bot):Bot{
+  const view:Record<string,unknown>={};
+  for(const field of POSITION_DTO_FIELDS){
+    const value=(bot as unknown as Record<string,unknown>)[field];
+    if(value!==undefined)view[field]=value;
+  }
+  if(bot.exitParams?.trailingDelta!==undefined)view.exitParams={trailingDelta:bot.exitParams.trailingDelta};
+  return view as unknown as Bot;
+}
+
+// M04 market complement of a preset row: the only fields the client merges
+// over the operational state view, plus the identity they are guarded by.
+export interface PresetMarketRow{
+  id:string;environment:Environment;revision?:number;updatedAt:string;
+  config:{symbol:string;loop?:boolean};
+  changes:MarketChanges;marketOpeningTime?:string;probability?:SessionProbability;probabilityError?:string;marketError?:string;
+}
+
+// Market data version, kept separate from the bots revision: it hashes only
+// the projection rows (identity + market snapshot values) and the instance.
+export function presetMarketVersion(epoch:string,rows:readonly PresetMarketRow[]):string{
+  return createHash('sha256').update(JSON.stringify([epoch,rows])).digest('hex');
+}
+
+export type PresetMarketIdentitySource=Pick<RobotPreset,'id'|'environment'|'revision'|'updatedAt'|'config'>;
 
 export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=store.presets(),resolveProfile?:(environment:Environment)=>string|undefined):RobotPresetView[]{
   const active=new Map<string,ReturnType<Store['activeBots']>[number]>();
@@ -14,10 +64,11 @@ export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=sto
     active.set(bot.presetId,bot);
   }
   const pending=new Set(jobs.filter(activationPending).map(job=>job.presetId));
-  return presets.map(preset=>{
-    const profile=resolveProfile?.(preset.environment);
+  const summaries=store.presetRunSummaries(presets.map(preset=>({presetId:preset.id,environment:preset.environment,profileId:resolveProfile?.(preset.environment)})));
+  return presets.map((preset,index)=>{
     const activeRun=active.get(preset.id),activationPending=pending.has(preset.id);
-    const view:RobotPresetView={...preset,latestRun:store.latestPresetRun(preset.id,preset.environment,profile),...store.presetRunHistory(preset.id,preset.environment,profile),activeRun,activationPending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!activationPending,changes:{}};
+    const summary=summaries[index];
+    const view:RobotPresetView={...preset,latestRun:summary.latestRun,lastRun:summary.lastRun,lastExecutionAt:summary.lastExecutionAt,recentResults:summary.recentResults,activeRun,activationPending,canPlay:!preset.afterSale&&!preset.loopEnabled&&!activeRun&&!activationPending,changes:{}};
     view.executing=presetExecuting(view);return view;
   });
 }
@@ -35,25 +86,10 @@ function propagateLiveConfiguration(store:Store,fresh:ReturnType<Store['preset']
     const before=JSON.stringify(bot);
     const next=structuredClone(bot);
     const config=result.config,previousWait=next.config.loopBuyWaitMinutes;
-    next.config.loopMaxBuys=config.loopMaxBuys;
-    next.config.loopMaxLossPercent=config.loopMaxLossPercent;
-    next.config.loopStopRisePercent=config.loopStopRisePercent;
-    next.config.loopBuyWaitMinutes=config.loopBuyWaitMinutes;
-    next.config.loopEntryTimeoutSeconds=config.loopEntryTimeoutSeconds;
-    next.config.loopActivationDropPercent=config.loopActivationDropPercent;
-    next.config.loopDropReference=config.loopDropReference;
-    next.config.loopDropWindowMinutes=config.loopDropWindowMinutes;
-    next.config.nearLow=config.nearLow?structuredClone(config.nearLow):undefined;
-    next.config.cancelDropPercent=config.cancelDropPercent;
-    next.config.cancelRisePercent=config.cancelRisePercent;
-    next.config.cancelRiseMode=config.cancelRiseMode;
-    next.config.cancelOpenDropPercent=config.cancelOpenDropPercent;
-    next.config.cancelOpenDropMode=config.cancelOpenDropMode;
-    next.config.weaknessPercent=config.weaknessPercent;
-    next.config.activationTimeoutSeconds=config.activationTimeoutSeconds;
-    next.config.cancelAfterMinutes=config.cancelAfterMinutes;
-    next.config.pullback=config.pullback?structuredClone(config.pullback):undefined;
-    next.config.pursuit=config.pursuit?structuredClone(config.pursuit):undefined;
+    for(const field of LIVE_PROPAGATED_FIELDS){
+      const fieldValue=config[field];
+      (next.config as unknown as Record<string,unknown>)[field]=fieldValue&&typeof fieldValue==='object'?structuredClone(fieldValue):fieldValue;
+    }
     if(config.loop){
       const count=next.loopBuyCount??0;
       const blockedElsewhere=!!next.loopRiseStopped||!!next.userStopRequested||!!next.generalCancelRequested;

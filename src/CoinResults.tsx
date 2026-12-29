@@ -1,6 +1,6 @@
 import { CoinCharts } from './CoinCharts';
 import { amount, compactAmount, exactAmount, precise, tone } from './coin-format';
-import { coinPageSize,matchesOrigin,type CoinStats,type CoinSource,type CoinOrigin } from '../shared/coin-stats';
+import { coinDayHasClosings,coinPageSize,matchesOrigin,type CoinStats,type CoinSource,type CoinOrigin } from '../shared/coin-stats';
 import type { ProtectionHistoryEntry,ProtectionHistoryRead } from '../shared/protection-activity';
 import { displayPrice, displayQuantity, displayUsdt } from './format-number';
 import type { Environment } from '../shared/types';
@@ -63,13 +63,17 @@ function Distribution({data,origin}:{data:CoinStats;origin:CoinOrigin}){
   </aside>;
 }
 
-export function CoinResults({data,origin,environment,from,selectedDay,onSelectedDayChange,history}:{
-  data:CoinStats;origin:CoinOrigin;environment:Environment;from:string;selectedDay?:string;onSelectedDayChange:(day:string)=>void;history?:ProtectionHistoryRead;
+export function CoinResults({data,origin,environment,from,to,selectedDay,onSelectedDayChange,history,markersByDay}:{
+  data:CoinStats;origin:CoinOrigin;environment:Environment;from:string;to?:string;selectedDay?:string;onSelectedDayChange:(day:string)=>void;history?:ProtectionHistoryRead;markersByDay?:Array<{day:string;count:number}>;
 }){
   const {summary:s,days,since,capturing,coverage}=data;
   const historyDays=new Map<string,number>();
-  for(const entry of history?.entries??[]){
-    if(entry.kind==='tier'||entry.kind==='reached'||entry.kind==='sale')historyDays.set(entry.day,(historyDays.get(entry.day)??0)+1);
+  if(markersByDay){
+    for(const marker of markersByDay)historyDays.set(marker.day,marker.count);
+  }else{
+    for(const entry of history?.entries??[]){
+      if(entry.kind==='tier'||entry.kind==='reached'||entry.kind==='sale')historyDays.set(entry.day,(historyDays.get(entry.day)??0)+1);
+    }
   }
   const partial=origin!=='robot'&&environment!=='demo'&&(coverage?coverage.status==='partial'||coverage.status==='unknown':(!since||chileDay(new Date(since).toISOString())>=from||!capturing));
   const estimated=!!(s.incompleteFees||s.interrupted);
@@ -77,6 +81,7 @@ export function CoinResults({data,origin,environment,from,selectedDay,onSelected
   const incomplete=!!(partial||s.pending||s.missingCost||coverage?.degraded);
   return <>
     <section className="coin-box coin-summary" aria-label="Rendimiento realizado">
+      <div className="coin-section-title"><h2>Resultados del período</h2><span>Hora de Chile</span></div>
       {s.completed?<div className="coin-metrics">
         <div><span>Resultado neto <small>USDT</small>
           {(incomplete||estimated)&&<a href="#coin-coverage">{incomplete?'Parcial':'Estimado'}</a>}</span>
@@ -88,8 +93,9 @@ export function CoinResults({data,origin,environment,from,selectedDay,onSelected
       </div>:<div className="coin-blank" role="status"><Icon name="chart" size={30}/>
         <div><h2>Sin resultados realizados</h2><p>Prueba otro período u origen. Las compras abiertas aún no cuentan como cierres.</p></div></div>}
     </section>
-    {!!days.length&&<div className="coin-analysis">
-      <CoinCharts days={days} selectedDay={selectedDay} onSelectedDayChange={onSelectedDayChange} historyDays={historyDays}/>
+    {incomplete&&<p className="coin-warning">Cobertura incompleta: revisa el detalle del cálculo.</p>}{estimated&&!incomplete&&<p className="coin-warning">Resultado estimado: revisa el detalle del cálculo.</p>}
+    {days.some(coinDayHasClosings)&&<div className="coin-analysis">
+      <CoinCharts days={days} selectedDay={selectedDay} onSelectedDayChange={onSelectedDayChange} historyDays={historyDays} from={from} to={to} missingDayRanges={data.missingDayRanges}/>
       <Distribution data={data} origin={origin}/>
     </div>}
     <section className="coin-box coin-coverage" id="coin-coverage" aria-label="Detalle del cálculo">
@@ -115,18 +121,31 @@ export function CoinResults({data,origin,environment,from,selectedDay,onSelected
   </>;
 }
 
-export function CoinTimeline({history}:{history:ProtectionHistoryRead}){
+export function CoinTimeline({history}:{history:import('./useProtectionHistory').ProtectionHistoryView}){
+  const data=history.data;
   return <section className="coin-box coin-timeline" aria-label="Historial de tramos">
-    <div className="coin-section-title"><h2><Icon name="shield" size={18}/>Historial de tramos ({history.count})</h2><span>Período seleccionado · Todos los orígenes</span></div>
-    {history.count?<><p>{history.entries.length<history.count?'Se muestran '+history.entries.length+' de '+history.count+' eventos. ':''}
-      {history.coverage.oldestAt?'Disponible desde '+date(new Date(history.coverage.oldestAt).toISOString()):''}
-      {history.coverage.truncated?' · Cobertura anterior desconocida. Se conservan hasta 180 días y 100.000 eventos por perfil.':''}</p>
-      <ol className="coin-history-list" tabIndex={0} role="region" aria-label="Cronología de tramos">
-        {history.entries.map(entry=><li key={entry.id}>
-          <time>{date(new Date(entry.at).toISOString())}</time><span>{historyLabel(entry)}</span>
-        </li>)}
-      </ol>
-    </>:<p role="status">Sin eventos de tramos registrados para esta moneda en el período.</p>}
+    <div className="coin-section-title"><h2><Icon name="shield" size={18}/>Historial de tramos · todos los orígenes ({data?.count??0})</h2><span>Período seleccionado</span></div>
+    {history.status==='loading'&&!data&&<p role="status">Consultando historial de tramos…</p>}
+    {history.status==='error'&&!data&&<><p className="alert" role="alert">{history.error}</p>
+      <button type="button" className="button secondary" onClick={history.retry}>Reintentar historial de tramos</button></>}
+    {data&&<>
+      {history.error&&<p className="alert" role="alert">{history.error} <button type="button" className="button secondary" onClick={history.retry}>Reintentar historial de tramos</button></p>}
+      {history.stale&&<p role="status">Hay cambios más recientes mientras recorres el historial. <button type="button" className="button secondary" onClick={history.resetToFirst}>Actualizar desde el inicio</button></p>}
+      {history.markersPartial&&<p role="status">Marcadores parciales: el gráfico puede no mostrar todos los días con tramos.</p>}
+      {data.count?<><p>{history.rangeLabel?'Eventos '+history.rangeLabel+'. ':''}
+        {data.coverage.oldestAt?'Disponible desde '+date(new Date(data.coverage.oldestAt).toISOString()):''}
+        {data.coverage.truncated?' · Cobertura anterior desconocida. Se conservan hasta 180 días y 100.000 eventos por perfil.':''}</p>
+        <ol className="coin-history-list" tabIndex={0} role="region" aria-label="Cronología de tramos">
+          {data.entries.map(entry=><li key={entry.id}>
+            <time>{date(new Date(entry.at).toISOString())}</time><span>{historyLabel(entry)}</span>
+          </li>)}
+        </ol>
+      </>:<p role="status">Sin eventos de tramos registrados para esta moneda en el período.</p>}
+    </>}
+    {data&&<div className="coin-pager">
+      <button type="button" disabled={!history.canPrev||history.loading} onClick={history.goPrev}>Anteriores</button>
+      <button type="button" disabled={!history.canNext||history.loading} onClick={history.goNext}>Siguientes</button>
+    </div>}
   </section>;
 }
 

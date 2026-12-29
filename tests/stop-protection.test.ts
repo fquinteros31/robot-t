@@ -14,6 +14,7 @@ import { simulateBacktestDay } from '../server/backtest';
 import { parseExecutionReport } from '../server/execution-report';
 import { robotIssues } from '../shared/robot-issues';
 import { removeStoppedTracking } from '../server/history';
+import { applyVersionedPositions, versionedPositionsPath } from '../src/StopProtection';
 
 const symbol='SOLUSDT';
 const info=demoSymbols.find(item=>item.symbol===symbol)!;
@@ -834,6 +835,45 @@ test('the twenty-fifth tranche can activate and a twenty-sixth row is rejected',
   const full=profile(...Array.from({length:25},(_,index):ProtectionTier=>({rise:index+1,mode:'stop',gain:index})));
   assert.equal(reachedTier(full,'100','125'),24);
   assert.equal(stopProtectionProfileSchema.safeParse({...full,tiers:[...full.tiers,null]}).success,false);
+});
+
+test('M35 botRevision changes on a live-price save and stays stable without saves',()=>{
+  const store=new Store(':memory:');
+  try{
+    const now='2026-10-09T13:00:00Z';
+    const bot={id:randomUUID(),environment:'demo',config,status:'MONITORING_ONLY',capitalReserved:'50',entryClientId:'buy',exitClientId:'sell',entrySubmitted:true,exitSubmitted:true,tradingDisabled:true,buyCost:'100',createdAt:now,updatedAt:now} as Bot;
+    store.save(bot);
+    const afterCreate=store.botRevision();
+    assert.equal(store.botRevision(),afterCreate,'no save, no revision change');
+    store.save({...bot,price:'101',priceUpdatedAt:now});
+    assert.notEqual(store.botRevision(),afterCreate,'a save with only live price fields bumps the revision');
+  }finally{store.close();}
+});
+
+test('M35 versioned positions read: keep same profile+version, replace with rows (including empty), reload unknown without rows',()=>{
+  const held={profile:'profile-a',version:'v1'};
+  assert.deepEqual(applyVersionedPositions(held,'profile-a',{version:'v1'}),{action:'keep',held});
+  assert.deepEqual(applyVersionedPositions(held,'profile-a',{version:'v2'}),{action:'reload',held:undefined});
+  assert.deepEqual(applyVersionedPositions(held,'profile-b',{version:'v1'}),{action:'reload',held:undefined});
+  assert.deepEqual(applyVersionedPositions(undefined,'profile-a',{version:'v9'}),{action:'reload',held:undefined});
+  // A present empty list is a valid full answer: it clears the rows.
+  assert.deepEqual(applyVersionedPositions(held,'profile-a',{version:'v2',positions:[]}),{action:'replace',held:{profile:'profile-a',version:'v2'},positions:[]});
+  const positions=[{id:'p1'}];
+  assert.deepEqual(applyVersionedPositions(held,'profile-b',{version:'v3',positions}),{action:'replace',held:{profile:'profile-b',version:'v3'},positions});
+  assert.deepEqual(applyVersionedPositions(held,'profile-a',{positions:[]}),{action:'reload',held:undefined});
+  assert.deepEqual(applyVersionedPositions(held,'profile-a',[{id:'p1'}]),{action:'reload',held:undefined});
+  assert.equal(versionedPositionsPath(undefined,'profile-a'),'/stop-protection/positions?view=versioned');
+  assert.equal(versionedPositionsPath({profile:'profile-b',version:'v1'},'profile-a'),'/stop-protection/positions?view=versioned');
+  assert.equal(versionedPositionsPath({profile:'profile-a',version:'v1'},'profile-a'),'/stop-protection/positions?view=versioned&since=v1');
+});
+
+test('position reads accept legacy arrays and clear the held version',()=>{
+  const held={profile:'profile-a',version:'v1'};
+  const positions=[{id:'p1',environment:'demo',status:'MONITORING_ONLY',config}];
+  const decision=applyVersionedPositions(held,held.profile,positions);
+  assert.deepEqual(decision,{action:'replace',held:undefined,positions});
+  assert.equal(versionedPositionsPath(decision.held,held.profile),'/stop-protection/positions?view=versioned');
+  assert.deepEqual(applyVersionedPositions(held,held.profile,[]),{action:'replace',held:undefined,positions:[]});
 });
 
 test('historical simulation sells at the applied tranche before the initial stop',()=>{

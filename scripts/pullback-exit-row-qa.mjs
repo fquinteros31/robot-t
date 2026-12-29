@@ -19,6 +19,15 @@ try{
  await page.route('**/api/**',async route=>{
   const path=new URL(route.request().url()).pathname;let data=[];
   if(path==='/api/session')data={csrf:'fixture'};
+  else if(path==='/api/emergency')data={paused:false,openEntries:0,queuedActivations:0};
+  else if(path==='/api/stop-protection/activity')data={entries:[],stepPercent:2};
+  else if(path==='/api/stop-protection/positions')data=[];
+  else if(path==='/api/stop-protection/unprotected')data={rows:[],pending:false,paused:false};
+  else if(path==='/api/stop-protection/history')data={entries:[],count:0,coverage:{truncated:false}};
+  else if(path==='/api/activation-operations')data=[];
+  else if(path==='/api/daily-pnl/manual')data=null;
+  else if(path==='/api/daily-pnl/robots')data={robot:{net:'0',cost:'0',completed:0,wins:0,losing:0,flat:0,missing:0,unverifiedFees:0},tramos:{net:'0',cost:'0',completed:0},observed:{net:'0',cost:'0',completed:0}};
+  else if(path==='/api/public-ip')data={ip:'127.0.0.1',checkedAt:Date.now()};
   else if(path==='/api/settings')data={environment:'demo',profiles:[],availableModes:{demo:true,testnet:false,real:false}};
   else if(path==='/api/dashboard')data={environment:'demo',available:'1000',usdtTotal:'1000',usdtLocked:'0',reserved:'0',invested:'0',openPnl:'0',openPnlPercent:'0',utilization:0,bots:[]};
   else if(path==='/api/symbols')data=demoSymbols;
@@ -26,7 +35,7 @@ try{
   else if(path==='/api/presets'&&route.request().method()==='POST'){const body=route.request().postDataJSON();configSchema.parse(body.preset.config);saved.push(body);data={id:body.id};}
   else if(path==='/api/presets/state')data={presets:[]};
   else if(path==='/api/backtest'){const body=route.request().postDataJSON();requests.push(body);data=await runBacktest(body,history,new BacktestHistoryCache());results.push(data);}
-  else if(!['/api/presets','/api/activations','/api/diagnostics/client'].includes(path))throw new Error(`Unexpected API ${path}`);
+  else if(!['/api/presets','/api/activations','/api/diagnostics/client','/api/emergency','/api/stop-protection/activity','/api/stop-protection/positions','/api/stop-protection/unprotected','/api/stop-protection/history','/api/activation-operations','/api/daily-pnl/manual','/api/daily-pnl/robots','/api/public-ip'].includes(path))throw new Error(`Unexpected API ${path}`);
   await route.fulfill({json:data});
  });
  console.log('stage: new robot');

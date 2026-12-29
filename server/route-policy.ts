@@ -12,7 +12,7 @@ const approval = (method: string, path: string, description: string): RoutePolic
 const approvalReal = (method: string, path: string, description: string): RoutePolicy => ({ method, path, access: 'approval-real', description });
 const security = (method: string, path: string, description: string): RoutePolicy => ({ method, path, access: 'security', description });
 
-/** Complete inventory for every method and route declared in server/app.ts. */
+/** Complete inventory for every method and route declared in server/app.ts and server/routes/. */
 export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   { method: 'GET', path: '/auth/google/start', access: 'public', description: 'Iniciar acceso con Google' },
   { method: 'GET', path: '/auth/google/callback', access: 'public', description: 'Retorno de Google OIDC' },
@@ -74,6 +74,7 @@ export const ROUTE_POLICIES: readonly RoutePolicy[] = [
   session('POST', '/api/backtest', 'Simular backtest'),
   session('POST', '/api/backtest/optimizations', 'Simular optimización'),
   session('GET', '/api/backtest/optimizations/:id', 'Consultar optimización'),
+  session('GET', '/api/backtest/optimizations/:id/progress', 'Consultar progreso de optimización'),
   session('GET', '/api/backtest/optimizations/:id/files/:kind', 'Descargar informe de optimización'),
   session('GET', '/api/backtest/optimizations/:id/coins/:symbol/files/:kind', 'Descargar informe por moneda'),
   session('POST', '/api/backtest/optimizations/:id/cancel', 'Cancelar simulación de optimización'),

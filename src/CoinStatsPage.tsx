@@ -14,7 +14,8 @@ import { shortDay } from './coin-format';
 import { displayPrice, displayQuantity } from './format-number';
 import { LivePnl } from './LivePnl';
 import { activityLabel,activityPrice } from './ProtectionActivity';
-import { PROTECTION_ACTIVITY_LIMIT, type ProtectionHistoryRead } from '../shared/protection-activity';
+import { PROTECTION_ACTIVITY_LIMIT } from '../shared/protection-activity';
+import { useProtectionHistory } from './useProtectionHistory';
 import { Alert,date,environmentName,Icon,money } from './ui-common';
 import './coin-stats.css';
 
@@ -38,22 +39,12 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
   const [reload,setReload]=useState(0);
   const [symbols,setSymbols]=useState<{environment:Environment;list:string[];failed?:boolean}>();
   const [read,setRead]=useState<{key:string;data?:CoinStats;error?:string}>();
-  const [historyRead,setHistoryRead]=useState<{key:string;data?:ProtectionHistoryRead}>();
   const {from,to}=range;
   const valid=!!from&&!!to&&from<=to;
   const paused=dashboard?.backgroundPaused;
   const key=symbol&&valid?new URLSearchParams({environment,symbol,from,to,origin,page:String(page)}).toString():'';
   const response=read?.key===key?read:undefined;
-  const historyKey=symbol&&valid?new URLSearchParams({environment,symbol,from,to,size:'200'}).toString():'';
-  const history=historyRead?.key===historyKey?historyRead.data:undefined;
-  useEffect(()=>{
-    if(!historyKey||paused)return;
-    const controller=new AbortController();
-    api<ProtectionHistoryRead>('/stop-protection/history?'+historyKey,undefined,'GET',undefined,controller.signal)
-      .then(data=>{if(!controller.signal.aborted)setHistoryRead({key:historyKey,data});})
-      .catch(()=>{/* The brief activity section remains available; history retries on the next refresh. */});
-    return ()=>controller.abort();
-  },[historyKey,paused,reload,dashboard?.historyVersion]);
+  const protectionHistory=useProtectionHistory({environment,symbol,from:valid?from:undefined,to:valid?to:undefined,paused:paused??false,historyVersion:dashboard?.historyVersion,reload,enabled:!!symbol&&valid});
   const serverPage=response?.data?.page;
   useEffect(()=>{
     if(serverPage!==undefined&&serverPage!==page)setPage(serverPage);
@@ -139,7 +130,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
       <div className="coin-identity">
         <span className="coin-mark"><Icon name="chart" size={26}/></span>
         <div><h1>{symbol?<CoinLink symbol={symbol} stats={false}>{symbol.slice(0,-4)}<span>USDT</span></CoinLink>:'Por moneda'}</h1>
-        <p>{environmentName[environment]} · Hora de Chile</p></div>
+        <p>{environmentName[environment]}{valid?` · ${shortDay(from)}–${shortDay(to)}`:''} · {{both:'Ambos orígenes',manual:'Manual',robot:'Robot'}[origin]} · {autoRange?'Mes actual':'Período fijado'} · Hora de Chile</p></div>
       </div>
       <div className="coin-actions">
         <div className="coin-switch" role="group" aria-label="Origen de la compra">
@@ -153,6 +144,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
         </button>
       </div>
     </header>
+    {paused&&<p className="coin-warning" role="status">Datos en pausa de fondo: se muestran los últimos valores recibidos.</p>}
     <section className="coin-box coin-filters" aria-label="Filtros por moneda">
       {symbol&&<button className="coin-toggle" aria-expanded={filtersOpen} aria-controls="coin-controls" onClick={()=>setFiltersOpen(!filtersOpen)}>
         <Icon name="settings" size={16}/>Filtros
@@ -205,10 +197,10 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
     </section>:<>
       {key&&!response&&!paused&&<p role="status">Consultando movimientos…</p>}
       {response?.error&&<Alert>{response.error}</Alert>}
-      {response?.data&&<CoinResults data={response.data} origin={origin} environment={environment} from={from} selectedDay={chartDay} onSelectedDayChange={setChartDay} history={history}/>}
+      {response?.data&&<CoinResults data={response.data} origin={origin} environment={environment} from={from} to={to} selectedDay={chartDay} onSelectedDayChange={setChartDay} history={protectionHistory.data} markersByDay={protectionHistory.markersByDay}/>}
       <div className="coin-monitor">
       <section className="coin-box coin-live" aria-label="Seguimiento actual">
-        <div className="coin-section-title"><h2><Icon name="bot" size={18}/>Robots y tramos actuales</h2><span>{symbol}</span></div>
+        <div className="coin-section-title"><h2><Icon name="bot" size={18}/>Seguimiento actual</h2><span>{symbol}</span></div>
         <p>{environmentName[environment]} · Todos los orígenes, sin filtro de fechas. El P/L abierto se muestra aparte.</p>
         {!dashboard?<p>Consultando estado…</p>:!live.length&&!queued.length&&<p>Sin ejecuciones activas ni activaciones pendientes.</p>}
         <div className="coin-grid">{live.map(bot=><LivePosition key={bot.id} bot={bot}/>)}
@@ -223,7 +215,7 @@ export default function CoinStatsPage({initial,account,dashboard,presets,jobs}:P
           {linked.map(p=><p key={p.id}>#{p.sortOrder} · {p.config.loop?'Repetición':'Normal'} · {p.afterSale?'Espera venta manual':p.activationPending?'En cola':p.loopEnabled?'Repetición habilitada':p.activeRun?'Con ejecución':'Guardado'} · {p.config.capitalMode==='amount'?money(p.config.capital):p.config.capital+'% del saldo'} {p.loopError}</p>)}
         </details>}
       </section>
-      {history&&<CoinTimeline history={history}/>}
+      <CoinTimeline history={protectionHistory}/>
       </div>
       {response?.data&&<CoinMovements data={response.data} onPage={setPage}/>}
     </>}

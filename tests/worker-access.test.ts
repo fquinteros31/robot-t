@@ -6,6 +6,7 @@ import { Store } from '../server/store';
 import { Demo } from '../server/demo';
 import { Engine } from '../server/engine';
 import {
+  ENGINE_READ_PURPOSE,
   EngineCommandError,
   PrivateEngineClient,
   PrivateEngineWorker,
@@ -117,6 +118,15 @@ test('private engine runs in a separate OS process over authenticated typed IPC 
     assert.equal((created as {status:string}).status,'ENTRY_PENDING');
     const after=await client.send({type:'engine.status',scope,actor:{userId:'owner'}});
     assert.equal((after as {activeBots:number}).activeBots,1);
+    // M45 typed reads over the real forked process: Demo positions and panel summary.
+    const positions=await client.send({type:'engine.read.positions',scope,actor:{userId:'owner',verified:true},purpose:ENGINE_READ_PURPOSE.positions,correlationId:randomUUID()}) as {positions:unknown[];total:number;scope:EngineScope};
+    assert.deepEqual(positions.positions,[]);
+    assert.equal(positions.total,0);
+    assert.deepEqual(positions.scope,scope);
+    const dashboard=await client.send({type:'engine.read.dashboard',scope,actor:{userId:'owner',verified:true},purpose:ENGINE_READ_PURPOSE.dashboard,correlationId:randomUUID()}) as {environment:string;reserved:string;bots?:unknown};
+    assert.equal(dashboard.environment,'demo');
+    assert.equal(typeof dashboard.reserved,'string');
+    assert.equal(dashboard.bots,undefined,'panel summary carries no bots array');
     const wrong=new PrivateEngineClient({secret:'wrong-engine-secret-0123456789',transport:raw=>engineProcess.send(raw)});
     const error=await wrong.send({type:'engine.status',scope,actor:{userId:'owner'}}).then(()=>undefined,failure=>failure as EngineCommandError);
     assert.equal(error?.code,'UNAUTHENTICATED');
@@ -204,4 +214,85 @@ test('trading policy HTTP route permits reductions with session but blocks eleva
     assert.equal(raised.status,409);assert.equal(raised.body.code,'POLICY_ELEVATION_REQUIRES_APPROVAL');
     assert.equal(api.store.get<{maxOrderUsdt:number}>('engine-trading-policy')?.maxOrderUsdt,100);
   }finally{await api.close();}
+});
+
+test('M45 read commands require verified actor, bound purpose and fail closed without an authorize hook', async () => {
+  const now=Date.parse('2026-12-27T12:00:00Z');
+  const botId='00000000-0000-4000-8000-0000000000aa';
+  let handlerCalls=0;
+  const handlers={
+    readPositions:(command:Extract<EngineCommand,{type:'engine.read.positions'}>)=>{
+      handlerCalls++;
+      return {
+        correlationId:command.correlationId,purpose:command.purpose,scope,actorUserId:command.actor.userId,
+        generatedAt:new Date(now).toISOString(),
+        positions:[{id:botId,environment:'demo',config:{symbol:'BTCUSDT'},status:'MONITORING_ONLY',createdAt:'2026-12-27T11:00:00.000Z',updatedAt:'2026-12-27T11:00:00.000Z'}],
+        nextCursor:null,total:1,
+      };
+    },
+  };
+  const authorize=(command:EngineCommand)=>command.scope.profileId===scope.profileId&&command.scope.accountId===scope.accountId&&command.scope.credentialVersion===scope.credentialVersion;
+  const worker=new PrivateEngineWorker({secret,scope,handlers,now:()=>now,authorize});
+  const client=new PrivateEngineClient({secret,transport:async raw=>worker.handle(raw),now:()=>now});
+  const actor={userId:'owner',sessionId:'session-1',verified:true as const};
+  const correlationId=randomUUID();
+  const read=await client.send({type:'engine.read.positions',scope,actor,purpose:ENGINE_READ_PURPOSE.positions,correlationId,limit:10}) as {correlationId:string;total:number;positions:Array<{id:string}>};
+  assert.equal(read.correlationId,correlationId);
+  assert.equal(read.total,1);
+  assert.equal(read.positions[0].id,botId);
+  assert.equal(handlerCalls,1);
+
+  // SQL / paths / URLs / network params / generic secret selectors never parse on either end.
+  const base={type:'engine.read.positions' as const,scope,actor,purpose:ENGINE_READ_PURPOSE.positions,correlationId:randomUUID()};
+  for(const extra of [
+    {sql:'SELECT * FROM bots'},
+    {path:'data/spot.sqlite'},
+    {url:'https://api.binance.com/api/v3/order',method:'POST'},
+    {secret:'credentials-real'},
+    {decrypt:'v2:1:AAAA'},
+    {accountId:'other-account'},
+  ]){
+    await assert.rejects(()=>client.send({...base,...extra}),()=>true,JSON.stringify(extra));
+  }
+  assert.equal(handlerCalls,1,'client schema rejects before transport');
+  for(const extra of [{sql:'SELECT 1'},{path:'../spot.sqlite'}]){
+    const raw=envelopeCommand({...base,correlationId:randomUUID(),...extra} as unknown as EngineCommand,{issuedAt:now,expiresAt:now+60_000});
+    assert.equal(JSON.parse(await worker.handle(raw)).code,'INVALID_COMMAND',JSON.stringify(extra));
+  }
+
+  // Unverified actor and mismatched purpose are refused; Demo-only is enforced by the scope literal.
+  await assert.rejects(()=>client.send({...base,actor:{userId:'owner'}}),()=>true);
+  await assert.rejects(()=>client.send({...base,purpose:ENGINE_READ_PURPOSE.dashboard}),()=>true);
+  await assert.rejects(()=>client.send({...base,scope:{...scope,environment:'testnet' as const}}),()=>true);
+  const signedUnverified=envelopeCommand({...base,correlationId:randomUUID(),actor:{userId:'owner'}} as unknown as EngineCommand,{issuedAt:now,expiresAt:now+60_000});
+  assert.equal(JSON.parse(await worker.handle(signedUnverified)).code,'INVALID_COMMAND');
+
+  // Reads fail closed when the engine provides no authorize hook.
+  const noAuth=new PrivateEngineWorker({secret,scope,handlers,now:()=>now});
+  const noAuthRaw=envelopeCommand({...base,correlationId:randomUUID()} as unknown as EngineCommand,{issuedAt:now,expiresAt:now+60_000});
+  assert.equal(JSON.parse(await noAuth.handle(noAuthRaw)).code,'UNAUTHORIZED');
+  assert.equal(handlerCalls,1);
+
+  // A handler answer with a foreign correlation id is rejected at the client.
+  const lyingWorker=new PrivateEngineWorker({secret,scope,now:()=>now,authorize,handlers:{
+    readPositions:(command:Extract<EngineCommand,{type:'engine.read.positions'}>)=>({
+      correlationId:randomUUID(),purpose:command.purpose,scope,actorUserId:command.actor.userId,
+      generatedAt:new Date(now).toISOString(),positions:[],nextCursor:null,total:0,
+    }),
+  }});
+  const lyingClient=new PrivateEngineClient({secret,transport:async raw=>lyingWorker.handle(raw),now:()=>now});
+  const mismatch=await lyingClient.send({...base,correlationId:randomUUID()}).then(()=>undefined,error=>error as EngineCommandError);
+  assert.equal(mismatch?.code,'ENGINE_PROTOCOL_ERROR');
+});
+
+test('M45 closed engine process rejects new reads as Motor no disponible', async () => {
+  const engineProcess=new PrivateEngineProcess({secret,scope});
+  const client=new PrivateEngineClient({secret,transport:raw=>engineProcess.send(raw)});
+  try{
+    const positions=await client.send({type:'engine.read.positions',scope,actor:{userId:'owner',verified:true},purpose:ENGINE_READ_PURPOSE.positions,correlationId:randomUUID()}) as {total:number};
+    assert.equal(positions.total,0);
+  }finally{await engineProcess.close();}
+  const error=await client.send({type:'engine.read.positions',scope,actor:{userId:'owner',verified:true},purpose:ENGINE_READ_PURPOSE.positions,correlationId:randomUUID()}).then(()=>undefined,failure=>failure as EngineCommandError);
+  assert.equal(error?.code,'ENGINE_UNAVAILABLE');
+  assert.equal(error?.message,'Motor no disponible');
 });

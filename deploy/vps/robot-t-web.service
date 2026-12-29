@@ -1,0 +1,41 @@
+[Unit]
+Description=robot-t web (ensayo separado M46, manual, sin arranque automático)
+# ENSAYO: rol web separado del motor. Solo se inicia a mano en una instalación
+# sintética/de ensayo; nunca junto al monolito (Conflicts) ni en producción
+# hasta cablear la web sin acceso a la base operativa (M48). Sin [Install] a
+# propósito: no se habilita en el arranque. Recibe solo /etc/robot-t/web.env,
+# nunca el entorno del motor (sin SPOT_ENGINE_SCOPE_JSON ni datos del motor).
+Conflicts=robot-t.service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=robot-t-web
+Group=robot-t-web
+WorkingDirectory=/opt/robot-t/current
+EnvironmentFile=/etc/robot-t/web.env
+LoadCredential=google-secret:/etc/robot-t/google-secret
+ExecStart=/usr/bin/env SPOT_INSTALLATION=vps SPOT_ACCESS_MODE=vps NODE_ENV=production /usr/bin/node --import tsx server/index.ts
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=120s
+UMask=0077
+StateDirectory=robot-t-web
+StateDirectoryMode=0700
+LogsDirectory=robot-t-web
+LogsDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LimitNOFILE=32768

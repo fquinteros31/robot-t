@@ -63,5 +63,10 @@ test('cancelling a batch preserves completed files and never starts the remainin
     const job=jobs.create(input);await until(()=>calls.includes('ETHUSDT'));const cancelled=jobs.cancel(job.id);
     assert.equal(cancelled.status,'cancelled');assert.deepEqual(cancelled.coins!.map(c=>c.status),['completed','cancelled','cancelled','cancelled','cancelled']);
     assert.deepEqual(calls,['BTCUSDT','ETHUSDT']);assert.match(await readFile(jobs.file(job.id,'guide','BTCUSDT').path,'utf8'),/BTCUSDT/);
+    const progress=jobs.progress(job.id);
+    assert.equal(progress.hasResult,false);assert.equal((progress as {result?:unknown}).result,undefined);
+    assert.deepEqual(progress.coins!.map(c=>c.status),['completed','cancelled','cancelled','cancelled','cancelled']);
+    assert.equal(progress.coins![0].exportFiles?.length,1,'light progress preserves completed per-coin export metadata');
+    assert.equal(JSON.stringify(progress).includes('"candidates"'),false);
   }finally{await jobs.stop();}
 });

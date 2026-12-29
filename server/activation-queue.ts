@@ -7,7 +7,7 @@ import { isTransientError, retryDelay } from './transient-error';
 import { chileToUtc } from '../shared/schedule';
 import { ActivationDeadlineError, assertActivationDeadline } from './activation-deadline';
 import { isServiceDrainingError, type ServiceLifecycle } from './service-drain';
-import { entriesPaused, EntryPauseError, isEntryPauseError } from './entry-pause';
+import { assertEntriesAllowed, entriesPaused, isEntryPauseError } from './entry-pause';
 
 interface StoredJob extends ActivationJob {preset:RobotPreset;}
 interface ReceiptCommit {
@@ -52,7 +52,7 @@ export class ActivationQueue {
   stop(){this.enabled=false;if(this.wake)clearTimeout(this.wake);}
   private get paused(){return entriesPaused(this.store);}
   reserve(id:string,slots:number){
-    if(this.paused)throw new EntryPauseError();
+    assertEntriesAllowed(this.store);
     if(this.storageFault)throw new Error('La cola está pausada por un error de almacenamiento.');
     this.checkCapacity(this.jobs,id,slots);
     this.reservations.set(id,slots);
@@ -64,7 +64,7 @@ export class ActivationQueue {
   }
   enqueue(presets:RobotPreset[],startDeadlineAt?:string,requestId?:string,receipt?:ReceiptCommit){
     if(this.storageFault)throw new Error('La cola está pausada por un error de almacenamiento. Revisa el diagnóstico del servicio.');
-    if(this.paused)throw new EntryPauseError();
+    assertEntriesAllowed(this.store);
     if(requestId&&presets.length!==1)throw new Error('La activación identificada admite un solo robot');
     assertActivationDeadline(startDeadlineAt);
     const next=[...this.jobs];

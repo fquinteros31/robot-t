@@ -139,7 +139,7 @@ export const exampleDefaults='Valores elegidos solo para estos ejemplos, no valo
 function example(title:string,fields:Partial<Record<CsvField,string>>,explanation:string[]){
   const values:Record<CsvField,string>={perfil_asegurar_stop_json:'',minimo_referencia:'',minimo_desde_chile:'',minimo_inicial_usdt:'',perdida_max_acumulada_pct:'',cercania_minimo_activa:"0",minimo_ventana_minutos:"",minimo_cercania_pct:"",minimo_espera_maxima_segundos:"",activacion_sin_compra_segundos:'',persecucion_activacion_sin_compra_segundos:'',pullback_activacion_sin_compra_segundos:'',perdida_fuerza_pct:"",persecucion_perdida_fuerza_pct:"",pullback_activo:"0",pullback_subida_min_pct:"",pullback_subida_max_pct:"",pullback_caida_min_pct:"",pullback_caida_max_pct:"",pullback_trailing_buy_pct:"",pullback_activacion_modo:"",pullback_activacion_valor:"",pullback_venta_modo:"",pullback_venta_pct:"",pullback_perdida_fuerza_pct:"",modo_cancelacion_subida:'',cancelacion_caida_open_pct:'',modo_cancelacion_caida_open:'',detener_subida_sesion_pct:'',referencia_caida:'',periodo_maximo_minutos:'',esperar_inicio_segundos:'',cancelacion_subida_pct:'',id:'',numero:'1',entorno:'demo',moneda:'BTCUSDT',inicio:'10:29:50',modo_capital:'amount',monto:'100',respaldo_saldo_pct:'',reserva_pct:'0',trailing_compra_pct:'0.3',modo_activacion:'none',valor_activacion:'0',cancelacion_caida_pct:'2',persecucion_unica:'0',solo_persecucion:'0',trailing_segunda_pct:'',modo_venta_persecucion:'',venta_persecucion_pct:'',loop:'0',plazo_loop_segundos:'',plazo_loop_minutos:'',maximo_compras:'',espera_entre_compras_minutos:'',activar_despues_caida_pct:'',modo_venta:'trailing',venta_pct:'1.6',porcentaje_vender:'100',venta_parcial_confirmada:'0',cancelacion_minutos:'120',modo_activacion_persecucion:'none',valor_activacion_persecucion:'0',...fields};
   if(values.persecucion_unica==='1'&&!values.cancelacion_caida_pct)values.cancelacion_caida_pct='2';if(values.persecucion_unica!=='1')values.cancelacion_caida_pct='';
-  const kind=values.loop==='1'?'repeat':'single';const headers=kind==='repeat'?REPEAT_CSV_HEADERS:ROBOT_CSV_HEADERS;
+  const kind:'repeat'|'single'=values.loop==='1'?'repeat':'single';const headers=kind==='repeat'?REPEAT_CSV_HEADERS:ROBOT_CSV_HEADERS;
   values.id=`${values.moneda}|${values.inicio||'INMEDIATO'}${kind==='repeat'?'|REPETICION':''}`;
   return {title,kind,values,csv:headers.map(key=>csvCell(values[key])).join(','),explanation};
 }
@@ -162,6 +162,146 @@ export const robotCsvExamples=[
 
 ] as const;
 export const robotExamplesCsv=(kind:'single'|'repeat'='single')=>[kind==='repeat'?repeatCsvHeader:robotCsvHeader,...robotCsvExamples.filter(example=>example.kind===kind).map(example=>example.csv)].join('\r\n');
+export type GuideModality='single'|'repeat';
+export type CsvGuideField=(typeof ROBOT_CSV_HEADERS)[number]|(typeof REPEAT_CSV_HEADERS)[number];
+export function normalizeGuideSearchText(value:string):string{
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+}
+export function guideTextMatches(query:string,...texts:string[]):boolean{
+  const terms=normalizeGuideSearchText(query).trim().split(/\s+/).filter(Boolean);
+  if(!terms.length)return true;
+  const haystack=normalizeGuideSearchText(texts.join(' '));
+  return terms.every(term=>haystack.includes(term));
+}
+export function guideFieldAnchor(field:string,modality?:GuideModality):string{
+  return modality?`guia-campo-${field}-${modality}`:`guia-campo-${field}`;
+}
+export function fieldGuideModalities(field:string):GuideModality[]{
+  const modalities:GuideModality[]=[];
+  if((ROBOT_CSV_HEADERS as readonly string[]).includes(field))modalities.push('single');
+  if((REPEAT_CSV_HEADERS as readonly string[]).includes(field))modalities.push('repeat');
+  return modalities;
+}
+export interface GuideFieldHit{field:CsvGuideField;modality:GuideModality;groupTitle:string;anchor:string;format:string;meaning:string}
+export function searchGuideFields(query:string):Record<GuideModality,GuideFieldHit[]>{
+  const normalizedQuery=normalizeGuideSearchText(query).trim();
+  const exactField=normalizedQuery&&!/\s/.test(normalizedQuery)?([...ROBOT_CSV_HEADERS,...REPEAT_CSV_HEADERS] as CsvGuideField[]).find(field=>normalizeGuideSearchText(field)===normalizedQuery):undefined;
+  const build=(modality:GuideModality,groups:typeof NORMAL_CSV_GROUPS|typeof REPEAT_CSV_GROUPS):GuideFieldHit[]=>groups.flatMap(group=>group.fields.flatMap(rawField=>{
+    const field=rawField as CsvGuideField;const [format,meaning]=CSV_FIELD_DEFINITIONS[field];
+    return (!exactField||field===exactField)&&guideTextMatches(query,field,group.title,format,meaning)?[{field,modality,groupTitle:group.title,anchor:guideFieldAnchor(field,modality),format,meaning}]:[];
+  }));
+  return {single:build('single',NORMAL_CSV_GROUPS),repeat:build('repeat',REPEAT_CSV_GROUPS)};
+}
+export const ROBOT_GUIDE_SECTIONS=[
+  ['guia-intro','Para qué está pensado'],
+  ['guia-relacionada','Documentación relacionada'],
+  ['guia-empezar','Empieza aquí: cómo completar el CSV'],
+  ['guia-caminos','Dos caminos del robot normal'],
+  ['guia-cero','Qué significa 0 y cuándo dejar vacío'],
+  ['guia-valores-iniciales','Valores iniciales del formulario'],
+  ['guia-asegurar','Asegurar tramos'],
+  ['guia-cercania','Cercanía al mínimo y límites de repetición'],
+  ['guia-pullback','Pullback y pérdida de fuerza'],
+  ['guia-numero','Número: grupos de prioridad según las pruebas'],
+  ['guia-activacion','Activation Price: porcentaje o precio USDT'],
+  ['guia-plazos','Cancelación por caída y plazo general en minutos'],
+  ['guia-tipos','Robots normales y robots de repetición'],
+  ['guia-combinaciones','Combinaciones permitidas'],
+  ['guia-ejemplos','Ejemplos de configuraciones CSV'],
+  ['guia-rangos','Rangos permitidos y cómo corregir un valor inválido'],
+  ['guia-datos-historicos','Qué conviene cruzar con datos históricos'],
+  ['guia-prueba-historica','Qué representa la prueba histórica'],
+  ['guia-diccionario-normal','Diccionario del CSV · Robots normales'],
+  ['guia-diccionario-repeticion','Diccionario del CSV · Robots de repetición'],
+  ['guia-importacion','Reglas de importación y archivos anteriores'],
+  ['guia-llm','Instrucción sugerida para el LLM'],
+] as const;
+export function guideSectionIdForTitle(title:string):string|undefined{
+  return ROBOT_GUIDE_SECTIONS.find(([,sectionTitle])=>sectionTitle===title)?.[0];
+}
+export type RobotCsvExample=(typeof robotCsvExamples)[number];
+export function exampleCsvText(example:RobotCsvExample):string{
+  return `${example.kind==='repeat'?repeatCsvHeader:robotCsvHeader}\r\n${example.csv}`;
+}
+export function guideExampleAnchor(example:RobotCsvExample):string{
+  const slug=normalizeGuideSearchText(example.title).replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+  return `guia-ejemplo-${slug}`;
+}
+function messageMentions(message:string,name:string):boolean{
+  let from=0;
+  while(true){
+    const index=message.indexOf(name,from);if(index<0)return false;
+    const before=index>0?message[index-1]:'';const after=message[index+name.length]??'';
+    if(!/[A-Za-z0-9_]/.test(before)&&!/[A-Za-z0-9_]/.test(after))return true;
+    from=index+name.length;
+  }
+}
+const CSV_ERROR_FIELDS=[...new Set<string>([...ROBOT_CSV_HEADERS,...REPEAT_CSV_HEADERS])].sort((a,b)=>b.length-a.length);
+export interface CsvErrorGuideInfo{field?:CsvGuideField;rowNumber?:number;anchor?:string}
+export function csvErrorGuideInfo(message:string):CsvErrorGuideInfo{
+  const row=/\b(?:fila|row)\s+(\d+)/i.exec(message)?.[1];
+  const rowNumber=row?Number(row):undefined;
+  let field:CsvGuideField|undefined;
+  for(const name of CSV_ERROR_FIELDS)if(messageMentions(message,name)){field=name as CsvGuideField;break;}
+  if(!field&&messageMentions(message,'plazo_segundos'))field='plazo_loop_minutos';
+  if(!field){
+    const normalized=normalizeGuideSearchText(message);
+    if(normalized.includes('trailing buy'))field='trailing_compra_pct';
+    else if(normalized.includes('trailing sell'))field='venta_pct';
+    else if(normalized.includes('activation price'))field='valor_activacion';
+  }
+  return {field,rowNumber,anchor:field?guideFieldAnchor(field):undefined};
+}
+export interface CsvTextRange{start:number;end:number}
+export function csvRowSourceRanges(text:string):CsvTextRange[]{
+  const ranges:CsvTextRange[]=[];let recordStart=0,cell='',cells:string[]=[],quoted=false;
+  const finish=(end:number)=>{cells.push(cell);cell='';if(cells.some(value=>value.trim()))ranges.push({start:recordStart,end});cells=[];};
+  for(let i=0;i<text.length;i++){
+    const char=text[i];
+    if(quoted){
+      if(char==='"'&&text[i+1]==='"'){cell+='"';i++;}
+      else if(char==='"')quoted=false;
+      else cell+=char;
+    }else if(char==='"')quoted=true;
+    else if(char===','){cells.push(cell);cell='';}
+    else if(char==='\n'){finish(i>recordStart&&text[i-1]==='\r'?i-1:i);recordStart=i+1;}
+    else cell+=char;
+  }
+  if(cell||cells.length)finish(text.length);
+  return ranges;
+}
+export function csvRowSourceRange(text:string,rowNumber:number):CsvTextRange|undefined{
+  return csvRowSourceRanges(text)[rowNumber-1];
+}
+export function csvErrorCorrectionRange(text:string,message:string):CsvTextRange|undefined{
+  const info=csvErrorGuideInfo(message);const ranges=csvRowSourceRanges(text);
+  if(info.rowNumber)return ranges[info.rowNumber-1];
+  if(info.field&&ranges.length===2)return ranges[1];
+  if(info.field&&ranges.length===1)return ranges[0];
+  return undefined;
+}
+export type CsvPreviewFilter='all'|'conflicts'|'account'|'warnings';
+export const CSV_PREVIEW_FILTERS=[['all','Todos'],['conflicts','Conflictos'],['account','Cambios de cuenta'],['warnings','Avisos']] as const satisfies readonly (readonly [CsvPreviewFilter,string])[];
+export interface CsvPreviewRowLike{rowNumber:number;action:string;environment:string;existingEnvironment?:string;conflicts:readonly string[];changes:readonly string[];warnings:readonly string[]}
+export function csvPreviewRowIsConflict(row:CsvPreviewRowLike):boolean{return row.action==='conflict'||row.conflicts.length>0;}
+export function csvPreviewRowIsAccountChange(row:CsvPreviewRowLike):boolean{return Boolean(row.existingEnvironment&&row.existingEnvironment!==row.environment);}
+export function csvPreviewRowHasWarnings(row:CsvPreviewRowLike):boolean{return row.warnings.length>0;}
+export function csvPreviewRowIsAffected(row:CsvPreviewRowLike):boolean{return csvPreviewRowIsConflict(row)||csvPreviewRowIsAccountChange(row)||csvPreviewRowHasWarnings(row);}
+export function csvPreviewRowMatchesFilter(row:CsvPreviewRowLike,filter:CsvPreviewFilter):boolean{
+  if(filter==='conflicts')return csvPreviewRowIsConflict(row);
+  if(filter==='account')return csvPreviewRowIsAccountChange(row);
+  if(filter==='warnings')return csvPreviewRowHasWarnings(row);
+  return true;
+}
+export function filterCsvPreviewRows<T extends CsvPreviewRowLike>(rows:readonly T[],filter:CsvPreviewFilter):T[]{
+  return rows.filter(row=>csvPreviewRowMatchesFilter(row,filter));
+}
+export function firstAffectedCsvPreviewRow<T extends CsvPreviewRowLike>(rows:readonly T[],filter:CsvPreviewFilter='all'):T|undefined{
+  return rows.find(row=>filter==='all'?csvPreviewRowIsAffected(row):csvPreviewRowMatchesFilter(row,filter));
+}
+export function csvPreviewBlocksImport(preview:{conflicts:number;limitsExceeded:readonly string[]}):boolean{
+  return preview.conflicts>0||preview.limitsExceeded.length>0;
+}
 export const marketLimitsGuide=[
   'Los porcentajes de Trailing BUY, Trailing BUY de segunda entrada y Trailing SELL admiten como máximo dos decimales, en pasos de 0,01%. Por ejemplo, 0,22% y 0,23% respetan la precisión; 0,225% se rechaza y no se redondea automáticamente. Además deben estar dentro del rango de la moneda. En CSV escribe 0.22 o 0.23, nunca 0.225. Esta regla corresponde al trailing: un precio exacto de Activation Price en USDT usa el paso de precio de su moneda y puede requerir más decimales.',
   'Trailing BUY y Trailing SELL son porcentajes de movimiento, no precios en USDT. El mínimo y máximo dependen de la moneda, del entorno y del lado BUY o SELL. El formulario consulta estos límites y los muestra debajo de cada campo.',

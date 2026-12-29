@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canCancelRise, withoutInactiveRise, repeatDropPatch, repeatReferencePatch } from '../shared/config-dependencies';
+import { canCancelRise, liveEditEffects, withoutInactiveRise, repeatDropPatch, repeatReferencePatch } from '../shared/config-dependencies';
 import { configSchema } from '../server/rules';
 import { availableOptimizationFields } from '../shared/backtest-optimization';
 import { optimizationPlan } from '../server/backtest-optimization';
@@ -31,6 +31,25 @@ test('inactive repetition dependencies are excluded from optimizer fields',()=>{
  assert.equal(availableOptimizationFields(base).includes('loopDropWindowMinutes'),false);assert.equal(availableOptimizationFields(base).includes('loopEntryTimeoutSeconds'),false);
  const active={...base,loopActivationDropPercent:-5};assert.equal(availableOptimizationFields({...active,loopDropReference:'rolling-high'}).includes('loopEntryTimeoutSeconds'),false);assert.equal(availableOptimizationFields({...active,loopDropReference:'attempt'}).includes('loopDropWindowMinutes'),false);
  const only={...config,pursuitOnly:true,cancelDropPercent:3,pursuit:{entryTrailingPercent:1,exitMode:'trailing' as const,exitPercent:2}};const fields=availableOptimizationFields(only);for(const name of ['entryTrailingPercent','exitPercent','activationValue'] as const)assert.equal(fields.includes(name),false);assert.equal(fields.includes('pursuitEntryTrailingPercent'),true);
+});
+test('M19 liveEditEffects separates current-attempt fields from future-entry fields',()=>{
+  const loop={...config,loop:true,loopMaxBuys:3,capital:100};
+  const effects=liveEditEffects(loop,{...loop,loopMaxBuys:5,capital:200,entryTrailingPercent:2});
+  assert.deepEqual(effects.find(e=>e.field==='loopMaxBuys'),{field:'loopMaxBuys',effect:'current',conditional:true});
+  assert.deepEqual(effects.find(e=>e.field==='capital'),{field:'capital',effect:'future'});
+  assert.deepEqual(effects.find(e=>e.field==='entryTrailingPercent'),{field:'entryTrailingPercent',effect:'future'});
+  assert.deepEqual(liveEditEffects(loop,loop),[]);
+  const unconditional=liveEditEffects({...config,loop:false},{...config,loop:false,weaknessPercent:2});
+  assert.deepEqual(unconditional.find(e=>e.field==='weaknessPercent'),{field:'weaknessPercent',effect:'current'});
+});
+test('M19 liveEditEffects reports pullback, pursuit and nearLow as top-level effects',()=>{
+  // FIELD_LABELS en RobotForm clavea estos nombres de nivel superior: sin esa
+  // etiqueta el resumen de edición en vivo mostraría el nombre crudo del campo.
+  const base:BotConfig={...config,loop:true,pullback:{minRisePercent:3,maxRisePercent:10,minDropPercent:2,maxDropPercent:8,entryTrailingPercent:.5,activationMode:'none',activationValue:0,exitMode:'trailing',exitPercent:1},pursuit:{entryTrailingPercent:1,activationMode:'none',activationValue:0,exitMode:'trailing',exitPercent:1},nearLow:{lookbackMinutes:60,distancePercent:2,mode:'rolling'}};
+  const effects=liveEditEffects(base,{...base,pullback:{...base.pullback!,minDropPercent:4},pursuit:{...base.pursuit!,entryTrailingPercent:2},nearLow:{...base.nearLow!,distancePercent:3}});
+  assert.deepEqual(effects.find(e=>e.field==='pullback'),{field:'pullback',effect:'current'});
+  assert.deepEqual(effects.find(e=>e.field==='pursuit'),{field:'pursuit',effect:'current'});
+  assert.deepEqual(effects.find(e=>e.field==='nearLow'),{field:'nearLow',effect:'current',conditional:true});
 });
 test('changing reference removes invalid hidden drafts but preserves valid stored values',()=>{
  for(const draft of [NaN,-1,0,.001,100000]){const c={...config,loop:true,loopDropWindowMinutes:draft,loopEntryTimeoutSeconds:draft};assert.equal(repeatReferencePatch(c,'attempt').loopDropWindowMinutes,undefined);assert.equal(repeatReferencePatch(c,'rolling-high').loopEntryTimeoutSeconds,undefined);const disabled={...c,...repeatDropPatch(c,false)};assert.equal(disabled.loopDropWindowMinutes,undefined);assert.equal(disabled.loopEntryTimeoutSeconds,undefined);}
