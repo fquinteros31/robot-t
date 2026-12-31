@@ -13,7 +13,9 @@ import {openPnlCoverage} from '../shared/open-pnl';
 import {RobotIssuesPanel} from './RobotIssuesPanel';
 import {isDashboardActiveRun,requiresPositionReview} from '../shared/execution-state';
 import {ActivationQueuePanel} from './ActivationQueuePanel';
-import type {Bot,Environment,RobotPresetView} from '../shared/types';
+import type {Bot,Environment,RobotPreset,RobotPresetView} from '../shared/types';
+import type {StrategySelection} from './StrategyReview';
+import {StrategyPresets} from './StrategyPresets';
 import {DEFAULT_MARKET_OPENING_TIME} from '../shared/market-session';
 import {api,getClientSession,markClientLoggedOut,subscribeClientSession} from './api';
 import type {RobotKind} from '../shared/robot-kind';
@@ -29,11 +31,13 @@ import {AccountBotCard} from './AccountBotCard';
 import {SettingsPage} from './SettingsPage';
 
 const CoinStatsPage=lazy(()=>import('./CoinStatsPage'));
+const MarketReportsPage=lazy(()=>import('./MarketReportsPage'));
 const GuidePage=lazy(()=>import('./GuidePage').then(m=>({default:m.GuidePage})));
 const HistoryView=lazy(()=>import('./HistoryView').then(m=>({default:m.HistoryView})));
 const RobotForm=lazy(()=>import('./RobotForm').then(m=>({default:m.RobotForm})));
 const PresetTable=lazy(()=>import('./PresetTable').then(m=>({default:m.PresetTable})));
 const BacktestPage=lazy(()=>import('./BacktestPage').then(m=>({default:m.BacktestPage})));
+const StrategyReview=lazy(()=>import('./StrategyReview').then(m=>({default:m.StrategyReview})));
 const BStocksPage=lazy(()=>import('./BStocksPage').then(m=>({default:m.BStocksPage})));
 const StopPositionsPage=lazy(()=>import('./StopProtection').then(m=>({default:m.StopPositionsPage})));
 
@@ -45,6 +49,7 @@ const SECTIONS=[
   {id:'backtest',icon:'chart',label:'Probar robot'},
   {id:'history',icon:'clock',label:'Historial'},
   {id:'coin',icon:'chart',label:'Por moneda'},
+  {id:'reports',icon:'book',label:'Informes'},
   {id:'guide',icon:'book',label:'Guía y CSV'},
   {id:'settings',icon:'settings',label:'Configuración'},
 ] as const;
@@ -176,6 +181,7 @@ export function App(){
   const [purchaseRepeat,setPurchaseRepeat]=useState<PurchaseRepeatEditor>();
   const [editing,setEditing]=useState<RobotPresetView|null|undefined>();
   const [creationKind,setCreationKind]=useState<RobotKind>('single');
+  const [strategyEditor,setStrategyEditor]=useState<{preset?:RobotPreset;copy?:RobotPreset;selection?:StrategySelection;initialSimulation?:boolean}>();
   const [template,setTemplate]=useState<RobotPresetView>();
   const presetsById=useMemo(()=>new Map(presets.map(preset=>[preset.id,preset])),[presets]);
   const pendingQueueCount=activations.jobs.filter(job=>job.status==='queued'||job.status==='running').length+activations.unconfirmed.length;
@@ -233,20 +239,31 @@ export function App(){
         <footer><Icon name="shield" size={15}/><span>Trailing nativo de Binance · Persecución opcional · Protección por tramos opcional</span><span className="last-update">Actualizado {updated||'—'}</span></footer></>}
     {tab==='coin'&&coinOrigin&&<div className="coin-origin-bar"><button type="button" className="button secondary" onClick={()=>navigateToSection(coinOrigin.section,{restore:coinOrigin})}>Volver a {coinOrigin.label}</button></div>}
     <SectionLoader key={tab} onReady={flushPendingRestore}>
-    {tab==='robots'&&<><div className="page-heading"><div><div className="eyebrow">CONFIGURACIONES REUTILIZABLES</div><h1>Robots configurados</h1><p>Activa, detén y ordena todos tus robots desde esta tabla.</p></div><div className="guide-actions"><button className="button primary" onClick={()=>{setCreationKind('single');setTemplate(undefined);setEditing(null);}} disabled={!settings}><Icon name="plus"/>Nuevo robot normal</button><button className="button secondary" onClick={()=>{setCreationKind('repeat');setTemplate(undefined);setEditing(null);}} disabled={!settings}><Icon name="plus"/>Nuevo robot de repetición</button></div></div><ErrorBoundary fallbackTitle="No se pudo mostrar la tabla de robots"><PresetTable presets={presets} openingTime={settings?.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} jobs={activations.jobs} initialFilters={presetFilters} onFiltersChange={setPresetFilters} enqueue={activations.enqueue} cancelQueued={activations.cancel} busy={busy} action={action} onEdit={preset=>{setTemplate(undefined);setEditing(preset);}} onReplicate={preset=>{setCreationKind(preset.config.loop?'repeat':'single');setTemplate(preset);setEditing(null);}} onTest={preset=>navigateToSection('backtest',{testing:preset})}/> </ErrorBoundary></>}
-    {tab==='bstocks'&&<BStocksPage presets={presets} busy={busy} onEdit={preset=>{setTemplate(undefined);setEditing(preset);}} onPlay={preset=>activations.enqueue([preset])} onCreate={(symbol,kind)=>{const repeat=kind==='repeat';setCreationKind(repeat?'repeat':'single');setTemplate({id:'',sortOrder:1,environment:settings?.environment??'demo',createdAt:'',updatedAt:'',changes:{},config:{...(repeat?repeatDefaultConfig:defaultConfig),symbol,scheduledLocal:kind==='scheduled'?DEFAULT_CHILE_START_TIME:undefined}});setEditing(null);}}/>}
-    {tab==='backtest'&&<BacktestPage key={testing?.id??'standalone'} preset={testing}
-      presets={presets} onChoose={setTesting} profiles={settings?.stopProtectionProfiles}
+    {tab==='robots'&&<><div className="page-heading"><div><div className="eyebrow">CONFIGURACIONES REUTILIZABLES</div><h1>Robots configurados</h1><p>Activa, detén y ordena tus robots.</p></div><div className="guide-actions"><button className="button primary" onClick={()=>{setCreationKind('single');setTemplate(undefined);setEditing(null);}} disabled={!settings}><Icon name="plus"/>Nuevo robot normal</button><button className="button secondary" onClick={()=>{setCreationKind('repeat');setTemplate(undefined);setEditing(null);}} disabled={!settings}><Icon name="plus"/>Nuevo robot de repetición</button><button className="button secondary" disabled={!settings} onClick={()=>setStrategyEditor({})}><Icon name="plus"/>Nueva estrategia</button></div></div><ErrorBoundary fallbackTitle="No se pudo mostrar la tabla de robots"><PresetTable presets={presets.filter(preset=>!preset.config.marketStrategy)} openingTime={settings?.marketOpeningTime??DEFAULT_MARKET_OPENING_TIME} jobs={activations.jobs} initialFilters={presetFilters} onFiltersChange={setPresetFilters} enqueue={activations.enqueue} cancelQueued={activations.cancel} busy={busy} action={action} onEdit={preset=>{setTemplate(undefined);setEditing(preset);}} onReplicate={preset=>{setCreationKind(preset.config.loop?'repeat':'single');setTemplate(preset);setEditing(null);}} onTest={preset=>navigateToSection('backtest',{testing:preset})}/></ErrorBoundary>
+      <StrategyPresets presets={presets} jobs={activations.jobs} busy={busy||!settings} onCancel={activations.cancel}
+        onEdit={preset=>setStrategyEditor({preset})} onCopy={copy=>setStrategyEditor({copy})}
+        onTest={preset=>setStrategyEditor({preset,initialSimulation:true})}
+        onStop={id=>void action(()=>api(`/presets/${id}/stop`,{},'POST'),'Detención solicitada.')}
+        onDelete={preset=>void action(()=>api(`/presets/${preset.id}`,{revision:preset.revision??0},'DELETE'),'Robot eliminado.')}/>
+    </>}
+    {tab==='bstocks'&&<BStocksPage presets={presets.filter(preset=>!preset.config.marketStrategy)} busy={busy} onEdit={preset=>{setTemplate(undefined);setEditing(preset);}} onPlay={preset=>activations.enqueue([preset])} onCreate={(symbol,kind)=>{const repeat=kind==='repeat';setCreationKind(repeat?'repeat':'single');setTemplate({id:'',sortOrder:1,environment:settings?.environment??'demo',createdAt:'',updatedAt:'',changes:{},config:{...(repeat?repeatDefaultConfig:defaultConfig),symbol,scheduledLocal:kind==='scheduled'?DEFAULT_CHILE_START_TIME:undefined}});setEditing(null);}}/>}
+    {tab==='backtest'&&<BacktestPage key={testing?.id??'standalone'} preset={testing?.config.marketStrategy?undefined:testing}
+      presets={presets} onChoose={preset=>preset?.config.marketStrategy?setStrategyEditor({preset,initialSimulation:true}):setTesting(preset)} profiles={settings?.stopProtectionProfiles}
       onUpdated={saved=>{
         setTesting(current=>current?.id===saved.id&&(current.revision??0)<=(saved.revision??0)?saved:current);
         void refresh();void refreshPresets();
       }}/>}
     {tab==='coin'&&<CoinStatsPage key={coinTarget?`${coinTarget.environment??'demo'}:${coinTarget.symbol}`:'free'} initial={coinTarget} account={settings?.environment??dashboard?.environment??'demo'} dashboard={dashboard} presets={presets} jobs={activations.jobs}/>}
+    {tab==='reports'&&<MarketReportsPage key={clientSession.profileId??'personal'}
+      onReview={settings?(selection,initialSimulation)=>setStrategyEditor({selection,initialSimulation}):undefined}/>}
     {tab==='history'&&<HistoryView history={history} historyVersion={dashboard?.historyVersion} busy={busy} action={action}/>}
     {tab==='guide'&&<GuidePage/>}
-    {tab==='protection'&&<ErrorBoundary fallbackTitle="No se pudo mostrar Asegurar tramos"><StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} onConfigureRepeat={setPurchaseRepeat} onSettings={()=>navigateToSection('settings',{anchor:'stop-profiles'})}/> </ErrorBoundary>}
+    {tab==='protection'&&<ErrorBoundary fallbackTitle="No se pudo mostrar Asegurar tramos"><StopPositionsPage presets={presets} initialPosition={protectionTarget} profiles={settings?.stopProtectionProfiles??[]} environment={settings?.environment??'demo'} activity={protectionActivity} onConfigureRepeat={setPurchaseRepeat} onEditRobot={preset=>{if(preset.config.marketStrategy)setStrategyEditor({preset});else{setTemplate(undefined);setEditing(preset);}}} onSettings={()=>navigateToSection('settings',{anchor:'stop-profiles'})}/> </ErrorBoundary>}
     {tab==='settings'&&<SettingsPage settings={settings} busy={busy} action={action} canInvite={canInvite} remote={remote} profileName={clientSession.profileName} email={clientSession.email} remembered={clientSession.remembered} emergencyState={emergency} onLogout={logout}/>}
     </SectionLoader>
+    <SectionLoader>{strategyEditor&&settings&&<StrategyReview {...strategyEditor} settings={settings}
+      onClose={()=>setStrategyEditor(undefined)} onSaved={()=>{void refresh();void refreshPresets();}}
+      onActivate={(preset,reviewId)=>activations.enqueue([{...preset,changes:{}}],false,undefined,reviewId)}/>}</SectionLoader>
     {pendingQueueCount>0&&<p className="hint queue-pending-link"><a href="#activation-queue" onClick={event=>{event.preventDefault();document.getElementById('activation-queue')?.focus();}}>{pendingQueueCount} pendientes en la cola</a></p>}
     <ActivationQueuePanel jobs={activations.jobs} error={activations.error} onCancel={activations.cancel}
       receipts={activations.receipts} unconfirmed={activations.unconfirmed} storageWarning={activations.storageWarning} onResolve={activations.resolveReceipt} onCheck={id=>activations.checkReceipt(id)} onViewSale={()=>navigateToSection('protection')} presetsById={presetsById}/>

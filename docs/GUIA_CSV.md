@@ -136,6 +136,19 @@ Una fila configura un robot. Importar guarda la configuración; Play inicia su e
 - Al crear, editar o importar un CSV se comprueban los rangos de los trailings, los límites estáticos del precio exacto y las cantidades estimadas de compra y venta con la cotización actual, sin exigir que Activation Price ya sea ejecutable. La segunda entrada también se valida. Un CSV con errores indica todas las filas y monedas afectadas y no guarda ninguna configuración. El cambio de monto para todos también se valida antes de guardar. Al pulsar Play y al iniciar una ejecución programada se comprueban la activación y los filtros con los precios, saldos y permisos de ese momento. Si una configuración antigua tiene 0,05% y el mínimo del trailing es 0,10%, edítala y elige un valor permitido antes de activarla.
 - En el CSV usa punto decimal y escribe porcentajes como números: 0.10 significa 0,10%, no 10%. No agregues el signo %. Los CSV con valores fuera del rango de la moneda se rechazan antes de guardar las configuraciones.
 
+## Informes y robots de estrategia
+
+- En Informes puedes buscar un par Spot aunque nunca lo hayas operado. Las capturas usan velas de 15 s, 1 min, 5 min, 1 h y 4 h, con cortes y cobertura propios. Guarda la captura desde Informes para abrirla o exportarla desde la biblioteca.
+- Rango usa precios en USDT para el piso y el techo. La zona de compra es una fracción de esa banda. Una ruptura del límite duro, un cierre fuera de banda, datos perdidos o el plazo del BUY pueden iniciar una cancelación. Las compras ya ejecutadas conservan su protección por tramos.
+- Caída rápida y Rebote bajista usan un evento y su mínimo como referencia. El rebote y el límite de persecución se indican en porcentajes. Las propuestas caducan. Actualiza la señal cuando cambie el precio, la cuenta o el perfil de tramos.
+- Desde Probar robot puedes evaluar parámetros con bandas recalculadas, reproducir una señal con sus niveles originales u observar decisiones. El simulador de 1 s compara recorridos intravela y costos. Un historial incompleto detiene la evaluación.
+- En el editor, Observar señal en vivo usa el mercado público de Binance Spot. Comprueba que haya una operación reciente y velas cerradas consecutivas. Tras una desconexión espera a recuperar el contexto antes de mostrar la señal. La observación está disponible en modo local y no tiene permiso para crear órdenes.
+- La puntuación resume el encaje y las métricas de una muestra histórica. Revisa cuántos casos independientes hay, la sensibilidad a costos y demoras y la peor caída antes de comparar resultados.
+- Retroceso alcista requiere cuatro máximos ascendentes en cinco bloques de cuatro horas y retorno positivo en 24 h. Busca una corrección de 1 a 3 % desde un máximo confirmado de 60 min y exige dos cierres crecientes de un minuto. El soporte previo, el margen después de costos y el plazo de 15 min limitan la señal.
+- Ruptura congela el techo de las cuatro horas anteriores al primer cierre por encima del nivel. Exige un segundo cierre y una comprobación posterior que respete el techo como soporte dentro de diez minutos. Se descarta si falta volumen, el precio pierde el nivel o supera la extensión permitida. El volumen relativo se expresa como múltiplo, por ejemplo 1,5×.
+- Recuperación de soporte parte de un piso de cuatro horas con al menos dos visitas independientes. Busca un barrido de hasta 1 % bajo el piso, tres cierres consecutivos de un minuto por encima y una comprobación posterior que lo respete. La ventana dura diez minutos y el techo previo limita cuánto se puede pagar por la entrada simulada.
+- Las familias disponibles se pueden guardar y simular en modo local. Retroceso alcista, Ruptura y Recuperación de soporte son experimentales y utilizan compra única simulada. Demo, Testnet y Real mantienen la activación deshabilitada mientras se valida la recuperación de órdenes. Las configuraciones de estrategia quedan fuera del CSV clásico.
+
 ## Qué significa 0 y cuándo dejar vacío
 
 | Campo | Valor | Significado |
@@ -275,6 +288,7 @@ Una fila configura un robot. Importar guarda la configuración; Play inicia su e
 | maximo_compras | Entero de 1 a 1000000 o vacío | Solo repetición. Número máximo de órdenes que compran por cada Play; 0 es inválido y vacío = sin límite. Una compra parcial cuenta una vez; intentos sin compra no cuentan. Al llegar al máximo conserva la última salida. |
 | plazo_loop_minutos | Minutos decimales entre 1/60 y 1440 o vacío | Solo repetición. Espera máxima de caída antes de enviar la BUY. Vacío = sin límite; 0 es inválido. Al enviar la orden deja de aplicarse: espera compra y venta sin reinicios por este plazo. Sin espera de caída no se usa. No modifica Detener ni el plazo general. |
 | espera_entre_compras_minutos | Minutos decimales entre 0 y 525600 o vacío | Solo repetición. Pausa después de una venta completada. 5 = esperar 5 minutos antes de la próxima entrada; 0 o vacío = sin pausa. Los intentos sin compra se reinician sin esta pausa. |
+| rearme_por_minimo | 1 o 0; opcional | Solo repetición. 1 espera una cotización inferior al mínimo del trailing BUY anterior después de vender. Vacío o 0 aplica la pausa fija. |
 | activar_despues_caida_pct | Mayor que 0 y menor que 100, o vacío | Solo repetición. 5 = esperar una caída del 5% desde el precio inicial del intento ANTES de enviar la entrada. Después aplica Activation Price si está configurado, y luego el Trailing BUY. Vacío = sin espera; 0 es inválido. No es una cancelación por caída. |
 | referencia_caida | inicio_intento o maximo_movil; opcional | Solo repetición con activar_despues_caida_pct. Vacío/ausente/inicio_intento conserva el precio fijo al comenzar cada intento; plazo_loop_minutos puede reiniciar esa espera con referencia nueva. maximo_movil compara con el máximo observado dentro de periodo_maximo_minutos, sin reiniciar por tiempo por intento. En ambos casos habilita una BUY pendiente de rebote; después espera compra y venta. |
 | periodo_maximo_minutos | De 1/60 a 1440; opcional | Solo se usa con referencia_caida=maximo_movil. Por defecto 5 minutos; acepta decimales. Ventana móvil de precios observados desde el comienzo de cada espera. No descarga precios anteriores ni cuenta picos previos a esa espera. Un máximo caduca cuando sale de la ventana; no reinicia el robot. Al reiniciar el servicio conserva las observaciones guardadas y descarta las vencidas; no reconstruye movimientos ocurridos con el servicio apagado. |
@@ -314,7 +328,7 @@ Encabezado de robots normales (en el orden del diccionario):
 Encabezado de robots de repetición:
 
 ```csv
-"id","numero","entorno","moneda","inicio","modo_capital","monto","respaldo_saldo_pct","porcentaje_vender","venta_parcial_confirmada","cancelacion_minutos","trailing_compra_pct","modo_activacion","valor_activacion","modo_venta","venta_pct","perdida_fuerza_pct","activacion_sin_compra_segundos","maximo_compras","plazo_loop_minutos","espera_entre_compras_minutos","activar_despues_caida_pct","referencia_caida","periodo_maximo_minutos","detener_subida_sesion_pct","perdida_max_acumulada_pct","cercania_minimo_activa","minimo_ventana_minutos","minimo_cercania_pct","minimo_espera_maxima_segundos","minimo_referencia","minimo_desde_chile","minimo_inicial_usdt","perfil_asegurar_stop_json"
+"id","numero","entorno","moneda","inicio","modo_capital","monto","respaldo_saldo_pct","porcentaje_vender","venta_parcial_confirmada","cancelacion_minutos","trailing_compra_pct","modo_activacion","valor_activacion","modo_venta","venta_pct","perdida_fuerza_pct","activacion_sin_compra_segundos","maximo_compras","plazo_loop_minutos","espera_entre_compras_minutos","rearme_por_minimo","activar_despues_caida_pct","referencia_caida","periodo_maximo_minutos","detener_subida_sesion_pct","perdida_max_acumulada_pct","cercania_minimo_activa","minimo_ventana_minutos","minimo_cercania_pct","minimo_espera_maxima_segundos","minimo_referencia","minimo_desde_chile","minimo_inicial_usdt","perfil_asegurar_stop_json"
 ```
 
 ### Límites del open al tocar
@@ -392,7 +406,7 @@ Encabezado de robots de repetición:
 ### 7. Repetición con ventana de 2 minutos y máximo de tres compras
 
 ```csv
-"BTCUSDT|10:29:54|REPETICION","1","demo","BTCUSDT","10:29:54","amount","100","","100","0","120","0.3","none","0","trailing","1.6","","","3","2","5","","","","","","0","","","","","","",""
+"BTCUSDT|10:29:54|REPETICION","1","demo","BTCUSDT","10:29:54","amount","100","","100","0","120","0.3","none","0","trailing","1.6","","","3","2","5","","","","","","","0","","","","","","",""
 ```
 
 - Después de cada venta completada espera 5 minutos antes de comenzar otra entrada. Cada entrada espera un rebote de 0,3%; los 2 minutos solo se aplican antes de enviar la compra si se configuró espera de caída. El plazo solo limita la espera previa de caída; no cancela un trailing BUY enviado. Si compra, conserva la salida; después de vender vuelve a comprar. Después de la tercera compra detiene nuevas entradas y conserva su salida. Los 120 minutos generales también detienen los intentos pendientes.
@@ -400,7 +414,7 @@ Encabezado de robots de repetición:
 ### 8. Repetición sin límites
 
 ```csv
-"BTCUSDT|10:29:55|REPETICION","3","demo","BTCUSDT","10:29:55","amount","100","","100","0","","0.3","none","0","trailing","1.6","","","","","","","","","","","0","","","","","","",""
+"BTCUSDT|10:29:55|REPETICION","3","demo","BTCUSDT","10:29:55","amount","100","","100","0","","0.3","none","0","trailing","1.6","","","","","","","","","","","","0","","","","","","",""
 ```
 
 - Repite solo después de vender hasta Detener. No configura máximo de compras ni plazo por intento.
@@ -408,7 +422,7 @@ Encabezado de robots de repetición:
 ### 9. Repetición limitada a dos compras
 
 ```csv
-"BTCUSDT|INMEDIATO|REPETICION","1","demo","BTCUSDT","","amount","100","","100","0","","0.3","none","0","trailing","1.6","","","2","","","","","","","","0","","","","","","",""
+"BTCUSDT|INMEDIATO|REPETICION","1","demo","BTCUSDT","","amount","100","","100","0","","0.3","none","0","trailing","1.6","","","2","","","","","","","","","0","","","","","","",""
 ```
 
 - Permite dos compras por activación con Play. Los intentos sin compra no cuentan. Después de la segunda compra conserva su venta y detiene nuevas entradas.
@@ -424,7 +438,7 @@ Encabezado de robots de repetición:
 ### Repetición con cercanía y pérdida máxima
 
 ```csv
-"BTCUSDT|10:30:16|REPETICION","1","demo","BTCUSDT","10:30:16","amount","100","","100","0","120","0.3","none","0","trailing","1.6","","","","","","","","","","3","1","60","2","300","rolling","","",""
+"BTCUSDT|10:30:16|REPETICION","1","demo","BTCUSDT","10:30:16","amount","100","","100","0","120","0.3","none","0","trailing","1.6","","","","","","","","","","","3","1","60","2","300","rolling","","",""
 ```
 
 - Busca cercanía al mínimo móvil de los últimos 60 minutos. Si cumple al minuto 2 de un máximo de 5 minutos, envía en ese momento; no espera los 5 completos.
@@ -432,7 +446,7 @@ Encabezado de robots de repetición:
 ### 13. Repetición con Activation Price
 
 ```csv
-"BTCUSDT|10:29:59|REPETICION","1","demo","BTCUSDT","10:29:59","amount","100","","100","0","120","0.3","percent","0.2","trailing","1.6","","","2","2","1","","","","","","0","","","","","","",""
+"BTCUSDT|10:29:59|REPETICION","1","demo","BTCUSDT","10:29:59","amount","100","","100","0","120","0.3","percent","0.2","trailing","1.6","","","2","2","1","","","","","","","0","","","","","","",""
 ```
 
 - Cada intento espera +0,2% y luego el rebote de 0,3%. Tras vender, espera 1 minuto antes de otro intento. Permite 2 compras; las esperas vencidas sin enviar una compra no consumen cupo.

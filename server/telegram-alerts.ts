@@ -6,8 +6,8 @@ import { z } from 'zod';
 import { personalProfileRecord } from './profile-identity';
 import { openPositionBasis } from '../shared/open-pnl';
 import {
-  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_POSITION_USDT,
-  MIN_TELEGRAM_STEP, type TelegramAlertSettings,
+  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MAX_TELEGRAM_SUMMARY_WINDOWS, MIN_TELEGRAM_POSITION_USDT,
+  MIN_TELEGRAM_STEP, type TelegramAlertSettings, type TelegramSummaryWindow,
 } from '../shared/telegram-alerts';
 import type { Bot } from '../shared/types';
 import type { Gateway } from './binance';
@@ -18,9 +18,19 @@ import type { Store } from './store';
 import type { UnprotectedSpotReader } from './unprotected-spot';
 import { TELEGRAM_SETTINGS_KEY, telegramTradeText, type TelegramOutcomeInput, type TelegramTrades } from './telegram-trades';
 import { telegramProtectionLines } from './telegram-protection';
+import {
+  TELEGRAM_SUMMARY_GRACE_MS,
+  collectRealClosedRobotSales,
+  formatActiveProtectionLabel,
+  formatRealSummaryMessage,
+  latestChileSummaryRange,
+  type RealSummaryActivePosition,
+  type RealSummaryClosedSale,
+} from './telegram-summary';
 
 const levelsKey = 'telegram-price-alert-levels';
 const pairingKey = 'telegram-pairing-challenge';
+const summaryStateKey = 'telegram-summary-sent';
 const minute = 60_000;
 const day = 24 * 60 * minute;
 const PAIRING_TTL_MS = 5 * minute;
@@ -37,14 +47,22 @@ const destinationSchema = z.object({
   token: z.string().trim().regex(/^\d{1,20}:[A-Za-z0-9_-]{20,100}$/, 'Introduce un token válido de BotFather.'),
   chatId: z.string().trim().regex(/^-?[1-9]\d{0,18}$/, 'Introduce el Chat ID numérico de Telegram.'),
 });
-export const telegramSettingsSchema = destinationSchema.partial({ token: true }).extend({
+export const telegramSummaryWindowSchema = z.object({
+  id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),
+  start: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, 'Usa el formato HH:MM.'),
+  end: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, 'Usa el formato HH:MM.'),
+  enabled: z.boolean(),
+}).strict().refine(window => window.start !== window.end, 'La hora de inicio y fin deben ser distintas.');
+export const telegramSettingsSchema = destinationSchema.partial().extend({
   stepPercent: z.number().min(MIN_TELEGRAM_STEP).max(MAX_TELEGRAM_STEP).multipleOf(0.01),
+  summaryWindows: z.array(telegramSummaryWindowSchema).max(MAX_TELEGRAM_SUMMARY_WINDOWS).optional(),
 }).strict();
 export const telegramTestSchema = destinationSchema.partial().strict();
 
 type Destination = z.infer<typeof destinationSchema>;
 type SettingsInput = z.infer<typeof telegramSettingsSchema>;
-type SavedSettings = { stepPercent: number; destination: string; revision: string; levelsId: string };
+type SavedSettings = { stepPercent: number; summaryWindows?: TelegramSummaryWindow[]; destination: string; revision: string; levelsId: string };
+type SummaryState = Record<string, string>;
 const publicIpKey = 'telegram_public_ipv4';
 type PublicIpState = {
   current: string;
@@ -144,7 +162,9 @@ export class TelegramAlerts {
   private retryAt = 0;
 
   constructor(
-    private store: Pick<Store, 'get' | 'set' | 'liveBots' | 'remove'> & { telegramTrades: Pick<TelegramTrades, 'pending' | 'finish' | 'finishWithOutcome' | 'recordOutcome' | 'report'> },
+    private store: Pick<Store, 'get' | 'set' | 'liveBots' | 'remove'> &
+      Partial<Pick<Store, 'bots' | 'manualPnl'>> &
+      { telegramTrades: Pick<TelegramTrades, 'pending' | 'finish' | 'finishWithOutcome' | 'recordOutcome' | 'report'> },
     private vault: Pick<Vault, 'encryptText' | 'decryptText'>,
     private gateway: () => Gateway | undefined,
     private allowed: () => boolean,
@@ -185,6 +205,7 @@ export class TelegramAlerts {
     const scope = gateway ? gateway.manualPnlScope ?? 'real' : undefined;
     const chatLabel = chatId ? maskTelegramChat(chatId) : '';
     return { stepPercent: saved?.stepPercent ?? DEFAULT_TELEGRAM_STEP,
+      summaryWindows: saved?.summaryWindows ?? [],
       configured: !!chatId, chatId: chatLabel, chatLabel, destinationVersion: saved?.revision,
       error, delivery: scope ? this.store.telegramTrades.report(scope) : undefined };
   }
@@ -202,7 +223,7 @@ export class TelegramAlerts {
     } catch { /* health outcomes must never break the check loop */ }
   }
 
-  private persistDestination(destination: Destination, stepPercent: number) {
+  private persistDestination(destination: Destination, stepPercent: number, summaryWindows?: TelegramSummaryWindow[]) {
     const previous = this.saved();
     let old: Destination | undefined;
     if (previous) {
@@ -213,12 +234,21 @@ export class TelegramAlerts {
     const sameDestination = old?.token === destination.token && old.chatId === destination.chatId;
     this.store.set(TELEGRAM_SETTINGS_KEY, {
       stepPercent, revision,
+      summaryWindows: summaryWindows ?? previous?.summaryWindows ?? [],
       levelsId: sameDestination && previous?.stepPercent === stepPercent ? previous.levelsId : revision,
       destination: this.vault.encryptText(JSON.stringify(destination)),
     } satisfies SavedSettings);
     if (!sameDestination) this.store.remove(publicIpKey);
     this.error = undefined;
     this.retryAt = 0;
+  }
+
+  savePreferences(input: { stepPercent: number; summaryWindows?: TelegramSummaryWindow[] }) {
+    const previous = this.saved();
+    if (!previous) throw new Error('Configura primero el bot de Telegram antes de editar sus ajustes.');
+    const destination = this.destination(previous);
+    this.persistDestination(destination, input.stepPercent, input.summaryWindows);
+    return this.settings();
   }
 
   save(input: SettingsInput) {
@@ -232,7 +262,7 @@ export class TelegramAlerts {
     if (!token) throw new Error('Introduce el token del bot de Telegram.');
     const chatId = this.normalizeChatId(input.chatId, old);
     const destination = destinationSchema.parse({ token, chatId });
-    this.persistDestination(destination, input.stepPercent);
+    this.persistDestination(destination, input.stepPercent, input.summaryWindows);
     return this.settings();
   }
 
@@ -287,6 +317,7 @@ export class TelegramAlerts {
     this.store.remove(TELEGRAM_SETTINGS_KEY);
     this.store.remove(publicIpKey);
     this.store.remove(levelsKey);
+    this.store.remove(summaryStateKey);
     this.error = undefined;
     this.retryAt = 0;
     this.costs = new WeakMap();
@@ -450,9 +481,16 @@ export class TelegramAlerts {
             continue;
           }
         }
+        if (trade.kind !== 'notice' && !trade.managed && trade.side === 'BUY') {
+          this.store.telegramTrades.finishWithOutcome(trade.id, {
+            scope: accountId, kind: 'trade', status: 'skipped', reason: 'manual-buy', at: now,
+            data: { symbol: trade.symbol, side: trade.side, orderId: trade.orderId },
+          });
+          continue;
+        }
         const watched = monitored[trade.symbol];
         const tramosSource = trade.tramos || watched?.tramos;
-        if (!watched && !(trade.tramos && new Decimal(trade.amount).gt(MIN_TELEGRAM_POSITION_USDT))) {
+        if (trade.kind !== 'notice' && !watched && !(trade.tramos && new Decimal(trade.amount).gt(MIN_TELEGRAM_POSITION_USDT))) {
           if (now - trade.at > 15 * minute) {
             this.store.telegramTrades.finishWithOutcome(trade.id, { scope: accountId, kind: 'trade', status: 'skipped', reason: 'not-monitored', at: now, data: { symbol: trade.symbol, side: trade.side, orderId: trade.orderId } });
           }
@@ -518,6 +556,68 @@ export class TelegramAlerts {
           state.positions[symbol] = checkpoint;
           this.store.set(levelsKey, state);
         }, { kind: 'level', data: { symbol, class: moved ? 'level' : 'tier' } })) return;
+      }
+      const windows = (saved.summaryWindows ?? []).filter(window => window.enabled);
+      if (windows.length) {
+        const sentState = this.store.get<SummaryState>(summaryStateKey) ?? {};
+        for (const window of windows) {
+          if (!current()) return;
+          const range = latestChileSummaryRange(window, now);
+          if (!range) continue;
+          if (now - range.toExclusiveMs > TELEGRAM_SUMMARY_GRACE_MS) continue;
+          if (sentState[window.id] === range.key) continue;
+          const sales: RealSummaryClosedSale[] = collectRealClosedRobotSales(
+            this.store.bots?.() ?? [],
+            range.fromMs,
+            range.toExclusiveMs,
+          );
+          if (this.store.manualPnl) {
+            try {
+              for (const symbol of this.store.manualPnl.symbols(accountId)) {
+                for (const { fill, result } of this.store.manualPnl.coinMovements(accountId, 'real', symbol, range.fromDay, range.toExclusiveMs)) {
+                  if (fill.side !== 'SELL' || !result) continue;
+                  if (fill.time < range.fromMs || fill.time >= range.toExclusiveMs) continue;
+                  sales.push({ symbol, pnl: result.net, at: fill.time, estimated: result.missingFee || result.crossedGap });
+                }
+              }
+            } catch { /* Keep robot summary available even if manual ledger cannot be read. */ }
+          }
+          const active: RealSummaryActivePosition[] = [];
+          const activeSymbols = new Set<string>();
+          for (const bot of this.store.liveBots()) {
+            if (bot.environment !== 'real') continue;
+            const basis = openPositionBasis(bot);
+            if (!basis) continue;
+            activeSymbols.add(bot.config.symbol);
+            const priceAt = Date.parse(bot.priceUpdatedAt ?? '');
+            const value = bot.price && !bot.priceError && now - priceAt < 2 * minute
+              ? basis.quantity.mul(bot.price)
+              : undefined;
+            const { tierLabel, stopLabel } = formatActiveProtectionLabel(bot);
+            active.push({
+              symbol: bot.config.symbol,
+              cost: basis.cost,
+              value,
+              source: bot.config.stopProtection ? 'tramos' : 'robot',
+              tierLabel,
+              stopLabel,
+            });
+          }
+          for (const row of holdings) {
+            if (activeSymbols.has(row.symbol) || !row.value.gt(MIN_TELEGRAM_POSITION_USDT)) continue;
+            const cached = this.cachedCost(gateway, row.symbol, row.quantity);
+            if (!cached?.cost) continue;
+            const cost = new Decimal(cached.cost);
+            if (!cost.gt(0)) continue;
+            active.push({ symbol: row.symbol, cost, value: row.value, source: 'spot' });
+          }
+          const text = formatRealSummaryMessage(range, sales, active);
+          if (!await deliver(text, o => {
+            this.store.telegramTrades.recordOutcome(o);
+            sentState[window.id] = range.key;
+            this.store.set(summaryStateKey, sentState);
+          }, { kind: 'summary', data: { windowId: window.id, start: window.start, end: window.end, day: range.key } })) return;
+        }
       }
     } catch {
       if (current()) this.error = 'No se pudieron comprobar las posiciones para las alertas de Telegram.';

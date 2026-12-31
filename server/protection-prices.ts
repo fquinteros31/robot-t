@@ -18,6 +18,7 @@ export class ProtectionPrices {
     private onPrice: (symbol:string,price:string,time:number) => void,
     private createSocket: (url:string) => WebSocket = url=>new WebSocket(url,{handshakeTimeout:8000}),
     private retryMs=2000,
+    private candles?:{closed:(event:unknown)=>void; connection:(connected:boolean)=>void},
   ) {}
 
   watch(symbols: Set<string>) {
@@ -30,14 +31,18 @@ export class ProtectionPrices {
 
   private update() {
     if (this.socket?.readyState !== WebSocket.OPEN) return;
-    const added = [...this.desired].filter(symbol => !this.subscribed.has(symbol));
-    const removed = [...this.subscribed].filter(symbol => !this.desired.has(symbol));
-    for (const [method, symbols] of [['SUBSCRIBE', added], ['UNSUBSCRIBE', removed]] as const) {
-      for (let offset = 0; offset < symbols.length; offset += 100) {
-        this.socket.send(JSON.stringify({id:++this.request, method, params:symbols.slice(offset, offset + 100).map(symbol => symbol.toLowerCase() + '@trade')}));
+    const desired=new Set([...this.desired].flatMap(symbol=>{
+      const name=symbol.toLowerCase();
+      return this.candles?[`${name}@trade`,...['1s','1m','5m'].map(interval=>`${name}@kline_${interval}`)]:[`${name}@trade`];
+    }));
+    const added = [...desired].filter(stream => !this.subscribed.has(stream));
+    const removed = [...this.subscribed].filter(stream => !desired.has(stream));
+    for (const [method, streams] of [['SUBSCRIBE', added], ['UNSUBSCRIBE', removed]] as const) {
+      for (let offset = 0; offset < streams.length; offset += 100) {
+        this.socket.send(JSON.stringify({id:++this.request, method, params:streams.slice(offset, offset+100)}));
       }
     }
-    this.subscribed = new Set(this.desired);
+    this.subscribed = desired;
   }
 
   private connect() {
@@ -53,7 +58,7 @@ export class ProtectionPrices {
       this.heartbeat=setTimeout(()=>socket.terminate(),55_000);
     };
     this.rotation = setTimeout(() => {rotation=true;socket.close();}, 23 * 60 * 60_000);
-    socket.on('open', () => {if(this.socket===socket){watchdog();this.update();}});
+    socket.on('open', () => {if(this.socket===socket){watchdog();this.update();this.candles?.connection(true);}});
     socket.on('ping',()=>{if(this.socket===socket){this.failures=0;watchdog();}});
     socket.on('message', raw => {
       if(this.socket!==socket)return;
@@ -65,6 +70,7 @@ export class ProtectionPrices {
           this.failures=0;
           this.onPrice(event.s, event.p, event.T);
         }
+        if(event.e==='kline'&&event.s&&this.desired.has(event.s))this.candles?.closed(event);
       } catch { /* The engine keeps a bounded quote fallback. */ }
     });
     socket.on('error', () => socket.terminate());
@@ -80,6 +86,7 @@ export class ProtectionPrices {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.subscribed.clear();
+      this.candles?.connection(false);
       clearTimeout(this.rotation);
       clearTimeout(this.heartbeat);
       if (this.desired.size) {
@@ -103,6 +110,7 @@ export class ProtectionPrices {
     this.retry = undefined;
     const socket = this.socket;
     this.socket = undefined;
+    if(socket)this.candles?.connection(false);
     socket?.terminate();
   }
 }

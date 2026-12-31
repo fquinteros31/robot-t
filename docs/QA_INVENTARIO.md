@@ -16,6 +16,7 @@ Generado automáticamente a partir de `scripts/*-qa.mjs`.
 | `field-dependencies-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `form-order-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `history-restarts-qa.mjs` | Vigente (aislado) | Historial por cursor, búsqueda y borrado por cuenta y día con SQLite en memoria. Ejecutar con `node --import tsx scripts/history-restarts-qa.mjs` y un build de QA. |
+| `market-snapshots-qa.mjs` | Vigente (aislado) | Capturas públicas v2 sobre build efímero y API simulada: buscador accesible, progreso/cancelación, cinco escalas, gráfico/tabla/zoom, exportaciones JSON/Markdown/copia, estados parcial/vacío, biblioteca y borrado, separación de Anteriores v1, responsive 1920/360 sin desbordamiento, sin llamadas privadas ni órdenes del módulo. |
 | `module-split-qa.mjs` | Vigente (aislado) | usa `QA_DIST` o `dist`; carga diferida de guía/optimizador, estilos y recuperación de módulo caído |
 | `near-low-qa.mjs` | Vigente (requiere QA_URL) |  |
 | `open-guards-qa.mjs` | Vigente (requiere QA_URL) |  |

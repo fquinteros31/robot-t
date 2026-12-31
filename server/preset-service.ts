@@ -202,7 +202,7 @@ export async function updateBulkCapitalAtomic(
     validateMarkets:(rows:PresetValidationRow[])=>Promise<string[]>;
   },
 ):Promise<BulkCapitalSummary>{
-  const initialList=options.scope?presetsInGroup(store.presets(),options.scope):store.presets();
+  const initialList=options.scope?presetsInGroup(store.presets(),options.scope):store.presets().filter(preset=>!preset.config.marketStrategy);
   const targets=applyFixedCapital(initialList,options.capital);
   if(!targets.length)throw new Error('No hay robots configurados para actualizar');
 
@@ -222,7 +222,7 @@ export async function updateBulkCapitalAtomic(
   const deferred=await options.validateMarkets(targets);
 
   store.transaction(()=>{
-    const freshList=options.scope?presetsInGroup(store.presets(),options.scope):store.presets();
+    const freshList=options.scope?presetsInGroup(store.presets(),options.scope):store.presets().filter(preset=>!preset.config.marketStrategy);
     const byId=new Map(freshList.map(preset=>[preset.id,preset]));
     const busyIds=options.busyPresetIds();
     if(byId.size!==captured.size)throw new PresetConflictError('La lista de robots del grupo cambió durante la validación.');

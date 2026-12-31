@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { runBacktest } from '../backtest';
 import type { OptimizationJobs } from '../backtest-optimization';
 import type { BacktestHistoryCache } from '../backtest-history-cache';
-import { backtestSchema } from '../backtest-validation';
+import { backtestSchema, strategySimulationSchema } from '../backtest-validation';
+import type { StrategySimulation } from '../../shared/strategies/simulation';
 import type { BacktestWorkQueue } from '../backtest-work';
 import type { BackgroundGate } from '../trading-priority';
 
@@ -13,17 +14,21 @@ export interface BacktestRoutesDeps {
   request: typeof fetch;
   historyCache: BacktestHistoryCache;
   backgroundGate: BackgroundGate;
+  simulateStrategy(body:z.infer<typeof strategySimulationSchema>,signal:AbortSignal):Promise<StrategySimulation>;
 }
 
 export function registerBacktestRoutes(app: Express, deps: BacktestRoutesDeps) {
   const { backtestQueue, optimizationJobs, request, historyCache, backgroundGate } = deps;
   app.post('/api/backtest', async (req, res) => {
-    const body = backtestSchema.parse(req.body);
+    const body=req.body?.config?.marketStrategy||req.body?.mode
+      ? strategySimulationSchema.parse(req.body) : backtestSchema.parse(req.body);
     const controller = new AbortController();
     const abort = () => { if (!res.writableEnded) controller.abort(new DOMException('Cliente desconectado', 'AbortError')); };
     res.on('close', abort);
     try {
-      const result = await backtestQueue.run(controller.signal, signal => runBacktest(body, request, historyCache, backgroundGate.wait, signal));
+      const result = 'mode' in body
+        ? await deps.simulateStrategy(body,controller.signal)
+        : await backtestQueue.run(controller.signal, signal => runBacktest(body, request, historyCache, backgroundGate.wait, signal));
       if (!res.destroyed && !res.writableEnded) res.json(result);
     } catch (error) {
       if (controller.signal.aborted || error instanceof Error && error.name === 'AbortError') {

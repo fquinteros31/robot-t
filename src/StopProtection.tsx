@@ -1,7 +1,7 @@
 import { CheckboxLabel } from './CheckboxLabel';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { canSetManualStop, expandProtectionTiers, lockedProtectionTier, manualStopChangeSchema, nextProtectionTier, stopProtectionProfileSchema, trailingFloor, type ManualStopChange, type StopProtectionProfile, type UnprotectedHolding } from '../shared/stop-protection';
+import { canSetManualStop, expandProtectionTiers, lockedProtectionTier, manualStopChangeSchema, nextProtectionTier, stopProtectionProfileSchema, trailingFloor, type ManualStopChange, type PositionProfileSelection, type StopProtectionProfile, type UnprotectedHolding } from '../shared/stop-protection';
 import { ProtectionTierTable } from './ProtectionTierTable';
 import type { Bot, BotConfig, Environment, Order, RobotPresetView, ManualProtectionResult } from '../shared/types';
 import { RepeatAfterSale } from './RepeatAfterSale';
@@ -79,9 +79,11 @@ function positionStop(bot:Bot){
   const order=bot.exitOrder;
   if(!order||!working(order)||!bot.averageBuyPrice)return;
   const trailing=trailingDistance(bot);
+  const peak=bot.stopProtection?.trailingPeak;
   try{
     const level=trailing>0
-      ? (order.trailingTime??-1)>=0&&bot.stopProtection?.high?trailingFloor(bot.stopProtection.high,trailing).toFixed():undefined
+      ? peak&&peak.orderId===order.orderId&&peak.startedAt===order.trailingTime&&
+        (bot.environment==='demo'||peak.historyThrough!==undefined)?trailingFloor(peak.high,trailing).toFixed():undefined
       : order.stopPrice;
     if(level)return {level,percent:Number(purchasePnlPercent(bot.averageBuyPrice,level)),estimated:trailing>0};
   }catch{/* An unavailable stop level stays blank. */}
@@ -98,6 +100,7 @@ const positionColumns:{key:string;label:string;get:(row:PositionRow)=>string|num
   {key:'protection',label:'Protección confirmada',get:({bot})=>working(bot.exitOrder)?(bot.stopProtection?.applied??-1):undefined},
   {key:'loopPercent',label:'Repetición (%)',get:({bot})=>bot.config.loop?Number(bot.loopCumulativePnlPercent??0):undefined},
   {key:'loopUsdt',label:'Repetición (USDT)',get:({bot})=>bot.config.loop?Number(bot.loopCumulativePnlUsdt??0):undefined},
+  {key:'loopLimits',label:'Límites',get:({bot})=>bot.config.loop?(bot.config.loopMaxBuys??Number.MAX_SAFE_INTEGER):undefined},
   {key:'status',label:'Estado',get:({status})=>status},
 ];
 const bySymbol=(a:PositionRow,b:PositionRow)=>a.bot.config.symbol.localeCompare(b.bot.config.symbol)||
@@ -166,7 +169,8 @@ function PositionStopCell({bot,stop,busy,onSave,confirming=false,editorOpen,onOp
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m4 16 12-12 4 4L8 20H4zM14 6l4 4"/></svg>
       </button>}
     </div>
-    {trailing>0&&<small>Trailing SELL {displayPercent(trailing,0)}%{stop?.estimated?' · nivel estimado':''}</small>}
+    {trailing>0&&<small title="El trailing sigue el máximo observado desde que se activó esta orden de venta.">Trailing SELL {displayPercent(trailing,0)}%{stop?.estimated?' · nivel estimado':
+      (bot.exitOrder?.trailingTime??-1)>0?' · esperando historial del máximo':' · inicio del seguimiento sin confirmar'}</small>}
     {fixedTarget!==undefined&&<small title="El precio de la orden se ajusta al paso de precio del par">Objetivo del tramo {fixedTarget>0?'+':''}{displayPercent(fixedTarget,0)}%</small>}
     {margin!==undefined&&<small title="Caída desde el precio actual hasta el stop">{margin>0?`Margen ${value(margin)}%`:'Nivel del stop alcanzado'}</small>}
     {bot.stopProtection?.pending?.manualStopTier!==undefined&&<small>Confirmando ajuste…</small>}
@@ -180,29 +184,47 @@ function compareValues(a:string|number|undefined,b:string|number|undefined,direc
   return direction*(typeof a==='number'&&typeof b==='number'?a-b:String(a).localeCompare(String(b),'es'));
 }
 
-function PositionProfileDialog({initial,position,busy,onClose,onSave}:{initial:Bot;position?:Bot;busy:boolean;onClose:()=>void;onSave:(profile:StopProtectionProfile)=>Promise<void>}){
+type PositionProfileChange=StopProtectionProfile|PositionProfileSelection;
+
+function PositionProfileDialog({initial,position,profiles,busy,onClose,onSave}:{initial:Bot;position?:Bot;profiles:StopProtectionProfile[];busy:boolean;onClose:()=>void;onSave:(change:PositionProfileChange)=>Promise<void>}){
   const [draft,setDraft]=useState(()=>({...initial.config.stopProtection!,tiers:expandProtectionTiers(initial.config.stopProtection!.tiers)}));
+  const [profileId,setProfileId]=useState('');
   const [error,setError]=useState('');
   const dialogRef=useDialogFocus(onClose,busy);
   const changed=position?.config.stopProtection?.id!==draft.id;
+  const pending=!!(position?.stopProtection?.pending||position?.stopProtection?.recovering);
+  const selected=profiles.find(profile=>profile.id===profileId);
+  const canSelect=position?.status==='MONITORING_ONLY'&&working(position.exitOrder)&&!position.manualSaleWatch;
+  const canSave=!busy&&!changed&&!pending&&(!profileId||!!selected&&canSelect);
   async function save(event:FormEvent){
     event.preventDefault();
-    if(busy||changed)return;
-    const validated=stopProtectionProfileSchema.safeParse(draft);
-    if(!validated.success){setError(validated.error.issues[0]?.message??'Revisa los tramos.');return;}
-    try{await onSave(validated.data);onClose();}
+    if(!canSave)return;
+    const validated=profileId?undefined:stopProtectionProfileSchema.safeParse(draft);
+    if(validated&&!validated.success){setError(validated.error.issues[0]?.message??'Revisa los tramos.');return;}
+    try{await onSave(validated?.data??{profileId,expectedProfileId:draft.id});onClose();}
     catch(reason){setError((reason as Error).message);}
   }
   return createPortal(<div className="modal-backdrop"><section ref={dialogRef} tabIndex={-1} className="robot-modal position-profile-dialog" role="dialog" aria-modal="true" aria-labelledby="position-profile-title">
     <div className="modal-heading"><h2 id="position-profile-title">Tramos de {initial.config.symbol}</h2><button type="button" className="icon-button" aria-label="Cerrar" disabled={busy} onClick={onClose}>×</button></div>
     <form onSubmit={save}>
-      <fieldset className="modal-body" disabled={busy||changed}>
-        <p className="hint">{draft.name} · {envNames[initial.environment]}. Los tramos alcanzados se conservan. Al guardar, este perfil también se usará en futuras posiciones con protección de esta moneda y cuenta.</p>
-        <ProtectionTierTable tiers={draft.tiers} locked={lockedProtectionTier(position??initial)} update={(index,tier)=>{setError('');setDraft(current=>({...current,tiers:current.tiers.map((row,i)=>i===index?tier:row)}));}}/>
+      <fieldset className="modal-body" disabled={busy||changed||pending}>
+        {(profiles.length>0||profileId!=='')&&<label className="field">Perfil de tramos
+          <select value={profileId} onChange={event=>{setProfileId(event.target.value);setError('');}}>
+            <option value="">Editar perfil actual · {draft.name}</option>
+            {profiles.map(profile=><option key={profile.id} value={profile.id}>{profile.name}</option>)}
+            {profileId&&!selected&&<option value={profileId} disabled>Perfil ya no disponible</option>}
+          </select>
+        </label>}
+        {profileId?<p className="hint">Se aplicará a esta posición en {envNames[initial.environment]}. El máximo observado determina el tramo de referencia. La venta vigente se conserva hasta que corresponda aplicar un tramo superior.</p>:
+          <p className="hint">{draft.name} · {envNames[initial.environment]}. Los tramos alcanzados se conservan. Al guardar, este perfil también se usará en futuras posiciones con protección de esta moneda y cuenta.</p>}
+        {profileId&&!canSelect&&<p role="status" className="alert">Para aplicar otro perfil, la posición debe tener una venta activa.</p>}
+        {selected?<ProtectionTierTable tiers={expandProtectionTiers(selected.tiers)} readOnly/>:
+          !profileId&&<ProtectionTierTable tiers={draft.tiers} locked={lockedProtectionTier(position??initial)} update={(index,tier)=>{setError('');setDraft(current=>({...current,tiers:current.tiers.map((row,i)=>i===index?tier:row)}));}}/>}
         {changed&&<p role="status" className="alert">La posición o sus tramos cambiaron. Vuelve a abrir el editor.</p>}
+        {pending&&<p role="status" className="alert">Espera a que se confirme la protección antes de actualizar los tramos.</p>}
         {error&&<p role="alert" className="alert">{error}</p>}
       </fieldset>
-      <div className="modal-footer"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cerrar</button><button type="submit" className="button primary" disabled={busy||changed}>Guardar tramos</button></div>
+      <div className="modal-footer"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cerrar</button><button type="submit" className="button primary" disabled={!canSave}>{profileId?'Aplicar perfil':'Guardar tramos'}</button></div>
     </form>
   </section></div>,document.body);
 }
@@ -426,7 +448,7 @@ function PositionForm({resume,initialSymbol='',initialExitId,environment,profile
   </form>;
 }
 
-export function StopPositionsPage({profiles,environment,onSettings,onConfigureRepeat,initialPosition,presets=[],activity}:{profiles:StopProtectionProfile[];environment:Environment;onSettings:()=>void;onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;initialPosition?:Bot;presets?:RobotPresetView[];activity:ReturnType<typeof useProtectionActivity>}){
+export function StopPositionsPage({profiles,environment,onSettings,onConfigureRepeat,onEditRobot,initialPosition,presets=[],activity}:{profiles:StopProtectionProfile[];environment:Environment;onSettings:()=>void;onConfigureRepeat:(editor:PurchaseRepeatEditor)=>void;onEditRobot?:(preset:RobotPresetView)=>void;initialPosition?:Bot;presets?:RobotPresetView[];activity:ReturnType<typeof useProtectionActivity>}){
   const [positions,setPositions]=useState<Bot[]>([]);
   const [positionsLoaded,setPositionsLoaded]=useState(false);
   const [error,setError]=useState('');
@@ -550,11 +572,13 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
         bot.exitOrder?.status==='FILLED'?`La nueva venta de ${bot.config.symbol} ya se ejecutó.`:`Stop personalizado de ${bot.config.symbol} confirmado.`);
     },false);
   }
-  async function savePositionProfile(id:string,profile:StopProtectionProfile){
+  async function savePositionProfile(id:string,profile:PositionProfileChange){
     setConfirmation('');
     await runMutation(id,()=>api<Bot>('/stop-protection/positions/'+id+'/profile',profile,'PUT'),updated=>{
       setPositions(current=>current.map(row=>row.id===id?updated:row));
-      setConfirmation(`Tramos personalizados de ${updated.config.symbol} guardados.`);
+      setConfirmation('profileId' in profile
+        ?`Perfil ${updated.config.stopProtection?.name??''} aplicado a ${updated.config.symbol}. Se conserva la venta vigente.`
+        :`Tramos personalizados de ${updated.config.symbol} guardados.`);
     },false);
   }
   function openHolding(holding:UnprotectedHolding){
@@ -614,6 +638,7 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
         const qty=order&&working(order)?remainingOrderQty(order.origQty,order.executedQty):undefined;
         const peak=state?.peakPrice&&Number(bot.averageBuyPrice)>0?(Number(state.peakPrice)/Number(bot.averageBuyPrice)-1)*100:undefined;
         const pnl=valuation?.market,pnlClass=pnl&&Number(pnl.pnl)<0?'negative':'positive';
+        const linkedPreset=!bot.manualPosition&&bot.presetId?(afterSalePresets??presets).find(item=>item.id===bot.presetId):undefined;
         const contextId=`position-context-${bot.id}`;
         return <tr key={bot.id} data-status={status}><td><span id={contextId} className="sr-only">{bot.config.symbol} · {envNames[bot.environment]} · {status}</span><strong><CoinLink environment={bot.environment} symbol={bot.config.symbol}/></strong><small>{bot.manualPosition?'Compra manual':bot.config.loop?'Repetición':'Robot normal'} · {envNames[bot.environment]}</small><small>{profile?.name??'Observación de venta sin tramos'} · compra a {displayPrice(bot.averageBuyPrice)} USDT</small><small className="mobile-row-status table-status" aria-hidden="true">{status}</small>{bot.manualPosition&&<RepeatAfterSale position={bot} presets={afterSalePresets??presets} onEdit={editWaitingRepeat} onUpdated={()=>void refreshAfterSale()}/>}</td>
           <td>{pnl?<strong className={pnlClass}>{value(pnl.percent)}%</strong>:'—'}</td>
@@ -623,7 +648,8 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
             <div>Invertido <strong>{displayUsdt(valuation.invested)}</strong></div>
             <small>Valor actual {pnl?<strong>{displayUsdt(pnl.value)}</strong>:'—'}</small>
           </>:'—'}</td>
-          <td>{state?.manualStopTier!==undefined&&working(order)?<>Personalizado{state.manualStopTier>=0&&<small>Desde el tramo {state.manualStopTier+1}</small>}</>:currentTier}</td>
+          <td>{state?.manualStopTier!==undefined&&working(order)?<>Personalizado{state.manualStopTier>=0&&<small>Desde el tramo {state.manualStopTier+1}</small>}</>:
+            <>{currentTier}{state?.profileSwitchTier!==undefined&&state.reached===state.profileSwitchTier&&<small>Referencia del perfil</small>}</>}</td>
           <td className="position-next-tier">
             {next&&tier?<><strong>Tramo {next.index+1} al subir +{displayPercent(tier.rise,0)}%</strong>
               <small>{tier.mode==='stop'?`Stop fijo +${displayPercent(tier.gain,0)}% desde compra`:`Trailing ${displayPercent(tier.percent,0)}% desde máximo`}</small>
@@ -631,10 +657,15 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
             </>:<small>{profile?'Sin tramo pendiente':'Sin perfil de tramos'}</small>}
             {profile&&<button className="button secondary" type="button" disabled={!!pendingAction} aria-describedby={contextId} aria-label={`Ver y editar tramos de ${bot.config.symbol}`} onClick={()=>setProfilePosition(bot)}>Ver tramos</button>}
           </td>
-          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayPercent(trailingDistance(bot),0)+'%':'Stop '+displayPrice(order!.stopPrice)+' USDT'}{state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayQuantity(qty)} · #{order!.orderId}</small></>:bot.manualSaleWatch||bot.externalExit?<>Venta en observación, no administrada<small>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin protección administrada'} · Cobertura actual incierta</small></>:<>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin venta activa confirmada'}<small>Cobertura actual incierta</small></>}</td>
+          <td>{working(order)?<>{trailingDistance(bot)>0?'Trailing SELL '+displayPercent(trailingDistance(bot),0)+'%':'Stop '+displayPrice(order!.stopPrice)+' USDT'}{state?.profileSwitchTier!==undefined?<small>Orden conservada al cambiar de perfil</small>:state?.manualStopTier===undefined&&<small>{applied>=0?'Tramo '+(applied+1)+' confirmado':'Protección inicial'}</small>}{state?.fallback&&<small>Resguardo activo</small>}<small>Cantidad {displayQuantity(qty)} · #{order!.orderId}</small></>:bot.manualSaleWatch||bot.externalExit?<>Venta en observación, no administrada<small>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin protección administrada'} · Cobertura actual incierta</small></>:<>{applied>=0?`Tramo ${applied+1} confirmado antes`:'Sin venta activa confirmada'}<small>Cobertura actual incierta</small></>}</td>
           <td>{bot.config.loop?value(bot.loopCumulativePnlPercent??'0')+'%':'—'}</td>
           <td>{bot.config.loop?displayUsdt(bot.loopCumulativePnlUsdt??'0')+' USDT':'—'}</td>
+          <td>{bot.config.loop?<>
+            <div>Compras: <strong>{bot.config.loopMaxBuys?`${bot.loopBuyCount??0}/${bot.config.loopMaxBuys}`:`${bot.loopBuyCount??0} (sin límite)`}</strong></div>
+            <small>Pérdida máx.: {bot.config.loopMaxLossPercent?`-${displayPercent(bot.config.loopMaxLossPercent,2)}%`:'sin límite'}</small>
+          </>:'—'}</td>
           <td>{status}{peak!==undefined&&<small>Máximo desde compra {peak>=0?'+':''}{value(peak)}%</small>}{bot.error&&<small>{bot.error}</small>}{bot.priceError&&<small>{bot.priceError}</small>}{state?.recovering&&!state.pending&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar recuperación</button>}{bot.manualSaleWatch?<button type="button" className="button primary" disabled={!profiles.length||!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Activar tramos sin perder la espera</button>:!state?.pending&&!state?.recovering&&(paused||!working(order)?<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>setForm({resume:bot})}>Retomar seguimiento</button>:<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void pause(bot.id)}>Pausar seguimiento</button>)}
+            {linkedPreset&&onEditRobot&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>onEditRobot(linkedPreset)}>Editar robot</button>}
             {!bot.manualPosition&&bot.presetId&&!bot.tradingDisabled&&!bot.userStopRequested&&<button type="button" className="button secondary" disabled={!!pendingAction} aria-describedby={contextId} onClick={()=>void stopRobot(bot.id)}>Detener</button>}
             {canRemovePositionTracking(bot)&&(removeConfirm===bot.id
               ? <div className="inline-confirm" role="group" aria-label={`Eliminar seguimiento de ${bot.config.symbol}`}>
@@ -650,6 +681,6 @@ export function StopPositionsPage({profiles,environment,onSettings,onConfigureRe
     <section className="settings-card after-sale-summary" aria-label="Robots esperando venta"><h2>Robots activos esperando una venta</h2>{(afterSalePresets??presets).filter(p=>p.afterSale).length?(afterSalePresets??presets).filter(p=>p.afterSale).map(p=><p key={p.id}><strong>#{p.sortOrder} · {p.config.symbol} · {envNames[p.environment]} · ACTIVO EN ESPERA</strong><small>Venta completa pendiente de confirmar. {p.afterSale?.error??'Al venderse se encolará una sola activación.'}</small></p>):<p className="hint">No hay ningún robot de repetición programado para iniciar después de una venta.</p>}</section>
     <UnprotectedSpotHoldings environment={environment} canProtect={!!profiles.length} onProtect={openHolding}/>
     <ProtectionActivityPanel activity={activity}/>
-    {profilePosition&&<PositionProfileDialog initial={profilePosition} position={positions.find(bot=>bot.id===profilePosition.id)} busy={!!pendingAction} onClose={()=>setProfilePosition(undefined)} onSave={profile=>savePositionProfile(profilePosition.id,profile)}/>}
+    {profilePosition&&<PositionProfileDialog initial={profilePosition} position={positions.find(bot=>bot.id===profilePosition.id)} profiles={profiles} busy={!!pendingAction} onClose={()=>setProfilePosition(undefined)} onSave={profile=>savePositionProfile(profilePosition.id,profile)}/>}
   </>;
 }

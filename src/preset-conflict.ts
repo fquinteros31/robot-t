@@ -39,6 +39,7 @@ const fieldLabels:Record<string,string>={
   loop:'Repetición',
   loopMaxBuys:'Máximo de compras',
   loopBuyWaitMinutes:'Espera entre compras',
+  loopReentry:'Rearme por ruptura del mínimo',
   loopEntryTimeoutSeconds:'Ventana de entrada',
   loopActivationDropPercent:'Caída para activar',
   loopDropReference:'Referencia de caída',

@@ -1,9 +1,12 @@
 import type { ProtectionAction, StopProtectionProfile } from './stop-protection';
+import type { MarketStrategyConfig } from './strategies/config';
+import type { StrategyAuthorization, StrategyExecution } from './strategies/transition';
 
 export type Environment = 'demo' | 'testnet' | 'real';
-export interface BotConfig {stopProtection?:StopProtectionProfile;}
+export interface BotConfig {stopProtection?:StopProtectionProfile;marketStrategy?:MarketStrategyConfig;}
 export interface ExternalSaleSource {buyOrderId:number;exitOrderId:number;acceptExistingQuantity?:boolean;}
 export interface RobotPreset {
+  strategyAuthorization?:StrategyAuthorization;
   id:string;identity?:string;revision?:number;sortOrder:number;environment:Environment;config:BotConfig;
   afterSale?:{positionId:string;activationId:string;armedAt:string;config:BotConfig;error?:string;};
   afterSalePositionId?:string|null;
@@ -23,6 +26,9 @@ export interface BotManualProtectionState {
   manualProtectionAllocation?:{orderId:number;extraQty:string;extraCost:string;};
   stopProtection?:{
     reached:number; applied:number; fallback:boolean; high?:string; seenAt?:number;
+    trailingPeak?:{orderId:number;startedAt:number;high:string;historyThrough?:number};
+    profileSwitchTier?:number; // Starting tier while the previous profile's exit is still in force.
+    profileChangedAt?:number; // Exchange time used to ignore earlier peaks for the new profile.
     alertPrice?:{revision:number;level:string};
     manualStopTier?:number;
     peakPrice?:string; peakAt?:number; peakHistoryThrough?:number; reachedViaHistory?:boolean;
@@ -78,16 +84,19 @@ export interface BotLoopState {
   loopSessionStartPrice?:string;loopRiseStopped?:boolean;loopRiseStoppedAt?:string;
   loopRestartAt?:string;loopSessionId?:string;loopIteration?:number;loopBuyCount?:number;
   loopPurchaseCounted?:boolean;loopLimitReached?:boolean;
+  loopReentryLow?:string;
 }
 // Retired second-opportunity JSON is retained so old children stay monitored and no new BUY is created.
 export interface BotLegacyState {
   secondOpportunityOf?:string;secondOpportunityId?:string;secondOpportunityPending?:boolean;
   secondOpportunityRetryAt?:string;secondOpportunityError?:string;
 }
-export interface Bot extends EntryObservation, BotManualProtectionState, BotEntryStrategyState, BotExecutionLifecycle, BotLoopState, BotLegacyState {}
+export interface Bot extends EntryObservation, BotManualProtectionState, BotEntryStrategyState, BotExecutionLifecycle, BotLoopState, BotLegacyState {
+  marketStrategyState?:StrategyExecution;
+}
 
 export interface NearLowConfig {lookbackMinutes:number;distancePercent:number;waitSeconds?:number;mode?:'rolling'|'since'|'manual';sinceLocal?:string;initialPrice?:string;}
-export interface BotConfig {loopMaxLossPercent?:number;}
+export interface BotConfig {loopMaxLossPercent?:number;loopReentry?:'lower-low';}
 export interface LowPricePoint {time:number;low:string;}
 export interface HighPricePoint {time:number;high:string;}
 export interface BotConfig {nearLow?:NearLowConfig;}

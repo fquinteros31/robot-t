@@ -658,6 +658,9 @@ export class Store {
       const currentRevision=presetRevision(fresh);
       if(options.expectedRevision!==undefined&&options.expectedRevision!==currentRevision)throw new PresetConflictError('La configuración del robot cambió mientras se validaba. Recarga e inténtalo de nuevo.');
       const next=mutate(fresh);
+      if(fresh.config.marketStrategy?.kind!==next.config.marketStrategy?.kind ||
+        fresh.config.marketStrategy?.version!==next.config.marketStrategy?.version)
+        throw new PresetConflictError('La familia de estrategia queda fija. Crea otro robot para cambiarla.');
       const identity=presetIdentity(next.config);
       if(options.bumpRevision&&this.presets().some(existing=>existing.id!==id&&presetIdentity(existing.config)===identity))throw new PresetConflictError(`Ya existe el robot ${identity}`);
       const saved:RobotPreset={...next,id,identity,revision:options.bumpRevision?currentRevision+1:currentRevision,updatedAt:new Date().toISOString()};

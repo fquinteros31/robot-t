@@ -14,7 +14,7 @@ function safePnlPercent(average:string,level:string){
 // B13 follow-up: Telegram alerts include the protection the position currently has
 // (stop loss or trailing stop, with its percentage since the purchase) and the tier
 // state: current tier plus the next tier and the rise needed to reach it.
-export function telegramProtectionLines(bot:Bot):string[]{
+export function telegramProtectionLines(bot:Bot,options?:{includeNext?:boolean}):string[]{
   const lines:string[]=[];
   const state=bot.stopProtection;
   const order=bot.exitOrder;
@@ -39,12 +39,19 @@ export function telegramProtectionLines(bot:Bot):string[]{
   if(tiers?.some(Boolean)){
     const total=tiers.filter(Boolean).length;
     const applied=state?.applied??-1,reached=state?.reached??-1;
-    lines.push(`Tramo actual: ${applied>=0?`${applied+1} de ${total}`:`inicial (0 de ${total})`}`);
-    if(reached>applied)lines.push(`Tramo alcanzado: ${reached+1} de ${total} (aplicación pendiente)`);
-    const next=nextProtectionTier(bot);
-    if(next){
-      const detail=next.tier.mode==='stop'?` · stop fijo +${roundDisplay(next.tier.gain,2)}%`:next.tier.mode==='trailing'?` · trailing ${roundDisplay(next.tier.percent,2)}%`:' · venta a mercado';
-      lines.push(`Próximo tramo: ${next.index+1} de ${total} cuando suba +${roundDisplay(next.tier.rise,2)}% desde la compra${detail}`);
+    const reference=state?.profileSwitchTier;
+    if(reference!==undefined){
+      lines.push(`Referencia del perfil: ${reference>=0?`tramo ${reference+1}`:'sin tramo alcanzado'} · venta conservada`);
+    }else{
+      lines.push(`Tramo actual: ${applied>=0?`${applied+1} de ${total}`:`inicial (0 de ${total})`}`);
+    }
+    if(reached>(reference??applied))lines.push(`Tramo alcanzado: ${reached+1} de ${total} (aplicación pendiente)`);
+    if(options?.includeNext!==false){
+      const next=nextProtectionTier(bot);
+      if(next){
+        const detail=next.tier.mode==='stop'?`stop fijo +${roundDisplay(next.tier.gain,2)}%`:next.tier.mode==='trailing'?`trailing ${roundDisplay(next.tier.percent,2)}%`:'venta a mercado';
+        lines.push(`Próximo (${next.index+1}/${total}): si llega a +${roundDisplay(next.tier.rise,2)}% → ${detail}`);
+      }
     }
   }
   return lines;

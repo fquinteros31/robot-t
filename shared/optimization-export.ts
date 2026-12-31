@@ -38,6 +38,7 @@ function columns(result:OptimizationResult,job?:OptimizationJob):Column[]{
     ['cancelDropPercent','cancelacion_caida','Caída porcentual desde el inicio: dispara la persecución en modo Solo persecución; de lo contrario cancela la principal pendiente.'],['cancelAfterMinutes','plazo_general_min','Plazo general de cancelación en minutos.'],
     ['loopMaxLossPercent','perdida_max_acumulada_pct','Detiene repetición por suma de retornos netos cerrados: valor positivo 3 limita a -3%.'],
     ['loopMaxBuys','maximo_compras','Límite de compras en repetición.'],['loopBuyWaitMinutes','espera_min','Espera entre compras en minutos.'],
+    ['loopReentry','rearme','lower-low = espera una ruptura del mínimo del trailing BUY anterior después de vender.'],
     ['loopStopRisePercent','detener_subida_sesion_pct','Detiene nuevas compras al observar esta subida desde el precio inicial fijo de sesión, incluso con BUY pendiente o durante la pausa. Conserva la salida y no se reanuda al bajar.'],
     ['loopDropReference','referencia_caida','attempt = precio inicial de cada intento; rolling-high = máximo observado de ventana móvil, sin reinicio por tiempo.'],['loopDropWindowMinutes','periodo_maximo_minutos','Ventana del máximo móvil, en minutos; predeterminado 5 si no se define. Solo usa precios desde el inicio de la espera.'],
     ['loopActivationDropPercent','caida_activacion','Caída porcentual que activa la repetición.']

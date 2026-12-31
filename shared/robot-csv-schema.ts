@@ -10,7 +10,7 @@ export const NORMAL_CSV_GROUPS=[
 export const REPEAT_CSV_GROUPS=[
   NORMAL_CSV_GROUPS[0],NORMAL_CSV_GROUPS[1],
   {title:'3. Compra y venta de cada ciclo',fields:['trailing_compra_pct','modo_activacion','valor_activacion','modo_venta','venta_pct','perdida_fuerza_pct','activacion_sin_compra_segundos']},
-  {title:'4. Repetición y espera entre compras',fields:['maximo_compras','plazo_loop_minutos','espera_entre_compras_minutos','activar_despues_caida_pct','referencia_caida','periodo_maximo_minutos','detener_subida_sesion_pct','perdida_max_acumulada_pct']},
+  {title:'4. Repetición y espera entre compras',fields:['maximo_compras','plazo_loop_minutos','espera_entre_compras_minutos','rearme_por_minimo','activar_despues_caida_pct','referencia_caida','periodo_maximo_minutos','detener_subida_sesion_pct','perdida_max_acumulada_pct']},
   {title:'5. Cercanía al mínimo',fields:['cercania_minimo_activa','minimo_ventana_minutos','minimo_cercania_pct','minimo_espera_maxima_segundos','minimo_referencia','minimo_desde_chile','minimo_inicial_usdt']},
   PROTECTION_CSV_GROUP,
 ] as const;
@@ -78,6 +78,7 @@ persecucion_perdida_fuerza_pct:["Opcional; completar si el bloque está activo",
   modo_venta_persecucion:['stop o trailing si persecucion_unica=1','Salida propia de la compra por caída. No usa modo_venta principal. Si persecucion_unica=0, puede quedar vacío: se ignora.'],
   venta_persecucion_pct:['Porcentaje positivo si persecucion_unica=1','Caída de la salida de persecución. Respeta las reglas stop o el rango SELL según modo_venta_persecucion. Si persecucion_unica=0, puede quedar vacío: se ignora.'],
   maximo_compras:['Entero de 1 a 1000000 o vacío','Solo repetición. Número máximo de órdenes que compran por cada Play; 0 es inválido y vacío = sin límite. Una compra parcial cuenta una vez; intentos sin compra no cuentan. Al llegar al máximo conserva la última salida.'],
+  rearme_por_minimo:['1 o 0; opcional','Solo repetición. 1 espera una cotización inferior al mínimo del trailing BUY anterior después de vender. Vacío o 0 aplica la pausa fija.'],
   plazo_loop_minutos:['Minutos decimales entre 1/60 y 1440 o vacío','Solo repetición. Espera máxima de caída antes de enviar la BUY. Vacío = sin límite; 0 es inválido. Al enviar la orden deja de aplicarse: espera compra y venta sin reinicios por este plazo. Sin espera de caída no se usa. No modifica Detener ni el plazo general.'],
   espera_entre_compras_minutos:['Minutos decimales entre 0 y 525600 o vacío','Solo repetición. Pausa después de una venta completada. 5 = esperar 5 minutos antes de la próxima entrada; 0 o vacío = sin pausa. Los intentos sin compra se reinician sin esta pausa.'],
   activar_despues_caida_pct:['Mayor que 0 y menor que 100, o vacío','Solo repetición. 5 = esperar una caída del 5% desde el precio inicial del intento ANTES de enviar la entrada. Después aplica Activation Price si está configurado, y luego el Trailing BUY. Vacío = sin espera; 0 es inválido. No es una cancelación por caída.']

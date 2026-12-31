@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import Decimal from 'decimal.js';
 import type { Bot, Order } from '../shared/types';
@@ -21,8 +22,75 @@ const MAX_OUTCOMES_PER_SCOPE = 200;
 export const TELEGRAM_SETTINGS_KEY = 'telegram-price-alerts';
 const day = 86_400_000;
 type Trade = { symbol: string; orderId: number; side: Order['side']; at: number; amount: string; tramos?: boolean;
-  pnl?: string; percent?: string; feesComplete?: boolean; protection?: string[] };
+  pnl?: string; percent?: string; feesComplete?: boolean; protection?: string[];
+  kind?: 'notice'; title?: string; detail?: string[]; execution?: string[]; managed?: boolean };
 type PendingTrade = Trade & { id: number; scope?: string; profileId?: string; destinationRevision?: string };
+
+function signed(value: string): string {
+  const amount = new Decimal(value);
+  return `${amount.gt(0) ? '+' : ''}${amount.toFixed(2)}`;
+}
+
+function botTypeLabel(bot: Bot): string {
+  const scheduled = bot.config.scheduledLocal ? ` (${bot.config.scheduledLocal} Chile)` : '';
+  if (bot.config.loop) return bot.config.scheduledLocal ? `Repetición programada${scheduled}` : 'Repetición';
+  if (bot.config.scheduledLocal) return `Programada${scheduled}`;
+  return 'Compra única';
+}
+
+function loopStopReason(bot: Bot): string | undefined {
+  if (!bot.config.loop) return undefined;
+  if (bot.loopLossStopped) return 'detenida por pérdida acumulada';
+  if (bot.loopRiseStopped) return 'detenida por subida de la sesión';
+  if (bot.loopLimitReached || (bot.config.loopMaxBuys && (bot.loopBuyCount ?? 0) >= bot.config.loopMaxBuys)) {
+    return 'alcanzó el máximo de compras';
+  }
+  if (bot.userStopRequested) return 'detención manual';
+  if (bot.generalCancelRequested || bot.entryCancelReason === 'deadline') return 'alcanzó la hora límite';
+  if (bot.status === 'COMPLETED' && bot.feesComplete === false && bot.config.loopMaxLossPercent) {
+    return 'falta confirmar comisiones para validar pérdida';
+  }
+  return undefined;
+}
+
+export function describeBotExecution(bot: Bot, event: 'BUY' | 'SELL' | 'CANCEL'): string[] {
+  const lines = [`Tipo: ${botTypeLabel(bot)}`];
+  if (!bot.config.loop) return lines;
+  const max = bot.config.loopMaxBuys;
+  const count = bot.loopBuyCount ?? (event === 'CANCEL' ? 0 : 1);
+  if (event === 'BUY') {
+    const isLast = Boolean(max && (bot.loopLimitReached || count >= max));
+    if (max) lines.push(isLast ? `Repetición: última compra (${count} de ${max})` : `Repetición: compra ${count} de ${max}`);
+    else lines.push(`Repetición: compra ${count} (sin límite)`);
+    if (bot.loopRiseStopped) lines.push('Última de la sesión: detenida por subida');
+    else if (bot.userStopRequested) lines.push('Última de la sesión: detención manual');
+  } else if (event === 'SELL') {
+    const reason = loopStopReason(bot);
+    if (reason) {
+      const progress = max ? ` (${count} de ${max})` : count > 0 ? ` (compra ${count})` : '';
+      lines.push(`Última venta${progress}: ${reason}`);
+    } else {
+      const progress = max ? ` ${count} de ${max}` : count > 0 ? ` ${count} (sin límite)` : '';
+      lines.push(`Repetición: venta${progress} · sigue repitiendo`);
+    }
+  } else if (max) {
+    lines.push(`Repetición: compra no realizada (llevaba ${count} de ${max})`);
+  } else if (count > 0) {
+    lines.push(`Repetición: compra no realizada (llevaba ${count})`);
+  }
+  const cumulative = [];
+  if (bot.loopCumulativePnlPercent !== undefined) cumulative.push(`${signed(bot.loopCumulativePnlPercent)}%`);
+  if (bot.loopCumulativePnlUsdt !== undefined) cumulative.push(`${signed(bot.loopCumulativePnlUsdt)} USDT`);
+  if (cumulative.length) {
+    const estimate = bot.feesComplete === false ? ' (estimado)' : '';
+    lines.push(`P/L neto acumulado de la sesión${estimate}: ${cumulative.join(' · ')}`);
+  }
+  return lines;
+}
+
+function noticeOrderId(botId: string): number {
+  return -Math.max(1, parseInt(createHash('sha256').update(botId).digest('hex').slice(0, 12), 16));
+}
 
 export class TelegramTrades {
   constructor(private db: DatabaseSync) {
@@ -48,6 +116,9 @@ export class TelegramTrades {
   record(scope: string, order: Order, bot?: Bot) {
     if (identityActive(this.db) && !knownLedgerScope(this.db, scope)) throw new Error('Cuenta no disponible');
     if (!order.symbol.endsWith('USDT') || !(Number(order.executedQty) > 0)) return;
+    // Do not notify manual buys or purchases added manually to Asegurar tramos.
+    if (bot?.manualPosition) return;
+    if (!bot && order.side === 'BUY') return;
     const settings=this.db.prepare('SELECT value FROM settings WHERE key=?').get(TELEGRAM_SETTINGS_KEY) as {value:string}|undefined;
     if (!settings) return;
     let destinationRevision='';
@@ -61,13 +132,49 @@ export class TelegramTrades {
     const trade: Trade = {
       symbol: order.symbol, orderId: order.orderId, side: order.side, at,
       amount: bot && order.side === 'BUY' ? bot.buyCost ?? order.cummulativeQuoteQty : order.cummulativeQuoteQty,
+      managed: !!bot,
       ...(bot ? { tramos: !!bot.config.stopProtection, pnl: bot.realizedPnl,
-        percent: bot.realizedPercent, feesComplete: bot.feesComplete, protection: telegramProtectionLines(bot) } : {}),
+        percent: bot.realizedPercent, feesComplete: bot.feesComplete,
+        execution: describeBotExecution(bot, order.side),
+        protection: telegramProtectionLines(bot, { includeNext: order.side !== 'SELL' }) } : {}),
     };
     this.db.prepare(`INSERT INTO telegram_trades(scope,symbol,order_id,at,managed,data,profile_id,destination_revision) VALUES (?,?,?,?,?,?,?,?)
       ON CONFLICT(scope,symbol,order_id) DO UPDATE SET managed=1,data=excluded.data,profile_id=excluded.profile_id,destination_revision=excluded.destination_revision
       WHERE excluded.managed=1 AND telegram_trades.done=0`)
       .run(scope, trade.symbol, trade.orderId, at, Number(!!bot), JSON.stringify(trade), profileId, destinationRevision);
+  }
+
+  recordCancellation(scope: string, bot: Bot, reason: string, at = Date.now()) {
+    if (identityActive(this.db) && !knownLedgerScope(this.db, scope)) throw new Error('Cuenta no disponible');
+    if (bot.manualPosition || bot.userStopRequested) return;
+    if (!bot.config.symbol.endsWith('USDT')) return;
+    const settings = this.db.prepare('SELECT value FROM settings WHERE key=?').get(TELEGRAM_SETTINGS_KEY) as { value: string } | undefined;
+    if (!settings) return;
+    let destinationRevision = '';
+    try {
+      const saved = JSON.parse(String(settings.value)) as { revision?: unknown };
+      if (typeof saved?.revision === 'string') destinationRevision = saved.revision;
+    } catch { /* Legacy setting without revision cannot be routed. */ }
+    const profileId = personalProfileRecord(this.db)?.profileId ?? '';
+    const asset = bot.config.symbol.slice(0, -4);
+    const cleanedReason = reason.trim().slice(0, 300) || 'Cancelado antes de ejecutar la compra.';
+    const trade: Trade = {
+      symbol: bot.config.symbol,
+      orderId: noticeOrderId(bot.id),
+      side: 'BUY',
+      at,
+      amount: '0',
+      managed: true,
+      tramos: !!bot.config.stopProtection,
+      kind: 'notice',
+      title: `${asset} · ${bot.config.loop ? 'Compra cancelada / repetición detenida' : 'Compra cancelada sin ejecutar'}`,
+      detail: [
+        ...describeBotExecution(bot, 'CANCEL'),
+        `Motivo: ${cleanedReason}`,
+      ],
+    };
+    this.db.prepare(`INSERT OR IGNORE INTO telegram_trades(scope,symbol,order_id,at,managed,data,profile_id,destination_revision) VALUES (?,?,?,?,?,?,?,?)`)
+      .run(scope, trade.symbol, trade.orderId, at, 1, JSON.stringify(trade), profileId, destinationRevision);
   }
 
   pending(scope: string, cutoff: number): PendingTrade[] {
@@ -78,12 +185,12 @@ export class TelegramTrades {
       this.db.prepare('DELETE FROM telegram_trades WHERE scope=? AND at<?').run(scope, cutoff - day);
     }
     const managedScope = exact ? 'm.scope=t.scope' : "(m.scope=t.scope OR m.scope='')";
-    const rows=this.db.prepare(`SELECT t.id,t.scope,t.profile_id,t.destination_revision,t.data FROM telegram_trades t
+    const rows=this.db.prepare(`SELECT t.id,t.scope,t.profile_id,t.destination_revision,t.managed,t.data FROM telegram_trades t
       WHERE t.scope=? AND t.done=0 AND t.at>=? AND (t.managed=1 OR NOT EXISTS (
         SELECT 1 FROM manual_pnl_managed_profile m WHERE ${managedScope} AND m.environment='real' AND m.symbol=t.symbol
           AND m.order_id=t.order_id AND (m.released_at IS NULL OR t.at<m.released_at)
-      )) ORDER BY t.at,t.id LIMIT 40`).all(scope, cutoff) as Array<{id:number;scope:string;profile_id:string;destination_revision:string;data:string}>;
-    return rows.map(row=>({...JSON.parse(String(row.data)),id:Number(row.id),scope:row.scope,profileId:row.profile_id,destinationRevision:row.destination_revision}));
+      )) ORDER BY t.at,t.id LIMIT 40`).all(scope, cutoff) as Array<{id:number;scope:string;profile_id:string;destination_revision:string;managed:number;data:string}>;
+    return rows.map(row=>({...JSON.parse(String(row.data)),managed:Boolean(row.managed),id:Number(row.id),scope:row.scope,profileId:row.profile_id,destinationRevision:row.destination_revision}));
   }
 
   finish(id: number) { this.db.prepare('UPDATE telegram_trades SET done=1 WHERE id=?').run(id); }
@@ -136,21 +243,24 @@ export class TelegramTrades {
 }
 
 export async function telegramTradeText(gateway: Pick<Gateway,'tradeHistory'>, trade: Trade, tramos: boolean) {
+  if (trade.kind === 'notice') {
+    return [trade.title ?? `${trade.symbol} · Aviso de ejecución`, ...(trade.detail ?? [])].join('\n');
+  }
   const asset = trade.symbol.slice(0, -4);
   const lines = [
     `${asset} · ${trade.side === 'BUY' ? 'Compra' : 'Venta'} confirmada`,
     tramos ? 'Fuente: Asegurar tramos' : 'Fuente: Saldos Spot sin tramos configurados',
+    ...(trade.execution ?? []),
     `${trade.side === 'BUY' ? 'Monto de compra' : 'Monto bruto de venta'}: ${new Decimal(trade.amount).toFixed(2)} USDT`,
   ];
   if (trade.side === 'BUY') return lines.join('\n');
   const result = trade.percent !== undefined && trade.pnl !== undefined
     ? { percent: trade.percent, pnl: trade.pnl, estimated: !trade.feesComplete }
     : await spotSaleResult(gateway, trade);
-  const signed = (value: string) => new Decimal(value).gt(0) ? '+' + new Decimal(value).toFixed(2) : new Decimal(value).toFixed(2);
   lines.push(result
     ? `P/L${result.estimated ? ' estimado' : ''}: ${signed(result.percent)}% (${signed(result.pnl)} USDT)`
     : 'P/L no disponible: no se pudo comprobar el costo de compra.');
-  lines.push(...(trade.protection ?? []));
+  lines.push(...(trade.protection ?? []).filter(line => !/^Próximo(?: tramo:|\s*\()/.test(line)));
   return lines.join('\n');
 }
 

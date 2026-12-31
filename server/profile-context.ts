@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { createApp } from './app';
 import { Backups } from './backups';
 import { BacktestHistoryCache } from './backtest-history-cache';
@@ -26,6 +27,9 @@ import { ProductionStartupGate, type ProductionReadinessReport } from './product
 import type { AccountClaimGuard } from './account-registry';
 import type { EngineSendClient } from './engine-read';
 import type { EngineScope } from './worker-access';
+import { SnapshotJobs } from './snapshot-jobs';
+import { OpportunityJobs } from './opportunity-jobs';
+import { publicAdmissionState } from './entry-pause';
 import type { Environment } from '../shared/types';
 
 export interface ProfileContextOptions {
@@ -69,6 +73,7 @@ export interface ProfileContext {
   activationQueue: Awaited<ReturnType<typeof createApp>>['activationQueue'];
   afterSaleStarts: Awaited<ReturnType<typeof createApp>>['afterSaleStarts'];
   optimizationJobs: OptimizationJobs;
+  snapshotJobs: SnapshotJobs;
   app: Awaited<ReturnType<typeof createApp>>['app'];
   startupGate?: ProductionStartupGate;
   startupReport?: ProductionReadinessReport;
@@ -113,6 +118,20 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
   const historyCache = new BacktestHistoryCache(options.historyDirectory);
   const optimizationJobs = new OptimizationJobs(options.request, historyCache, backgroundGate.wait, options.optimizationDirectory,options.sharedQueue);
   const backtestQueue = options.sharedQueue??new BacktestWorkQueue();
+  const reportDirectory = join(options.backupDirectory, 'informes-mercado');
+  const snapshotJobs = new SnapshotJobs({
+    request: options.request,
+    backgroundGate,
+    backtestQueue,
+    reportDirectory,
+    profileId: options.profileId,
+  });
+  const opportunityJobs = new OpportunityJobs({reportDirectory, queue: backtestQueue,
+    snapshots: snapshotJobs, request: options.request, gate: backgroundGate,
+    entryBlocked: () => {
+      const state = publicAdmissionState(store);
+      return state.admitted ? undefined : state.reason ?? 'La instalación tiene bloqueadas las nuevas entradas.';
+    }});
   await OptimizationFiles.cleanupOrphans(options.optimizationDirectory).catch(() => {});
   const credentialRotation = new CredentialRotation({
     store,
@@ -132,6 +151,9 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     bstocksReader,
     probabilityReader,
     historyCache,
+    reportDirectory,
+    snapshotJobs,
+    opportunityJobs,
     optimizationJobs,
     backtestQueue,
     request: options.request,
@@ -175,6 +197,8 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     stopping = true;
     createdApp.dispose?.();
     const stoppingOptimizations = optimizationJobs.stop();
+    const stoppingSnapshots = snapshotJobs.stop();
+    const stoppingOpportunities = opportunityJobs.stop();
     for (const timer of timers) clearInterval(timer);
     health.stop();
     backgroundGate.stop();
@@ -182,7 +206,7 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     activationQueue.stop();
     runtime.stop();
     const idle = await lifecycle.waitIdle(5000);
-    await Promise.allSettled([...refreshes, stoppingOptimizations, backups.stop()]);
+    await Promise.allSettled([...refreshes, stoppingOptimizations, stoppingSnapshots, stoppingOpportunities, backups.stop()]);
     if (!idle) throw new Error('El cierre coordinado agotó la espera con operaciones críticas en curso; no se cerró SQLite.');
   };
 
@@ -216,10 +240,11 @@ export async function createProfileContext(options: ProfileContextOptions): Prom
     activationQueue,
     afterSaleStarts,
     optimizationJobs,
+    snapshotJobs,
     app,
     startupGate,
     startupReport,
-    dispose: () => createdApp.dispose?.(),
+    dispose: () => { createdApp.dispose?.(); void snapshotJobs.stop(); void opportunityJobs.stop(); },
     stop,
     close: () => store.close(),
   };

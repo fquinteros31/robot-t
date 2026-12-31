@@ -263,7 +263,7 @@ try{
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     await page.getByRole('button',{name:'Menú',exact:true}).click();
-    assert.equal(await page.getByRole('navigation',{name:'Secciones'}).getByRole('button').count(),9);
+    assert.equal(await page.getByRole('navigation',{name:'Secciones'}).getByRole('button').count(),10);
     await page.getByRole('button',{name:'Cerrar menú',exact:true}).click();
     // P07: an authorized mutation also works from the mobile layout with session and CSRF.
     await page.getByRole('button',{name:'Pausar nuevas entradas',exact:true}).click();

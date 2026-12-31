@@ -159,7 +159,8 @@ test('optimization files and jobs stay inside their profile directory and unknow
 test('Telegram destination versions, masked chat views, pairing challenges and outcome scopes stay per profile',async()=>{
   const stores:Store[]=[];const alertsList:TelegramAlerts[]=[];
   const token='123456789:'+'x'.repeat(35);
-  const input=telegramSettingsSchema.parse({stepPercent:3,chatId:'-1001234',token});
+  const configuredChatId='-1001234';
+  const input=telegramSettingsSchema.parse({stepPercent:3,chatId:configuredChatId,token});
   try{
     const fixture=(profileName:string)=>{
       const store=new Store(':memory:');stores.push(store);
@@ -195,7 +196,7 @@ test('Telegram destination versions, masked chat views, pairing challenges and o
     assert.equal(savedA.configured,true);assert.equal(savedB.configured,true);
     for(const saved of [savedA,savedB]){
       const json=JSON.stringify(saved);
-      assert.equal(json.includes(input.chatId),false,'full Chat ID never returns to the client');
+      assert.equal(json.includes(configuredChatId),false,'full Chat ID never returns to the client');
       assert.equal(json.includes(token),false,'bot token never returns to the client');
       assert.ok(saved.chatId.startsWith('••••'));
     }
@@ -206,7 +207,7 @@ test('Telegram destination versions, masked chat views, pairing challenges and o
 
     // Same numeric order id in both profiles produces isolated pending rows and outcomes.
     const ago=Date.now()-60_000;
-    const trade:Order={symbol:'ETHUSDT',orderId:77,clientOrderId:'same-order',side:'BUY',type:'MARKET',status:'FILLED',origQty:'1',executedQty:'1',cummulativeQuoteQty:'100',time:ago};
+    const trade:Order={symbol:'ETHUSDT',orderId:77,clientOrderId:'same-order',side:'SELL',type:'MARKET',status:'FILLED',origQty:'1',executedQty:'1',cummulativeQuoteQty:'100',time:ago};
     a.store.telegramTrades.record(a.scope,trade);b.store.telegramTrades.record(b.scope,trade);
     assert.equal(a.store.telegramTrades.pending(a.scope,ago-1000).length,1);
     assert.equal(b.store.telegramTrades.pending(b.scope,ago-1000).length,1);

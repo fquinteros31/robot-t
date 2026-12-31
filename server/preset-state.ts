@@ -27,9 +27,9 @@ export function protectionPositionsVersion(store:Store,epoch:string,resolveProfi
 
 // Fields read by the positions page and its shared helpers (edition,
 // calculations and sale resolution). Everything else (entry internals,
-// realised/fees, loop runtime, lifecycle duplicates) is dropped from the
+// realised/fees, unused loop state, lifecycle duplicates) is dropped from the
 // versioned DTO; the legacy array response keeps full Bot rows.
-const POSITION_DTO_FIELDS=['id','presetId','environment','config','status','createdAt','updatedAt','tradingDisabled','userStopRequested','externalExit','manualPosition','manualSaleWatch','buyCost','sellableQty','averageBuyPrice','price','priceUpdatedAt','priceError','error','entryOrder','exitOrder','exitOrderHistory','stopProtection','loopCumulativePnlPercent','loopCumulativePnlUsdt'] as const;
+const POSITION_DTO_FIELDS=['id','presetId','environment','config','status','createdAt','updatedAt','tradingDisabled','userStopRequested','externalExit','manualPosition','manualSaleWatch','buyCost','sellableQty','averageBuyPrice','price','priceUpdatedAt','priceError','error','entryOrder','exitOrder','exitOrderHistory','stopProtection','loopBuyCount','loopCumulativePnlPercent','loopCumulativePnlUsdt'] as const;
 export function stopProtectionPositionView(bot:Bot):Bot{
   const view:Record<string,unknown>={};
   for(const field of POSITION_DTO_FIELDS){
@@ -78,6 +78,7 @@ export function presetStateViews(store:Store,jobs:ActivationJob[]=[],presets=sto
 // and entry/exit parameters (capital, trailing, activation, exit, sell percent)
 // stay frozen because they are already baked into entryParams/exitParams.
 function propagateLiveConfiguration(store:Store,fresh:ReturnType<Store['preset']>,result:ReturnType<Store['preset']>){
+  if(fresh.config.marketStrategy)return result;
   const live=store.liveBots().filter(bot=>bot.presetId===fresh.id);
   const latest=store.latestPresetRun(fresh.id,fresh.environment);
   const candidates=[...live];
@@ -105,11 +106,14 @@ function propagateLiveConfiguration(store:Store,fresh:ReturnType<Store['preset']
         if(next.error?.startsWith('Repetición detenida: resultado neto'))next.error=undefined;
         result.loopEnabled=true;result.loopError=undefined;result.loopRetryAt=undefined;result.loopRetryCount=undefined;
       }
-      if(next.status==='COMPLETED'&&next.finishedAt&&previousWait!==config.loopBuyWaitMinutes&&!next.loopLimitReached&&!next.loopLossStopped&&!next.loopRiseStopped){
-        next.loopRestartAt=config.loopBuyWaitMinutes?new Date(Date.parse(next.finishedAt)+config.loopBuyWaitMinutes*60_000).toISOString():undefined;
+      if(next.status==='COMPLETED'&&next.finishedAt&&(previousWait!==config.loopBuyWaitMinutes||fresh.config.loopReentry!==config.loopReentry)&&!next.loopLimitReached&&!next.loopLossStopped&&!next.loopRiseStopped){
+        next.loopRestartAt=!config.loopReentry&&config.loopBuyWaitMinutes?new Date(Date.parse(next.finishedAt)+config.loopBuyWaitMinutes*60_000).toISOString():undefined;
       }
     }
     if(JSON.stringify(next)!==before)store.save(next,'ROBOT_CONFIGURATION_PROPAGATED');
+  }
+  if(fresh.config.loopReentry!==result.config.loopReentry&&result.loopError?.startsWith('Repetición en espera')){
+    result.loopError=undefined;result.loopRetryAt=undefined;
   }
   return result;
 }

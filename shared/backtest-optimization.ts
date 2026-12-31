@@ -145,7 +145,7 @@ export function defaultOptimizationValues(config:BotConfig):Partial<Record<Optim
   if(config.activationMode==='percent')values.activationValue=DEFAULT_ACTIVATION_PERCENTAGE_TEXT;
   if(config.activationMode==='price')values.activationValue=String(config.activationValue);
   if(config.loop&&config.loopDropReference!=='rolling-high'&&config.loopActivationDropPercent!==undefined&&config.loopEntryTimeoutSeconds!==undefined)values.loopEntryTimeoutSeconds='1; 2; 5';
-  if(config.loop)values.loopBuyWaitMinutes='0; 1; 5';
+  if(config.loop&&!config.loopReentry)values.loopBuyWaitMinutes='0; 1; 5';
   if(config.pursuit){
     values.pursuitEntryTrailingPercent=config.pursuitOnly?DEFAULT_OPTIMIZATION_PERCENTAGE_TEXT:String(config.pursuit.entryTrailingPercent);
     values.pursuitExitPercent=config.pursuitOnly?DEFAULT_OPTIMIZATION_PERCENTAGE_TEXT:String(config.pursuit.exitPercent);
@@ -196,7 +196,8 @@ export function availableOptimizationFields(config:BotConfig):OptimizationField[
     if(field==='cancelDropPercent')return !config.loop&&!!config.pursuit&&config.cancelDropPercent!==undefined;
     if(field==='loopDropWindowMinutes')return !!config.loop&&config.loopActivationDropPercent!==undefined&&config.loopDropReference==='rolling-high';
     if(field==='loopEntryTimeoutSeconds')return !!config.loop&&config.loopDropReference!=='rolling-high'&&config.loopActivationDropPercent!==undefined&&config.loopEntryTimeoutSeconds!==undefined;
-    if(field.startsWith('loop'))return !!config.loop&&(field==='loopBuyWaitMinutes'||config[field as keyof BotConfig]!==undefined);
+    if(field==='loopBuyWaitMinutes')return !!config.loop&&!config.loopReentry;
+    if(field.startsWith('loop'))return !!config.loop&&config[field as keyof BotConfig]!==undefined;
     return field!=='cancelAfterMinutes'||config.cancelAfterMinutes!==undefined;
   });
 }

@@ -1,0 +1,263 @@
+.market-reports,
+.mr-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap-panel);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.market-reports :is(.page-heading, h2, h3, h4, p, .alert, .field) { margin: 0 }
+.market-reports :is(p, .hint, small, .mr-heading span, figcaption, .mr-axis) { color: var(--muted) }
+.market-reports :is(.hint, small, .mr-axis) { font-size: 12px }
+.market-reports :is(h3, legend, .mr-library h2) { font-weight: 650; font-size: 18px; padding: 0; color: var(--ink) }
+.mr-results h2 { font-size: 24px }
+.mr-filename { overflow-wrap: anywhere; user-select: all; color: var(--ink) }
+.mr-results h4 { font-size: 16px; margin-top: 10px }
+.mr-workspace { display: grid; grid-template-columns: minmax(0, 2fr) minmax(330px, 1fr); gap: var(--gap-panel); align-items: start }
+.mr-panel {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  padding: var(--gap-panel);
+}
+.mr-panel > * + * { margin-top: 14px }
+.market-reports .mr-panel > :is(p, h4, .alert):not(:first-child) { margin-top: 12px }
+.mr-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
+.mr-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 16px; margin: 16px 0 10px }
+.mr-fields .field { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0 }
+.market-reports :is(input:not([type=range],[type=checkbox]),select) {
+  min-width: 0;
+  max-width: 100%;
+  height: 42px;
+  color: var(--ink);
+  background: #0a1814;
+  border: 1px solid #3b5b50;
+  border-radius: var(--radius-control);
+  padding: 8px 10px;
+  color-scheme: dark;
+}
+.mr-heading, .mr-options, .mr-actions, .mr-options label, .mr-chart-range, .mr-axis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.mr-heading, .mr-axis { justify-content: space-between }
+.mr-options { gap: 12px 24px; margin-block: 18px }
+.mr-cutoff { align-items: end; margin-top: 16px }
+.mr-cutoff .field { display: flex; flex-direction: column; margin: 0; min-width: 0 }
+.mr-options label, .mr-chart-range { font-size: 13px; cursor: pointer }
+.mr-options input { margin: 0; width: 17px; height: 17px; accent-color: var(--accent) }
+.mr-link, .mr-open {
+  font: inherit;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  text-align: left;
+  padding: 6px 0;
+  cursor: pointer;
+}
+.mr-link:hover, .mr-link[aria-pressed=true], .mr-open:hover strong { text-decoration: underline; text-underline-offset: 4px }
+.mr-link:disabled, .mr-open:disabled { opacity: .6; cursor: wait }
+.mr-remove { color: var(--danger-text) }
+.mr-library ul { padding: 0; margin: 12px 0 0; list-style: none; max-height: 192px; overflow: auto }
+.mr-library li { border-top: 1px solid var(--line); padding: 5px 8px; display: flex; align-items: center; gap: 10px; justify-content: space-between }
+.mr-open { display: grid; flex: 1; gap: 1px; overflow-wrap: anywhere }
+.mr-confirm { padding-top: 12px; border-top: 1px solid var(--line) }
+.mr-confirm .mr-actions { margin-top: 8px }
+.market-reports .mr-selected { background: #1c3b32 }
+.mr-stats { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); border-top: 1px solid var(--line); padding-top: 16px }
+.mr-stats strong, .mr-stats small { display: block; overflow-wrap: anywhere }
+.mr-stats strong { font-size: 19px; margin-top: 3px }
+.mr-chart { margin: 16px 0 }
+.mr-chart figcaption { min-height: 22px; font-size: 13px }
+.mr-plot { display: flex; gap: 12px; align-items: stretch; margin-top: 10px }
+.mr-plot svg { min-width: 0; width: 100%; height: 160px; cursor: crosshair; background: repeating-linear-gradient(var(--line) 0 1px, transparent 1px 40px) }
+.mr-plot > div { display: flex; flex-direction: column; justify-content: space-between; text-align: right; font-size: 12px }
+.mr-chart input[type=range] { display: block; width: 100%; margin: 0; accent-color: var(--accent); cursor: pointer }
+.mr-panel summary { cursor: pointer; color: var(--action); font-weight: 600; padding-block: 6px }
+.mr-scroll { overflow: auto; max-width: 100%; max-height: 410px; scrollbar-color: #57786b transparent }
+.market-reports .mr-scroll table { width: 100%; border-collapse: separate; border-spacing: 0; white-space: nowrap; font-size: 13px; background: transparent }
+.mr-scroll table :is(th, td) { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; background: transparent }
+.mr-scroll table th { text-transform: none; font-size: 13px; font-weight: 600; letter-spacing: 0 }
+.mr-scroll table thead th { color: #c8ddd4; position: sticky; top: 0; background: #192f28; z-index: 1 }
+.mr-scroll table th:first-child { text-align: left }
+.mr-scroll tbody tr:hover { background: #18332b }
+@media (max-width: 980px) {
+  .mr-workspace { grid-template-columns: minmax(0, 1fr) }
+  .mr-library ul { max-height: 168px }
+}
+@media (max-width: 560px) {
+  .mr-options, .mr-chart-range { align-items: start; flex-direction: column }
+  .mr-chart-range, .mr-chart-range select { width: 100% }
+  .mr-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
+  .mr-stats strong { font-size: 16px }
+  .mr-actions .button { flex: 1 1 100% }
+  .mr-results h2 { overflow-wrap: anywhere }
+  .mr-plot svg { height: 120px }
+}
+
+/* Capturas públicas v2 */
+.mr-page-heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px }
+.mr-page-heading > div:first-child { min-width: 0 }
+.mr-snapshot { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel) }
+.mr-snapshot-head, .mr-scale-head, .mr-progress-head { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px }
+.mr-snapshot-head h2 { font-size: 24px; overflow-wrap: anywhere }
+.mr-snapshot-head p { margin-top: 4px }
+.mr-cut, .mr-last-close, .mr-source { color: var(--muted) }
+.mr-cut, .mr-source { font-size: 12px }
+.mr-amber, .mr-scale-tab-incomplete, .mr-status-partial { color: var(--warning-text, #ffc15e) }
+.mr-scale-tabs { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 6px; scrollbar-color: #57786b transparent }
+.mr-scale-tab {
+  flex: 0 0 auto;
+  min-height: 38px;
+  white-space: nowrap;
+  font: inherit;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 7px 14px;
+  cursor: pointer;
+}
+.mr-scale-tab-active { color: var(--ink); border-color: var(--accent); background: #17362d }
+.mr-scale-tab:hover { border-color: var(--accent) }
+.mr-scale-tab:focus-visible, .mr-link:focus-visible, .mr-open:focus-visible, .mr-suggestions li:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mr-scale-head h3 { font-size: 17px; margin: 0 }
+.mr-status { font-size: 12px; font-weight: 650; border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px; white-space: nowrap }
+.mr-status-complete { color: var(--accent) }
+.mr-status-unavailable { color: var(--muted) }
+.mr-partial-note, .mr-empty-note {
+  border: 1px solid #72551f;
+  border-radius: var(--radius-control);
+  background: #2a2314;
+  color: #ffe1a6;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.mr-empty-note { border-color: var(--line); background: #101f1a; color: var(--muted) }
+.mr-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px }
+.mr-metrics > div { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-control); background: #0d1b17; padding: 10px }
+.mr-metrics small, .mr-metrics strong { display: block; overflow-wrap: anywhere }
+.mr-metrics strong { margin-top: 3px; font-size: 15px; color: var(--ink) }
+.mr-chart { margin: 0; min-width: 0 }
+.mr-chart-caption { min-height: 26px; color: var(--ink); font-size: 13px; padding: 2px 0 6px }
+.mr-chart-canvas-wrap { position: relative; width: 100%; height: 340px; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-control); overflow: hidden; background: #0a1814 }
+.mr-chart-canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: pan-y }
+.mr-chart-cursor { position: absolute; top: 0; bottom: 0; width: 1px; pointer-events: none; background: rgba(131, 237, 192, .75); transform: translateX(-0.5px) }
+.mr-chart-range-input { display: block; width: 100%; margin: 10px 0 4px; accent-color: var(--accent); cursor: pointer }
+.mr-chart-axis { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted) }
+.mr-chart-controls, .mr-table-filters, .mr-pagination, .mr-moves ul, .mr-table-toggle, .mr-library-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.mr-candle-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 8px; margin: 12px 0 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: #0d1b17 }
+.mr-candle-detail div { min-width: 0 }
+.mr-candle-detail dt { color: var(--muted); font-size: 11px }
+.mr-candle-detail dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 13px }
+.mr-moves ul { display: grid; grid-template-columns: minmax(0, 1fr); list-style: none; padding: 0; margin: 8px 0 0 }
+.mr-moves li { display: grid; grid-template-columns: minmax(160px, .8fr) minmax(0, 1.2fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px }
+.mr-moves li span { color: var(--muted) }
+.mr-moves li strong { overflow-wrap: anywhere; font-weight: 550 }
+.mr-candles { display: grid; gap: 10px; min-width: 0 }
+.mr-table-filters .field { display: grid; gap: 4px; font-size: 12px; color: var(--muted) }
+.mr-candles-scroll { max-height: 460px }
+.mr-summary-scroll { max-height: none }
+.mr-insights, .mr-insights details { min-width: 0; max-width: 100% }
+.mr-insights details { border-top: 1px solid var(--line); padding-top: 8px }
+.mr-insights details .hint { max-width: 105ch; line-height: 1.55; margin: 6px 0 12px }
+.mr-insights .mr-scroll tbody th { text-align: left; font-variant-numeric: tabular-nums }
+.market-reports .mr-summary-row { cursor: pointer }
+.market-reports .mr-summary-row:hover { background: #18332b }
+.mr-summary-row th { text-align: left }
+.mr-summary-row th .mr-status { display: inline-block; margin-left: 6px }
+.mr-export .mr-actions { gap: 8px }
+.mr-saved-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere }
+.mr-small-button { min-height: 34px; padding: 6px 10px; font-size: 12px }
+.mr-search-panel { display: grid; gap: 10px; align-content: start }
+.mr-search-panel > label { font-weight: 650; color: var(--ink) }
+.mr-combobox { position: relative; min-width: 0 }
+.mr-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: stretch }
+.mr-search-row input { width: 100% }
+.mr-suggestions, .mr-suggestions-empty {
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: #10231d;
+  border: 1px solid #3b5b50;
+  border-radius: var(--radius-control);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .35);
+  max-height: 310px;
+  overflow: auto;
+}
+.mr-suggestions-empty { position: static; margin-top: 6px; padding: 10px; color: var(--muted); font-size: 12px }
+.mr-suggestions li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; padding: 8px 10px; border-radius: 6px; cursor: pointer }
+.mr-suggestions li + li { margin-top: 2px }
+.mr-suggestions li span { color: var(--muted); font-size: 12px }
+.mr-suggestions li small { flex-basis: 100%; color: var(--warning-text, #ffc15e) }
+.mr-suggestion-active, .mr-suggestions li:hover { background: #1b3b31 }
+.mr-catalog-source { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: 12px }
+@media (min-width: 561px) { .mr-options .mr-catalog-source { margin-left: auto } }
+.mr-progress { display: grid; gap: 8px; border-color: #3b5b50 }
+.mr-progress-head span { color: var(--ink); font-weight: 600; overflow-wrap: anywhere }
+.mr-library-recent { align-self: start }
+.mr-file-list { padding: 0; margin: 12px 0 0; list-style: none; max-height: 380px; overflow: auto }
+.mr-file-list li { border-top: 1px solid var(--line); padding: 6px 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between }
+.mr-open-error { flex-basis: 100%; margin: 2px 0 0; color: var(--warning-text, #ffc15e); font-size: 12px }
+.mr-library-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 10px }
+.mr-library-filter .field { display: grid; gap: 4px; flex: 1 1 220px; min-width: 0 }
+.mr-delete-result { border-top: 1px solid var(--line); padding-top: 10px; font-size: 13px }
+.mr-legacy { display: grid; gap: var(--gap-panel) }
+.mr-legacy-toolbar { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 14px }
+.mr-legacy-toolbar .field { display: grid; gap: 4px }
+.mr-legacy .mr-results { display: grid; gap: 12px }
+
+@media (max-width: 760px) {
+  .market-reports .mr-workspace { grid-template-columns: minmax(0, 1fr) }
+  .mr-page-heading { align-items: stretch }
+  .mr-page-heading .mr-actions .button { flex: 1 1 140px }
+  .mr-chart-canvas-wrap { height: 280px }
+  .mr-moves li { grid-template-columns: minmax(0, 1fr); gap: 2px }
+}
+
+@media (max-width: 560px) {
+  .mr-search-row { grid-template-columns: minmax(0, 1fr) }
+  .mr-search-row .button { width: 100% }
+  .mr-options { align-items: stretch; flex-wrap: nowrap }
+  .mr-options .mr-catalog-source { margin-left: 0; flex: 0 0 auto; width: auto; align-self: flex-start }
+  .mr-scale-tabs { max-width: 100% }
+  .mr-scale-panel, .mr-summary, .mr-export, .mr-candles, .mr-scroll { max-width: 100%; min-width: 0 }
+  .mr-scale-tabs { margin-inline: -2px; padding-bottom: 8px }
+  .mr-chart-canvas-wrap { height: 240px }
+  .mr-chart-controls .button, .mr-pagination .button, .mr-table-toggle .button, .mr-table-filters .button { flex: 1 1 150px }
+  .mr-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+  .mr-metrics > div { padding: 8px }
+  .mr-metrics strong { font-size: 13px }
+  .mr-snapshot-head h2 { font-size: 21px }
+  .mr-suggestions { max-height: 260px }
+  .mr-page-heading .mr-actions { flex-direction: column }
+  .mr-page-heading .mr-actions .button { flex-basis: auto; width: 100% }
+  .mr-candles-scroll table { min-width: 720px }
+  .mr-summary-scroll table { min-width: 620px }
+}
+
+.mr-case-panel { display: grid; gap: 12px; min-width: 0; margin-block: 16px }
+.mr-case-section { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-panel) }
+.mr-case-section fieldset { display: grid; gap: 10px; min-width: 0; padding: 0; border: 0 }
+.mr-case-section .mr-fields { margin-block: 6px }
+.mr-case-section textarea { width: 100%; resize: vertical; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-control); padding: 8px }
+.mr-case-item { min-width: 0; display: grid; gap: 8px; padding-block: 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere }
+.mr-case-item p { white-space: pre-wrap }
+.mr-case-item details > * + * { margin-top: 8px }
+.mr-opportunities { display: grid; gap: 14px; min-width: 0 }
+.mr-opportunities fieldset { min-width: 0; padding: 0; margin: 10px 0; border: 0 }
+.mr-opportunities textarea { width: 100%; resize: vertical; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-control); padding: 8px }
+.mr-opportunities .mr-scroll td { max-width: 36ch; white-space: normal }

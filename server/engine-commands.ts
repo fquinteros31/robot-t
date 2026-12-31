@@ -748,6 +748,8 @@ export function createEngineCommandHandlers(deps: EngineCommandDeps): Pick<Engin
         assertActivationDeadline(command.startDeadlineAt);
         const presets = ids.map(presetOrFail);
         for (const preset of presets) {
+          if(preset.config.marketStrategy)
+            throw new EngineCommandError('UNSUPPORTED_COMMAND','La activación de estrategias está disponible solo en modo local revisado.',409);
           if (preset.environment !== scope.environment) {
             throw new EngineCommandError('OUT_OF_SCOPE', 'La activación pertenece a otro entorno del asignado a este motor.', 403);
           }
@@ -1065,6 +1067,7 @@ export function createEngineActivationRunner(deps: {
     const recovered = store.findBot(requestId);
     if (recovered) return recovered;
     const fresh = store.preset(preset.id);
+    if(fresh.config.marketStrategy||preset.config.marketStrategy)throw new Error('La cola del motor separado no admite estrategias.');
     const waiting = fresh.afterSale;
     if (waiting && waiting.activationId !== requestId) {
       throw new Error('Este robot espera la venta de una compra manual. Cancela la espera antes de otro Play');

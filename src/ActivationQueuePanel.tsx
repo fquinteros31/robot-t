@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { activationPending, type ActivationJob, type ActivationReceipt } from '../shared/activations';
+import { strategyLabels } from '../shared/strategies/config';
 import { correlateReceipts } from '../shared/robot-issues';
 import { activationStatusSummary, alertContextLine, ENVIRONMENT_LABELS } from '../shared/status-summary';
 import type { PendingActivation } from './activation-receipts';
@@ -48,7 +49,7 @@ export function ActivationQueuePanel({jobs,error,onCancel,receipts,unconfirmed,o
     {unmatchedReceipts.length>0&&<details><summary>Resultados de solicitudes sin trabajo visible</summary><ul>
       {unmatchedReceipts.map(receipt=><li key={receipt.operationId}>
         <time dateTime={receipt.createdAt}>{new Date(receipt.createdAt).toLocaleString('es-CL',{timeZone:'America/Santiago'})}</time>
-        {receipt.rows.length?<ul>{receipt.rows.map(row=><li key={row.presetId}>{rowLabel(row.presetId,row.symbol,row.environment)} · {receiptLabels[row.state]}{row.reason?' · '+row.reason:''}</li>)}</ul>:<span> · {receipt.retired?'El detalle de la solicitud ya venció':'Solicitud cerrada sin activación'}</span>}
+        {receipt.rows.length?<ul>{receipt.rows.map(row=><li key={row.presetId}>{rowLabel(row.presetId,row.symbol,row.environment)} · {receiptLabels[row.state]}{row.strategy&&` · ${strategyLabels[row.strategy.family]} · ${row.strategy.capital} USDT`}{row.reason?' · '+row.reason:''}</li>)}</ul>:<span> · {receipt.retired?'El detalle de la solicitud ya venció':'Solicitud cerrada sin activación'}</span>}
       </li>)}
     </ul></details>}
   </section>;

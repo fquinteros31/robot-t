@@ -207,6 +207,7 @@ test('M44 periodic inventory covers timers in server code and systemd units, wit
     ['server\\engine.ts', 5],
     ['server\\profile-context.ts', 2],
     ['server\\runtime-health.ts', 1],
+    ['server\\strategy-live-market.ts', 1],
   ]);
   const actualIntervalCalls = new Map<string, number>();
   for (const file of await serverFiles()) {

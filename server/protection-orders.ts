@@ -9,7 +9,7 @@ import { bips, D, filter, floorStep, price, quantity } from './rules';
 import type { Store } from './store';
 import { confirmedFills, confirmPositionExits, existingExitParams } from './protection-positions';
 import { protectionReachedEvent } from './protection-activity';
-import { purchaseTime } from './protection-peaks';
+import { purchaseTime, recordTrailingPeak } from './protection-peaks';
 
 type State = NonNullable<Bot['stopProtection']>;
 type Pending = NonNullable<State['pending']>;
@@ -53,6 +53,8 @@ export class ProtectionOrders {
     if(!profile||!bot.averageBuyPrice||!Number.isFinite(at)||at<purchaseTime(bot)||autoProtectionPaused(bot))return false;
     const state=bot.stopProtection??=protectionState();
     if(state.paused)return false;
+    // Earlier prices establish the starting tier, but cannot trigger a new exit.
+    if(state.profileChangedAt!==undefined&&at<=state.profileChangedAt)return false;
     if(!state.peakPrice||D(high).gt(state.peakPrice)){state.peakPrice=high;state.peakAt=at;}
     const reached=reachedTier(profile,bot.averageBuyPrice,high);
     if(reached>state.reached){
@@ -93,6 +95,8 @@ export class ProtectionOrders {
     bot.status = 'MONITORING_ONLY';
     bot.error = undefined;
     const state = bot.stopProtection!;
+    if(state.trailingPeak?.orderId!==order.orderId||state.trailingPeak?.startedAt!==order.trailingTime)state.trailingPeak=undefined;
+    this.recordGatewayTrailingPeak(bot);
     state.high = high;
     state.manualStopTier = manualStopTier;
     state.pending = undefined;
@@ -157,19 +161,20 @@ export class ProtectionOrders {
     const initialLevel=gainPrice(bot.averageBuyPrice!,-exit.exitPercent).toFixed();
     const original:ProtectionAction=beforeDelta>0?{mode:'trailing',percent:beforeDelta}:stop?{mode:'stop',level:stop}:
       exit.exitMode==='trailing'?{mode:'trailing',percent:exit.exitPercent}:{mode:'stop',level:initialLevel};
-    const desired=tier&&(state.manualStopTier===undefined||index>state.manualStopTier)
+    const retained=state.profileSwitchTier!==undefined;
+    const desired=tier&&index>(state.profileSwitchTier??-1)&&(state.manualStopTier===undefined||index>state.manualStopTier)
       ?protectionCandidates(tier,bot.averageBuyPrice!,current,info,true,false).filter(action=>action.mode!=='market'):[];
     const reserve=recoveryTrailingPercent(exit.exitPercent,info);
-    const manual=state.manualStopTier!==undefined;
+    const preferPrevious=retained||state.manualStopTier!==undefined;
     const originalChoice={action:original,index:state.applied,fallback:state.fallback,manualStopTier:state.manualStopTier};
     const tierChoices=desired.map(action=>({action,index,fallback:tier?.mode==='stop'&&action.mode==='trailing',manualStopTier:undefined}));
     const choices=[
-      ...(manual?[originalChoice,...tierChoices]:[...tierChoices,originalChoice]),
-      ...(reserve===undefined?[]:[{action:{mode:'trailing' as const,percent:reserve},index:manual||!tier?state.applied:index,fallback:true,manualStopTier:state.manualStopTier,reserve:true}]),
+      ...(preferPrevious?[originalChoice,...tierChoices]:[...tierChoices,originalChoice]),
+      ...(reserve===undefined?[]:[{action:{mode:'trailing' as const,percent:reserve},index:preferPrevious||!tier?state.applied:index,fallback:true,manualStopTier:state.manualStopTier,reserve:true}]),
     ];
     let best:{choice:typeof choices[number];params:Record<string,string>;floor:Decimal}|undefined;
     for(const choice of choices){
-      if(best&&(!manual||'reserve' in choice))break;
+      if(best&&(!preferPrevious||'reserve' in choice))break;
       if(best&&tier&&!tierCanImprove(tier,bot.averageBuyPrice!,best.floor,info))break;
       let params:Record<string,string>;
       try{params=this.makeParams(bot,verified.amount,choice.action,current,info);}catch{continue;}
@@ -188,8 +193,19 @@ export class ProtectionOrders {
   private observedFloor(bot:Bot) {
     const order = bot.exitOrder;
     const percent = Number(order?.trailingDelta ?? bot.exitParams?.trailingDelta ?? 0) / 100;
-    if (percent > 0 && bot.stopProtection?.high) return trailingFloor(bot.stopProtection.high, percent);
+    const peak=bot.stopProtection?.trailingPeak;
+    if(percent>0){
+      return peak&&order&&peak.orderId===order.orderId&&peak.startedAt===order.trailingTime
+        ?trailingFloor(peak.high,percent):undefined;
+    }
     return order?.stopPrice && D(order.stopPrice).gt(0) ? D(order.stopPrice) : undefined;
+  }
+
+  private recordGatewayTrailingPeak(bot:Bot){
+    const order=bot.exitOrder;
+    if(!order?.trailingTime||order.trailingTime<=0)return;
+    const high=this.gateway().observedSellHigh?.(order);
+    if(high)recordTrailingPeak(bot,high,order.trailingTime);
   }
 
   private makeParams(bot:Bot, amount:string, action:ProtectionAction, market:string, info:SymbolInfo) {
@@ -258,6 +274,7 @@ export class ProtectionOrders {
     if(hasWorkingExit(order)||order.status==='FILLED'){
       state.applied = pending.tier;
       state.fallback = pending.fallback;
+      if(state.profileSwitchTier!==undefined&&pending.tier>state.profileSwitchTier)state.profileSwitchTier=undefined;
     }
     bot.exitSubmittedAt = pending.sentAt;
     this.attach(bot,order,pending.params,false,pending.action.mode === 'trailing' ? pending.initialHigh : undefined,
@@ -349,7 +366,7 @@ export class ProtectionOrders {
     await this.submit(bot,params,action,market,state.applied,false,previous,state.reached);
   }
 
-  async step(bot:Bot, market:string, high:string, at:number, symbolInfo:()=>Promise<SymbolInfo|undefined>, freshPrice:()=>Promise<string>,highAt=at) {
+  async step(bot:Bot, market:string, high:string, at:number, symbolInfo:()=>Promise<SymbolInfo|undefined>, freshPrice:()=>Promise<string>,highAt=at,marketAt=at) {
     const profile = bot.config.stopProtection;
     if ((!profile&&!bot.stopProtection?.recovering&&!bot.stopProtection?.pending) || !bot.averageBuyPrice || !bot.tradingDisabled) return;
     const state = bot.stopProtection ??= protectionState();
@@ -364,10 +381,9 @@ export class ProtectionOrders {
     }
     if (bot.exitOrder?.status === 'FILLED') return;
     const active = hasWorkingExit(bot.exitOrder);
-    if (active && Number(bot.exitOrder?.trailingDelta ?? bot.exitParams?.trailingDelta ?? 0) > 0 &&
-        (bot.exitOrder?.trailingTime ?? -1) >= 0) {
-      state.high = Decimal.max(state.high ?? high,high).toFixed();
-    }
+    this.recordGatewayTrailingPeak(bot);
+    recordTrailingPeak(bot,high,highAt);
+    recordTrailingPeak(bot,market,marketAt);
     const freshStop = autoProtectionPaused(this.store.bot(bot.id));
     bot.price = market;
     bot.priceUpdatedAt = new Date(at).toISOString();
@@ -390,7 +406,7 @@ export class ProtectionOrders {
     if (!profile||!active||bot.exitOrder?.status!=='NEW') return;
     const index = state.reached;
     const tier = profile.tiers[index];
-    if (!tier || state.manualStopTier!==undefined&&index<=state.manualStopTier || index < state.applied || index === state.applied && !state.fallback) return;
+    if (!tier || index<=(state.profileSwitchTier??-1) || state.manualStopTier!==undefined&&index<=state.manualStopTier || index < state.applied || index === state.applied && !state.fallback) return;
     if (active && !this.gateway().replaceExit) return;
     if (active && !['STOP_LOSS','STOP_LOSS_LIMIT'].includes(bot.exitOrder!.type)) return;
     if (active && (bot.exitOrder?.orderListId??-1)>=0) {
@@ -407,8 +423,10 @@ export class ProtectionOrders {
     const floor = this.observedFloor(bot);
     const manual = state.manualStopTier!==undefined;
     const fixedExit = !Number(bot.exitOrder.trailingDelta ?? bot.exitParams?.trailingDelta ?? 0);
-    if(manual&&!floor)return;
-    if(floor&&(manual||fixedExit)&&!tierCanImprove(tier,bot.averageBuyPrice,floor,info))return;
+    const retained=state.profileSwitchTier!==undefined;
+    if((manual||retained)&&!floor)return;
+    if(!fixedExit&&(bot.exitOrder.trailingTime??-1)>0&&!floor)return;
+    if(floor&&(manual||retained||fixedExit)&&!tierCanImprove(tier,bot.averageBuyPrice,floor,info))return;
     const current = await freshPrice();
     if (this.store.trackingRemoved(bot.id)) return;
     const live = this.store.bot(bot.id);
@@ -426,8 +444,8 @@ export class ProtectionOrders {
       const matchesTarget = tier.mode === 'stop' && action.mode === 'stop' && D(action.level).eq(gainPrice(bot.averageBuyPrice,tier.gain));
       const matchesTrailing = tier.mode === 'trailing' && action.mode === 'trailing' && action.percent === tier.percent;
       const sameTrailing = action.mode === 'trailing' && Number(bot.exitOrder.trailingDelta ?? bot.exitParams?.trailingDelta) === Number(params.trailingDelta);
-      if (manual&&!projected) continue;
-      if (floor && projected?.lte(floor)) continue;
+      if ((manual||retained)&&!projected) continue;
+      if (floor && !existingFallback && projected?.lte(floor)) continue;
       if (sameTrailing) continue;
       if (this.store.trackingRemoved(bot.id)) return;
       if (autoProtectionPaused(this.store.bot(bot.id))) return;

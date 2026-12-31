@@ -43,11 +43,16 @@ export const stopProtectionProfileSchema = z.object({
 });
 
 export type StopProtectionProfile = z.infer<typeof stopProtectionProfileSchema>;
+export const positionProfileSelectionSchema = z.object({
+  profileId: z.uuid(),
+  expectedProfileId: z.uuid(),
+}).strict();
+export type PositionProfileSelection = z.infer<typeof positionProfileSelectionSchema>;
 export type ProtectionTier = z.infer<typeof protectionTierSchema>;
 export type ProtectionAction = {mode:'stop'; level:string} | {mode:'trailing'; percent:number} | {mode:'market'};
 export const STOP_PROFILES_KEY = 'stop-protection-profiles';
 export const coinProtectionKey=(environment:Environment,symbol:string)=>`stop-protection-coin:${environment}:${symbol}`;
-export const lockedProtectionTier=(bot:Bot)=>Math.max(bot.stopProtection?.applied??-1,bot.stopProtection?.reached??-1,bot.stopProtection?.manualStopTier??-1);
+export const lockedProtectionTier=(bot:Bot)=>Math.max(bot.stopProtection?.applied??-1,bot.stopProtection?.reached??-1,bot.stopProtection?.manualStopTier??-1,bot.stopProtection?.profileSwitchTier??-1);
 export function nextProtectionTier(bot:Bot){
   const tiers=bot.config.stopProtection?.tiers;
   const locked=lockedProtectionTier(bot);

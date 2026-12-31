@@ -106,7 +106,8 @@ test('daily catalog persists across readers and retains previous data on failure
     await failing.refresh();assert.equal(failing.snapshot().rows[0].symbol,'TSLABUSDT');assert.equal(failing.snapshot().warning,'offline');
   }finally{store.close();}
 });
-test('trading priority prevents catalog and statistics network reads',async()=>{
+test('trading priority prevents catalog and statistics network reads',async t=>{
+  t.mock.method(Date,'now',()=>Date.parse('2026-12-01T17:00:00Z'));
   const store=new Store(':memory:');let calls=0;
   try{
     const reader=new BStocksReader(store,()=>false,(async()=>{calls++;throw new Error('unexpected');}) as typeof fetch);

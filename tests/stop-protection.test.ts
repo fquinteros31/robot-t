@@ -324,6 +324,79 @@ test('editing the next tier saves an independent coin profile without replacing 
   }finally{store.close();}
 });
 
+test('selecting a saved profile maps the historical peak and waits for the next tier',async()=>{
+  const {store,engine,gateway,bot,tick,orders,clock}=await fixture();
+  try{
+    await tick('102.2');
+    const before=await tick('101.5');
+    const savedProfile=profile(
+      {rise:.5,mode:'stop',gain:.3},{rise:1.5,mode:'stop',gain:.8},
+      {rise:2,mode:'stop',gain:1.5},{rise:3,mode:'stop',gain:2.4},
+    );
+    store.set(STOP_PROFILES_KEY,[savedProfile]);
+    const selection={profileId:savedProfile.id,expectedProfileId:before.config.stopProtection!.id};
+    const changed=await engine.selectPositionProtectionProfile(bot.id,selection);
+    assert.deepEqual(changed.exitOrder,before.exitOrder);
+    assert.deepEqual(changed.exitParams,before.exitParams);
+    assert.equal(changed.stopProtection?.reached,2);
+    assert.equal(changed.stopProtection?.applied,-1);
+    assert.equal(nextProtectionTier(changed)?.tier.rise,3);
+    assert.deepEqual(changed.config.stopProtection?.tiers,savedProfile.tiers);
+    assert.deepEqual(store.get(STOP_PROFILES_KEY),[savedProfile]);
+    assert.equal(store.get(coinProtectionKey('demo',symbol)),undefined);
+    assert.equal(orders.recordPeak(changed,'104',clock()-1,'history'),false);
+    assert.equal(changed.stopProtection?.reached,2);
+    await assert.rejects(engine.selectPositionProtectionProfile(bot.id,selection),/Los tramos cambiaron/);
+    assert.equal((await tick('102.9')).exitOrder?.orderId,before.exitOrder?.orderId);
+    const next=await tick('103.2');
+    assert.notEqual(next.exitOrder?.orderId,before.exitOrder?.orderId);
+    assert.equal(next.exitOrder?.stopPrice,'102.4');
+    assert.equal(next.stopProtection?.applied,3);
+    assert.equal(next.stopProtection?.profileSwitchTier,undefined);
+    assert.equal((await gateway.openOrders(symbol)).length,1);
+  }finally{store.close();}
+});
+
+test('selecting a profile preserves the live trailing order and skips a weaker tier',async()=>{
+  const {store,engine,gateway,bot,tick}=await fixture([{rise:5,mode:'trailing',percent:1}]);
+  try{
+    const trailing=await tick('105.5');
+    assert.equal(trailing.exitOrder?.trailingDelta,100);
+    assert.equal(trailing.stopProtection?.trailingPeak?.orderId,trailing.exitOrder?.orderId);
+    assert.equal(trailing.stopProtection?.trailingPeak?.high,'105.5');
+    const savedProfile=profile(
+      {rise:4,mode:'stop',gain:3.5},{rise:6,mode:'stop',gain:4},{rise:8,mode:'stop',gain:7.5},
+    );
+    store.set(STOP_PROFILES_KEY,[savedProfile]);
+    const changed=await engine.selectPositionProtectionProfile(bot.id,{profileId:savedProfile.id,expectedProfileId:trailing.config.stopProtection!.id});
+    assert.deepEqual(changed.exitOrder,trailing.exitOrder);
+    assert.equal(changed.stopProtection?.high,trailing.stopProtection?.high);
+    assert.deepEqual(changed.stopProtection?.trailingPeak,trailing.stopProtection?.trailingPeak);
+    assert.equal(changed.stopProtection?.reached,0);
+    assert.equal(nextProtectionTier(changed)?.tier.rise,6);
+    assert.equal((await tick('106.1')).exitOrder?.orderId,trailing.exitOrder?.orderId);
+    const upgraded=await tick('108.1');
+    assert.equal(upgraded.exitOrder?.stopPrice,'107.5');
+    assert.equal(upgraded.stopProtection?.applied,2);
+    assert.equal((await gateway.openOrders(symbol)).length,1);
+  }finally{store.close();}
+});
+
+test('profile selection requires a configured profile and settled protection',async()=>{
+  const {store,engine,bot}=await fixture();
+  try{
+    const savedProfile=profile(tier2);
+    const selection={profileId:savedProfile.id,expectedProfileId:bot.config.stopProtection!.id};
+    await assert.rejects(engine.selectPositionProtectionProfile(bot.id,selection),/perfil de tramos ya no está disponible/);
+    store.set(STOP_PROFILES_KEY,[savedProfile]);
+    const pending=store.bot(bot.id);
+    pending.stopProtection!.recovering=true;
+    store.save(pending);
+    await assert.rejects(engine.selectPositionProtectionProfile(bot.id,selection),/Espera a que se confirme/);
+    assert.deepEqual(store.bot(bot.id).exitOrder,bot.exitOrder);
+  }finally{store.close();}
+});
+
 test('a manual stop can be edited and only a higher configured stop replaces it',async()=>{
   const {store,gateway,engine,bot,tick}=await fixture([
     {rise:5,mode:'stop',gain:2.5},{rise:6,mode:'stop',gain:2.8},{rise:7,mode:'stop',gain:3},{rise:8,mode:'stop',gain:3.5},

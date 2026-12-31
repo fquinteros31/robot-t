@@ -14,13 +14,13 @@ export function repeatReferencePatch(config:BotConfig,mode:NonNullable<BotConfig
 }
 /** Campos que el motor reevalúa en cada chequeo de una ejecución viva (M19). */
 export const LIVE_PROPAGATED_FIELDS=[
-  'loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopEntryTimeoutSeconds',
+  'loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopReentry','loopEntryTimeoutSeconds',
   'loopActivationDropPercent','loopDropReference','loopDropWindowMinutes','nearLow','cancelDropPercent',
   'cancelRisePercent','cancelRiseMode','cancelOpenDropPercent','cancelOpenDropMode','weaknessPercent',
   'activationTimeoutSeconds','cancelAfterMinutes','pullback','pursuit',
 ] as const;
 export type LivePropagatedField=typeof LIVE_PROPAGATED_FIELDS[number];
-const LOOP_ONLY_FIELDS=new Set<string>(['loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopEntryTimeoutSeconds','loopActivationDropPercent','loopDropReference','loopDropWindowMinutes','nearLow']);
+const LOOP_ONLY_FIELDS=new Set<string>(['loopMaxBuys','loopMaxLossPercent','loopStopRisePercent','loopBuyWaitMinutes','loopReentry','loopEntryTimeoutSeconds','loopActivationDropPercent','loopDropReference','loopDropWindowMinutes','nearLow']);
 /**
  * Compara el borrador contra la configuración guardada: los campos propagados
  * pueden afectar el intento actual (los de repetición, solo si se cumplen sus

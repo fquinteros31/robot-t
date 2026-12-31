@@ -1,0 +1,45 @@
+.strategy-review .modal-body,
+.strategy-simulation,
+.strategy-presets {
+  display: grid;
+  gap: 1rem;
+}
+.strategy-fields,
+.strategy-simulation fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: .8rem;
+  border: 1px solid var(--line, #284139);
+  border-radius: .65rem;
+}
+.strategy-fields legend,
+.strategy-simulation legend {
+  padding-inline: .35rem;
+}
+.strategy-fields > .mr-actions {
+  margin-bottom: .8rem;
+}
+.strategy-grid,
+.strategy-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .8rem;
+}
+.strategy-card,
+.strategy-summary > section {
+  padding: .9rem;
+  border: 1px solid var(--line, #284139);
+  border-radius: .65rem;
+}
+.strategy-card h3,
+.strategy-summary h3 {
+  margin-top: 0;
+}
+.strategy-review .modal-footer,
+.strategy-card .mr-actions {
+  flex-wrap: wrap;
+}
+.strategy-presets {
+  margin-top: 1rem;
+  padding: 1rem;
+}

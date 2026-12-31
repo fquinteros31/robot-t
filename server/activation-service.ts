@@ -13,6 +13,7 @@ export function requirePresetConfirmation(preset:RobotPreset,confirmedVersion?:s
 }
 
 export function requireLegacyActivationAllowed(preset:RobotPreset){
+  if(preset.config.marketStrategy)throw new ExecutionConfirmationError('Usa la revisión de la estrategia para activar este robot.');
   if(preset.environment==='real')throw new ExecutionConfirmationError('Para activar un robot real, usa Play en la tabla de robots y confirma la configuración.');
 }
 
@@ -24,12 +25,12 @@ export class ActivationProposals {
     return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
   }
 
-  issue(proposal:Omit<ActivationProposal,'id'>,snapshot:unknown):ActivationProposal{
+  issue(proposal:Omit<ActivationProposal,'id'>,snapshot:unknown,expiresAt?:number):ActivationProposal{
     const now=this.now();
     for(const [id,entry] of this.pending)if(entry.deadline<=now)this.pending.delete(id);
     if(this.pending.size>=50)throw new ExecutionConfirmationError('Hay demasiadas confirmaciones pendientes. Espera un momento y vuelve a intentarlo.');
     const id=randomUUID();
-    this.pending.set(id,{deadline:now+120_000,digest:this.digest(snapshot)});
+    this.pending.set(id,{deadline:Math.min(now+120_000,expiresAt??Infinity),digest:this.digest(snapshot)});
     return {...proposal,id};
   }
 

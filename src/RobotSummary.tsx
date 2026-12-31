@@ -44,7 +44,8 @@ export function RobotSummary({config:c,environment,afterSale}:{config:BotConfig;
         {!c.loop&&c.cancelDropPercent!==undefined&&<p>Cancelar por caída del {pct(c.cancelDropPercent)}</p>}
         {c.nearLow&&<p>Distancia al mínimo · {pct(c.nearLow.distancePercent)}</p>}
         {c.loop&&<p>{c.loopMaxBuys?'Hasta '+number(c.loopMaxBuys)+' compras':'Repetición sin tope de compras'}</p>}
-        {c.loop&&c.loopBuyWaitMinutes!==undefined&&<p>Espera entre compras · {number(c.loopBuyWaitMinutes)} min</p>}
+        {c.loop&&(c.loopReentry==='lower-low'?<p>Rearme por ruptura del mínimo anterior</p>:
+          c.loopBuyWaitMinutes!==undefined&&<p>Espera entre compras · {number(c.loopBuyWaitMinutes)} min</p>)}
         {c.loop&&c.loopMaxLossPercent!==undefined&&<p>Pérdida máxima de sesión · {pct(c.loopMaxLossPercent)}</p>}
       </div>
     </div>

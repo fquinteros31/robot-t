@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { BacktestRequest, BacktestResult, BotConfig, RobotPreset, RobotPresetView } from '../shared/types';
 import type { StopProtectionProfile } from '../shared/stop-protection';
+import { strategyLabel } from '../shared/strategies/config';
 import { chileLocal } from '../shared/schedule';
 import { estimateBacktestWork } from '../shared/backtest-work';
 import { robotConfigIssues } from '../shared/config-limits';
@@ -265,7 +266,8 @@ export function BacktestPage({preset,presets,profiles=[],onChoose,onUpdated}:Pro
         <select value={preset?.id??''} disabled={busy} onChange={e=>onChoose(presets.find(p=>p.id===e.target.value))}>
           <option value="">Prueba independiente</option>
           {preset&&!current&&<option value={preset.id}>{presetName(preset)}</option>}
-          {ordered.map(p=><option key={p.id} value={p.id}>{presetName(p)}</option>)}
+          {ordered.map(p=><option key={p.id} value={p.id}>{p.config.marketStrategy?
+            `${p.config.symbol} · ${strategyLabel(p.config.marketStrategy)} · ${environmentName[p.environment]}`:presetName(p)}</option>)}
         </select>
       </label>
     </header>

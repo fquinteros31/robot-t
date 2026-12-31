@@ -15,12 +15,29 @@ import { BacktestBudgetError, estimateBacktestWork, selectedBacktestDays, backte
 export { selectedBacktestDays, backtestSampleCount };
 
 type KlineRow=[number,string,string,string,string,string,number,...unknown[]];
-export interface Candle extends BacktestPoint {closeTime:number;}
+export interface Candle extends BacktestPoint {
+  closeTime:number;
+  quoteVolume?:number;
+  takerBuyQuote?:number;
+  trades?:number;
+}
 
 const DATA_URL='https://data-api.binance.vision/api/v3/klines';
 
 function localMs(day:string,time:string){return Date.parse(chileToUtc(`${day}T${time}`));}
-function candle(row:KlineRow):Candle{return {time:Number(row[0]),open:Number(row[1]),high:Number(row[2]),low:Number(row[3]),close:Number(row[4]),closeTime:Number(row[6])};}
+function candle(row:KlineRow):Candle{
+  const result:Candle={time:Number(row[0]),open:Number(row[1]),high:Number(row[2]),low:Number(row[3]),close:Number(row[4]),closeTime:Number(row[6])};
+  // Minute reports also use flow. Older cached prices may lack these columns.
+  if(result.closeTime-result.time===59_999){
+    const volume=Number(row[7]),trades=Number(row[8]),buys=Number(row[10]);
+    if(row[7]!=null&&Number.isFinite(volume)&&volume>=0){
+      result.quoteVolume=volume;
+      if(row[10]!=null&&Number.isFinite(buys)&&buys>=0&&buys<=volume)result.takerBuyQuote=buys;
+    }
+    if(row[8]!=null&&Number.isSafeInteger(trades)&&trades>=0)result.trades=trades;
+  }
+  return result;
+}
 
 export async function fetchCandles(symbol:string,interval:BacktestPrecision,start:number,end:number,requestHistory:typeof fetch,signal?:AbortSignal,history?:HistorySession,waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{}):Promise<Candle[]> {
   signal?.throwIfAborted();
@@ -79,7 +96,7 @@ export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,st
   let waitingForDrop=config.loopActivationDropPercent!==undefined;tracking=tracking&&!waitingForDrop;
   if(config.pursuitOnly)tracking=false;
   if(pendingSent&&tracking)activationStartedAt=start;
-  let cancelled=false;let position:BacktestTrade|undefined;let resumeAt:number|undefined;let high=0;let last=first.open;
+  let cancelled=false;let position:BacktestTrade|undefined;let resumeAt:number|undefined;let high=0;let last=first.open;let reentryLow:number|undefined;
   let secured:ProtectionAction|undefined,securedTier=-1,exitPeak=0;
   if(waitingForDrop)events.push({time:start,kind:'tracking',label:`Espera caída de ${config.loopActivationDropPercent}% antes del trailing BUY`,price:first.open});
   if(config.pursuitOnly)events.push({time:start,kind:'tracking',label:`Solo rebotes: observa las rutas habilitadas sin compra principal`,price:first.open});
@@ -99,7 +116,7 @@ export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,st
         const exitConfig=effectiveEntryConfig(config,position.pursuitUsed,position.strategy==='pullback');
         exitPeak=Math.max(exitPeak,point.price);
         const trigger=secured?.mode==='stop'?Number(secured.level):secured?.mode==='trailing'?trailingFloor(exitPeak,secured.percent).toNumber():exitConfig.exitMode==='stop'?position.entryPrice*(1-exitConfig.exitPercent/100):high*(1-exitConfig.exitPercent/100);
-        if(point.price<=trigger){const exitPrice=point.price;position.exitTime=point.time;position.exitPrice=exitPrice;position.pnlPercent=pct(exitPrice,position.entryPrice);position.status='completed';cumulativeNet+=((1+position.pnlPercent/100)*(1-costPerSidePercent/100)/(1+costPerSidePercent/100)-1)*100;if(config.loopMaxLossPercent&&cumulativeNet<=-config.loopMaxLossPercent+1e-10){sessionLossStopped=true;events.push({time:point.time,kind:'cancelled',label:`Límite de pérdida acumulada alcanzado: ${cumulativeNet.toFixed(4)}%; no abre más compras`,price:point.price});}events.push({time:point.time,kind:'exit',label:secured?'Venta por Asegurar tramos · tramo '+(securedTier+1):exitConfig.exitMode==='stop'?'Venta por Stop Loss':'Venta por Trailing Stop',price:exitPrice});position=undefined;if(config.loop&&!deadlineReached&&!sessionRiseStopped&&!sessionLossStopped&&(!config.loopMaxBuys||trades.length<config.loopMaxBuys)){if(config.loopBuyWaitMinutes){resumeAt=point.time+config.loopBuyWaitMinutes*60_000;events.push({time:point.time,kind:'tracking',label:`Espera de ${config.loopBuyWaitMinutes} minutos antes de la siguiente compra`});}else restart(point.time+1,exitPrice);}else cancelled=true;}
+        if(point.price<=trigger){const exitPrice=point.price;position.exitTime=point.time;position.exitPrice=exitPrice;position.pnlPercent=pct(exitPrice,position.entryPrice);position.status='completed';cumulativeNet+=((1+position.pnlPercent/100)*(1-costPerSidePercent/100)/(1+costPerSidePercent/100)-1)*100;if(config.loopMaxLossPercent&&cumulativeNet<=-config.loopMaxLossPercent+1e-10){sessionLossStopped=true;events.push({time:point.time,kind:'cancelled',label:`Límite de pérdida acumulada alcanzado: ${cumulativeNet.toFixed(4)}%; no abre más compras`,price:point.price});}events.push({time:point.time,kind:'exit',label:secured?'Venta por Asegurar tramos · tramo '+(securedTier+1):exitConfig.exitMode==='stop'?'Venta por Stop Loss':'Venta por Trailing Stop',price:exitPrice});position=undefined;if(config.loop&&!deadlineReached&&!sessionRiseStopped&&!sessionLossStopped&&(!config.loopMaxBuys||trades.length<config.loopMaxBuys)){if(config.loopReentry==='lower-low'){reentryLow=low;events.push({time:point.time,kind:'tracking',label:'Espera un precio por debajo del mínimo del trailing BUY anterior',price:low});}else if(config.loopBuyWaitMinutes){resumeAt=point.time+config.loopBuyWaitMinutes*60_000;events.push({time:point.time,kind:'tracking',label:`Espera de ${config.loopBuyWaitMinutes} minutos antes de la siguiente compra`});}else restart(point.time+1,exitPrice);}else cancelled=true;}
         if(position&&config.stopProtection){
           const activeTier=reachedTier(config.stopProtection,String(position.entryPrice),String(point.price));
           const tier=config.stopProtection.tiers[activeTier];
@@ -115,6 +132,12 @@ export function simulateBacktestDay(config:BotConfig,rows:Candle[],day:string,st
         continue;
       }
       if(cancelled)continue;
+      if(reentryLow!==undefined){
+        if(point.price>=reentryLow)continue;
+        reentryLow=undefined;
+        events.push({time:point.time,kind:'tracking',label:'Ruptura del mínimo anterior. Nuevo ciclo de repetición.',price:point.price});
+        restart(point.time,point.price);
+      }
       if(resumeAt!==undefined){if(point.time<resumeAt)continue;resumeAt=undefined;restart(point.time,point.price);}
       let pullbackReady=false;
       if(config.pullback&&!config.loop){const wasInvalid=pullbackState.invalidated;pullbackReady=observePullback(config.pullback,opening,point.price,pullbackState);if(!wasInvalid&&pullbackState.invalidated)events.push({time:point.time,kind:'cancelled',label:pullbackState.reason??'Pullback invalidado',price:point.price});}
@@ -181,6 +204,7 @@ async function mapLimited<T,R>(items:T[],limit:number,fn:(item:T)=>Promise<R>){c
 export function summarizeBacktestDays(days:BacktestDay[]):BacktestSummary {const trades=days.flatMap(day=>day.trades);const completed=trades.filter(trade=>trade.status==='completed');const pnl=days.map(day=>day.pnlPercent);const average=(values:number[])=>values.length?values.reduce((a,b)=>a+b,0)/values.length:0;const compounded=pnl.reduce((value,item)=>value*(1+item/100),1);const wins=completed.filter(trade=>trade.pnlPercent>0).length;return {days:days.length,daysWithEntry:days.filter(day=>day.trades.length).length,completedTrades:completed.length,openTrades:trades.length-completed.length,wins,losses:completed.filter(trade=>trade.pnlPercent<0).length,winRate:completed.length?wins/completed.length*100:0,averageDailyPnlPercent:average(pnl),averageTradePnlPercent:average(trades.map(trade=>trade.pnlPercent)),totalPnlPercent:pnl.reduce((a,b)=>a+b,0),compoundedPnlPercent:(compounded-1)*100,averageMaxGainPercent:average(trades.map(trade=>trade.maxGainPercent)),averageMaxDrawdownPercent:average(trades.map(trade=>trade.maxDrawdownPercent))};}
 
 export async function runBacktest(request:BacktestRequest,requestHistory:typeof fetch=fetch,historyCache:BacktestHistoryCache=historyCacheFor(requestHistory),waitForBackground:(signal?:AbortSignal)=>Promise<void>=async()=>{},signal?:AbortSignal):Promise<BacktestResult> {
+  if(request.config.marketStrategy)throw new Error('La estrategia requiere su simulador de señales.');
   signal?.throwIfAborted();
   await waitForBackground(signal);
   signal?.throwIfAborted();

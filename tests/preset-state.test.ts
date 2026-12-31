@@ -28,11 +28,21 @@ test('dashboard snapshot follows inserts, changes, deletion and rollback without
    assert.equal(store.hasBot('b'),false);
  }finally{store.close();}
 });
-import { presetStateViews, savePresetConfiguration } from '../server/preset-state';
+import { presetStateViews, savePresetConfiguration, stopProtectionPositionView } from '../server/preset-state';
 import { isActiveRun, isDashboardActiveRun, requiresPositionReview } from '../shared/execution-state';
 import type { Bot, RobotPreset } from '../shared/types';
 const preset:RobotPreset={id:'p',sortOrder:1,environment:'demo',createdAt:'2026-10-09T13:00:00Z',updatedAt:'2026-10-09T13:00:00Z',config:{symbol:'ALGOUSDT',capitalMode:'amount',capital:50,reservePercent:1,entryTrailingPercent:2,activationMode:'none',activationValue:0,exitMode:'trailing',exitPercent:1,sellPercent:100,partialConfirmed:false}};
 const bot=(extra:Partial<Bot>={}):Bot=>({id:'b',presetId:'p',environment:'demo',config:preset.config,status:'ENTRY_PENDING',entryClientId:'buy',exitClientId:'sell',entrySubmitted:true,exitSubmitted:false,tradingDisabled:false,capitalReserved:'50',createdAt:preset.createdAt,updatedAt:preset.createdAt,...extra});
+
+test('the protection position includes the purchase count and both repetition limits',()=>{
+ const view=stopProtectionPositionView(bot({status:'MONITORING_ONLY',buyCost:'50',loopBuyCount:3,
+  config:{...preset.config,loop:true,loopMaxBuys:5,loopMaxLossPercent:2}}));
+ assert.equal(view.presetId,preset.id);
+ assert.equal(view.loopBuyCount,3);
+ assert.equal(view.config.loopMaxBuys,5);
+ assert.equal(view.config.loopMaxLossPercent,2);
+ assert.equal(stopProtectionPositionView(bot()).loopBuyCount,undefined);
+});
 
 test('a stopped purchase with a cancelled exit is reviewable, not counted as actively executing',()=>{
  const stopped=bot({status:'MONITORING_ONLY',tradingDisabled:true,userStopRequested:true,buyCost:'50',exitOrder:{symbol:'ALGOUSDT',clientOrderId:'sell',orderId:1,side:'SELL',type:'STOP_LOSS',status:'CANCELED',origQty:'200',executedQty:'0',cummulativeQuoteQty:'0'}});

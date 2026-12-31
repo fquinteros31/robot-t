@@ -5,14 +5,16 @@ import type { AccountTrade, Bot } from '../shared/types';
 import type { Gateway } from '../server/binance';
 import { BinanceError } from '../server/binance';
 import { crossedTelegramLevel, TelegramAlerts, telegramSettingsSchema } from '../server/telegram-alerts';
+import { formatRealSummaryMessage, latestChileSummaryRange } from '../server/telegram-summary';
 import { localApi } from './helpers/local-api';
 import { Store } from '../server/store';
-import { TelegramTrades, TELEGRAM_SETTINGS_KEY, telegramTradeText } from '../server/telegram-trades';
+import { describeBotExecution, TelegramTrades, TELEGRAM_SETTINGS_KEY, telegramTradeText } from '../server/telegram-trades';
 import type { Order } from '../shared/types';
 import type { TelegramAlertOutcomeKind, TelegramAlertOutcomeStatus } from '../shared/telegram-alerts';
 
 const botToken = '123456789:' + 'x'.repeat(35);
-const input = telegramSettingsSchema.parse({ stepPercent: 3, chatId: '-1001234', token: botToken });
+const chatId = '-1001234';
+const input = telegramSettingsSchema.parse({ stepPercent: 3, chatId, token: botToken });
 test('Telegram connection notices use the configured chat and retain the incident after restart',async()=>{
   const {alerts,create,advance,messages,setAllowed}=setup();
   let reads=0,failed=true;
@@ -202,7 +204,7 @@ test('Telegram uses the remainder in Tramos first and falls back to reconciled S
   assert.doesNotMatch(JSON.stringify(settings), new RegExp(botToken));
   // M28: the client summary only ever receives the masked chat label.
   assert.equal(settings.chatId, '••••1234');
-  assert.equal(JSON.stringify(settings).includes(input.chatId), false, 'full chat id is never returned to the browser');
+  assert.equal(JSON.stringify(settings).includes(chatId), false, 'full chat id is never returned to the browser');
   assert.doesNotMatch(JSON.stringify([...f.rows]), new RegExp(botToken));
   await f.alerts.tick();
   assert.equal(f.messages.length, 2);
@@ -239,9 +241,9 @@ test('Telegram alerts include current stop percentage from purchase and the next
   const btc = f.messages.find(message => message.startsWith('BTC'))!;
   assert.match(btc, /Stop loss: 99\.1235 USDT \(-0\.88% desde la compra\)/);
   assert.match(btc, /Tramo actual: 1 de 2/);
-  assert.match(btc, /Próximo tramo: 2 de 2 cuando suba \+5% desde la compra · stop fijo \+2%/);
+  assert.match(btc, /Próximo \(2\/2\): si llega a \+5% → stop fijo \+2%/);
   const eth = f.messages.find(message => message.startsWith('ETH'))!;
-  assert.doesNotMatch(eth, /Stop loss|Trailing stop|Tramo actual|Próximo tramo/);
+  assert.doesNotMatch(eth, /Stop loss|Trailing stop|Tramo actual|Próximo/);
 });
 
 test('Telegram alerts describe a trailing stop with its level and percentage since the purchase', async () => {
@@ -257,7 +259,7 @@ test('Telegram alerts describe a trailing stop with its level and percentage sin
   await f.alerts.tick();
   const btc = f.messages.find(message => message.startsWith('BTC'))!;
   assert.match(btc, /Trailing stop: 1\.00% · nivel 108\.9 USDT \(\+8\.90% desde la compra\)/);
-  assert.match(btc, /Próximo tramo: 2 de 2 cuando suba \+5% desde la compra · trailing 2%/);
+  assert.match(btc, /Próximo \(2\/2\): si llega a \+5% → trailing 2%/);
   // Without an active trailing high, the level is shown as an estimate.
   f.setBot({ stopProtection: { reached: 0, applied: 0, fallback: false, high: '110' }, exitOrder: { symbol: 'BTCUSDT', orderId: 1, clientOrderId: 'sell-btc', side: 'SELL', type: 'STOP_LOSS', status: 'NEW', origQty: '2', executedQty: '0.5', cummulativeQuoteQty: '0', trailingDelta: 150, trailingTime: -1 } });
   f.setPrice('110');
@@ -273,29 +275,36 @@ test('trade notices carry the stop and tier snapshot captured from the bot', asy
   const order = { symbol: 'ETHUSDT', orderId: 10, side: 'SELL', executedQty: '1', cummulativeQuoteQty: '110', updateTime: now } as Order;
   const bot = {
     id: 'b1', environment: 'real', status: 'COMPLETED', averageBuyPrice: '100',
-    config: { symbol: 'ETHUSDT', stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 3, mode: 'stop', gain: 1 }, { rise: 6, mode: 'stop', gain: 2 }] } },
+    config: { symbol: 'ETHUSDT', loop: true, loopMaxBuys: 5, stopProtection: { id: 'p', name: 'Plan', tiers: [{ rise: 3, mode: 'stop', gain: 1 }, { rise: 6, mode: 'stop', gain: 2 }] } },
     exitOrder: { symbol: 'ETHUSDT', orderId: 10, clientOrderId: 'x', side: 'SELL', type: 'STOP_LOSS', status: 'FILLED', origQty: '1', executedQty: '1', cummulativeQuoteQty: '110', stopPrice: '101' },
     stopProtection: { reached: 1, applied: 1, fallback: false },
-    realizedPnl: '10', realizedPercent: '10', feesComplete: true,
+    loopBuyCount: 3, loopCumulativePnlPercent: '8.25', loopCumulativePnlUsdt: '7.4', realizedPnl: '10', realizedPercent: '10', feesComplete: true,
   } as unknown as Bot;
   try {
     store.telegramTrades.record('acct', order, bot);
     const [notice] = store.telegramTrades.pending('acct', now);
     const text = await telegramTradeText({ tradeHistory: async () => ({ complete: true, trades: [] }) }, notice, true);
     assert.match(text, /Venta confirmada/);
+    assert.match(text, /P\/L neto acumulado de la sesión: \+8\.25% · \+7\.40 USDT/);
     assert.match(text, /P\/L: \+10\.00% \(\+10\.00 USDT\)/);
     assert.match(text, /Stop loss: 101 USDT \(\+1\.00% desde la compra\)/);
     assert.match(text, /Tramo actual: 2 de 2/);
-    assert.doesNotMatch(text, /Próximo tramo/);
+    assert.doesNotMatch(text, /Próximo/);
   } finally { store.close(); }
 });
 
 test('an eligible Spot buy and a full sale each produce one notification', async () => {
   const f = setup();
   f.alerts.save(input);
-  f.pending.push({id:1,at:0,symbol:'ETHUSDT',orderId:10,side:'BUY',amount:'100'});
+  f.pending.push({id:1,at:0,symbol:'ETHUSDT',orderId:10,side:'BUY',amount:'100',managed:true});
   await f.alerts.tick();
   assert.match(f.messages[0], /ETH · Compra confirmada/);
+  // Unmanaged manual buys are skipped.
+  f.pending.push({id:3,at:0,symbol:'ETHUSDT',orderId:12,side:'BUY',amount:'100',managed:false});
+  await f.alerts.tick();
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.pending.length, 0);
+  assert.equal(f.alerts.settings().delivery?.last?.reason, 'manual-buy');
   f.pending.push({id:2,at:0,symbol:'ETHUSDT',orderId:11,side:'SELL',amount:'108',pnl:'8',percent:'8',feesComplete:true});
   f.removeEth();
   await f.alerts.tick();
@@ -460,7 +469,7 @@ test('rejected deliveries retry after the wait, unwatched trades are skipped, an
 
   const skipped = setup();
   skipped.alerts.save(input);
-  skipped.pending.push({ id: 9, at: 0, symbol: 'XRPUSDT', orderId: 77, side: 'BUY', amount: '5' });
+  skipped.pending.push({ id: 9, at: 0, symbol: 'XRPUSDT', orderId: 77, side: 'BUY', amount: '5', managed: true });
   for (let i = 0; i < 16; i++) skipped.advance();
   await skipped.alerts.tick();
   assert.equal(skipped.pending.length, 0);
@@ -472,7 +481,7 @@ test('rejected deliveries retry after the wait, unwatched trades are skipped, an
 
   const changed = setup();
   changed.alerts.save(input);
-  changed.pending.push({ id: 1, at: 0, symbol: 'ETHUSDT', orderId: 10, side: 'BUY', amount: '100' });
+  changed.pending.push({ id: 1, at: 0, symbol: 'ETHUSDT', orderId: 10, side: 'BUY', amount: '100', managed: true });
   changed.setDuringRequest(() => changed.alerts.save({ ...input, chatId: '-1009999' }));
   changed.setDelivery('change-config');
   await changed.alerts.tick();
@@ -567,4 +576,124 @@ test('M38 public IP check failures record a health outcome and deliveryReport ex
   assert.equal(health[0].reason, 'public-ip-unavailable');
   const report = alerts.deliveryReport();
   assert.equal(report?.counts['temporary-error'], 1);
+});
+
+test('Telegram legacy queued SELL strips Próximo lines and preferences update without re-entering token', async () => {
+  const legacyText = await telegramTradeText(
+    { tradeHistory: async () => ({ complete: true, trades: [] }) },
+    {
+      symbol: 'FFUSDT', orderId: 99, side: 'SELL', at: 1, amount: '178.40',
+      pnl: '3.02', percent: '1.72', feesComplete: true,
+      protection: [
+        'Stop loss: 0.0244 USDT (+2.01% desde la compra)',
+        'Tramo actual: 3 de 22',
+        'Próximo tramo: 4 de 22 cuando suba +4% desde la compra · stop fijo +3%',
+      ],
+    },
+    true,
+  );
+  assert.match(legacyText, /Tramo actual: 3 de 22/);
+  assert.doesNotMatch(legacyText, /Próximo/);
+
+  const f = setup();
+  f.alerts.save(input);
+  const updated = f.alerts.savePreferences({
+    stepPercent: 5,
+    summaryWindows: [{ id: 'day', start: '09:00', end: '23:59', enabled: true }],
+  });
+  assert.equal(updated.configured, true);
+  assert.equal(updated.stepPercent, 5);
+  assert.deepEqual(updated.summaryWindows, [{ id: 'day', start: '09:00', end: '23:59', enabled: true }]);
+  assert.equal(updated.chatId, '••••1234');
+});
+
+test('Telegram scheduled summary resolves Chile ranges (day and overnight) and formats Real results', () => {
+  // 2026-12-30T12:05:00Z = 2026-12-30 09:05:00 Chile (UTC-3)
+  const nineOhFive = Date.parse('2026-12-30T12:05:00Z');
+  const nightWindow = latestChileSummaryRange({ id: 'night', start: '00:00', end: '08:59', enabled: true }, nineOhFive);
+  assert.ok(nightWindow);
+  assert.equal(nightWindow.label, '00:00–08:59');
+  assert.equal(new Date(nightWindow.fromMs).toISOString(), '2026-12-30T03:00:00.000Z');
+  assert.equal(new Date(nightWindow.toExclusiveMs).toISOString(), '2026-12-30T12:00:00.000Z');
+
+  // 2026-12-31T03:02:00Z = 2026-12-31 00:02:00 Chile -> previous day 09:00-23:59 just finished
+  const justAfterMidnight = Date.parse('2026-12-31T03:02:00Z');
+  const dayWindow = latestChileSummaryRange({ id: 'day', start: '09:00', end: '23:59', enabled: true }, justAfterMidnight);
+  assert.ok(dayWindow);
+  assert.equal(new Date(dayWindow.fromMs).toISOString(), '2026-12-30T12:00:00.000Z');
+  assert.equal(new Date(dayWindow.toExclusiveMs).toISOString(), '2026-12-31T03:00:00.000Z');
+
+  // Overnight crossing midnight: 22:00-06:00 at 06:05 Chile
+  const sixOhFive = Date.parse('2026-12-30T09:05:00Z');
+  const cross = latestChileSummaryRange({ id: 'cross', start: '22:00', end: '06:00', enabled: true }, sixOhFive);
+  assert.ok(cross);
+  assert.equal(new Date(cross.fromMs).toISOString(), '2026-12-30T01:00:00.000Z');
+  assert.equal(new Date(cross.toExclusiveMs).toISOString(), '2026-12-30T09:01:00.000Z');
+
+  const empty = formatRealSummaryMessage(nightWindow, [], []);
+  assert.match(empty, /Resumen Binance Real · 00:00–08:59 \(Chile\)/);
+  assert.match(empty, /Sin actividad en este rango\./);
+
+  const populated = formatRealSummaryMessage(
+    nightWindow,
+    [
+      { symbol: 'FFUSDT', pnl: new Decimal('5.20'), at: nightWindow.fromMs + 1000 },
+      { symbol: 'FFUSDT', pnl: new Decimal('-1.10'), at: nightWindow.fromMs + 2000 },
+    ],
+    [
+      { symbol: 'BTCUSDT', cost: new Decimal('100'), value: new Decimal('103'), source: 'tramos', tierLabel: 'tramo 2/10', stopLabel: 'stop 101' },
+    ],
+  );
+  assert.match(populated, /Ganancias: \+5\.20 USDT/);
+  assert.match(populated, /Pérdidas: -1\.10 USDT/);
+  assert.match(populated, /Resultado final: \+4\.10 USDT/);
+  assert.match(populated, /• FF: \+5\.20 \/ -1\.10 → \+4\.10 USDT \(2\)/);
+  assert.match(populated, /• BTC: inv\. 100\.00 · actual 103\.00 \(\+3\.00% \/ \+3\.00 USDT\) · tramo 2\/10 · stop 101/);
+});
+
+test('Telegram describes robot types, repetition progress, stop reasons and skips manual buys/stops', async () => {
+  const single = { config: { symbol: 'FFUSDT' } } as Bot;
+  assert.deepEqual(describeBotExecution(single, 'BUY'), ['Tipo: Compra única']);
+  const scheduled = { config: { symbol: 'FFUSDT', scheduledLocal: '10:30:00' } } as Bot;
+  assert.deepEqual(describeBotExecution(scheduled, 'BUY'), ['Tipo: Programada (10:30:00 Chile)']);
+
+  const repeatMid = { config: { symbol: 'FFUSDT', loop: true, loopMaxBuys: 5 }, loopBuyCount: 3, loopCumulativePnlPercent: '-1.5', loopCumulativePnlUsdt: '-0.75' } as Bot;
+  assert.deepEqual(describeBotExecution(repeatMid, 'BUY'), ['Tipo: Repetición', 'Repetición: compra 3 de 5', 'P/L neto acumulado de la sesión: -1.50% · -0.75 USDT']);
+  assert.deepEqual(describeBotExecution({ ...repeatMid, loopCumulativePnlUsdt: undefined }, 'BUY'),
+    ['Tipo: Repetición', 'Repetición: compra 3 de 5', 'P/L neto acumulado de la sesión: -1.50%']);
+  assert.deepEqual(describeBotExecution({ ...repeatMid, loopCumulativePnlPercent: '0', loopCumulativePnlUsdt: '0', feesComplete: false }, 'SELL'),
+    ['Tipo: Repetición', 'Repetición: venta 3 de 5 · sigue repitiendo', 'P/L neto acumulado de la sesión (estimado): 0.00% · 0.00 USDT']);
+
+  const repeatLast = { config: { symbol: 'FFUSDT', loop: true, loopMaxBuys: 5 }, loopBuyCount: 5, loopLimitReached: true } as Bot;
+  assert.deepEqual(describeBotExecution(repeatLast, 'BUY'), ['Tipo: Repetición', 'Repetición: última compra (5 de 5)']);
+  assert.deepEqual(describeBotExecution(repeatLast, 'SELL'), ['Tipo: Repetición', 'Última venta (5 de 5): alcanzó el máximo de compras']);
+
+  const stoppedLoss = { config: { symbol: 'FFUSDT', loop: true, loopMaxBuys: 5 }, loopBuyCount: 2, loopLossStopped: true } as Bot;
+  assert.deepEqual(describeBotExecution(stoppedLoss, 'SELL'), ['Tipo: Repetición', 'Última venta (2 de 5): detenida por pérdida acumulada']);
+
+  const stoppedRise = { config: { symbol: 'FFUSDT', loop: true }, loopBuyCount: 2, loopRiseStopped: true } as Bot;
+  assert.deepEqual(describeBotExecution(stoppedRise, 'SELL'), ['Tipo: Repetición', 'Última venta (compra 2): detenida por subida de la sesión']);
+
+  const store = new Store(':memory:');
+  try {
+    const now = Date.now();
+    store.set(TELEGRAM_SETTINGS_KEY, { revision: 'rev-1' });
+    // Manual buy and manual Asegurar tramos purchase are skipped.
+    store.telegramTrades.record('acct', { symbol: 'FFUSDT', orderId: 1, side: 'BUY', executedQty: '10', cummulativeQuoteQty: '100', updateTime: now } as Order);
+    store.telegramTrades.record('acct', { symbol: 'FFUSDT', orderId: 2, side: 'BUY', executedQty: '10', cummulativeQuoteQty: '100', updateTime: now } as Order,
+      { id: 'manual-1', manualPosition: true, config: { symbol: 'FFUSDT', stopProtection: {} } } as unknown as Bot);
+    assert.equal(store.telegramTrades.pending('acct', now).length, 0);
+
+    // User manual stop cancellation is skipped; insufficient-funds cancellation is recorded.
+    store.telegramTrades.recordCancellation('acct', { id: 'u1', userStopRequested: true, config: { symbol: 'FFUSDT', loop: true } } as unknown as Bot, 'Detención manual', now);
+    assert.equal(store.telegramTrades.pending('acct', now).length, 0);
+    store.telegramTrades.recordCancellation('acct', { ...repeatMid, id: 'c1', loopBuyCount: 2 }, 'Saldo disponible insuficiente', now);
+    const notices = store.telegramTrades.pending('acct', now);
+    assert.equal(notices.length, 1);
+    const text = await telegramTradeText({ tradeHistory: async () => ({ complete: true, trades: [] }) }, notices[0], false);
+    assert.match(text, /FF · Compra cancelada \/ repetición detenida/);
+    assert.match(text, /llevaba 2 de 5/);
+    assert.match(text, /P\/L neto acumulado de la sesión: -1\.50% · -0\.75 USDT/);
+    assert.match(text, /Motivo: Saldo disponible insuficiente/);
+  } finally { store.close(); }
 });

@@ -9,7 +9,8 @@ export function blocksPresetDeletion(bot:Bot):boolean {
 
 export type PresetGroup = 'scheduled' | 'immediate' | 'repeat';
 export function presetsInGroup<T extends RobotPreset>(presets:T[],group:PresetGroup):T[] {
-  return presets.filter(preset=>group==='repeat'?!!preset.config.loop:!preset.config.loop&&Boolean(preset.config.scheduledLocal)===(group==='scheduled'));
+  return presets.filter(preset=>!preset.config.marketStrategy&&(group==='repeat'?!!preset.config.loop:
+    !preset.config.loop&&Boolean(preset.config.scheduledLocal)===(group==='scheduled')));
 }
 
 export function applyFixedCapital(presets:RobotPreset[],capital:number):RobotPreset[] {

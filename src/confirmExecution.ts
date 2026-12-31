@@ -4,6 +4,8 @@ import type { ActivationProposal, ActivationSelection } from '../shared/activati
 import { chileScheduleLabel } from '../shared/schedule';
 import { api } from './api';
 import { currentProfileScope } from './profile-scope';
+import { strategyLabels } from '../shared/strategies/config';
+import { environmentName } from './ui-common';
 
 export type ConfirmationRow = Pick<RobotPreset, 'config' | 'environment' | 'afterSalePositionId' | 'afterSaleExternal'> & { id?: string };
 
@@ -48,6 +50,20 @@ export function buildExecutionReview(
 ): ExecutionReview {
   const { retry = false, afterSale = false, proposal } = options;
   const real = rows.filter(row => row.environment === 'real');
+  const strategies=proposal?.rows.filter(row=>row.strategy)??[];
+  if(strategies.length){
+    return {realCount:real.length,total:rows.length,fixedTotal:String(strategies[0].config.capital),percentCount:0,
+      header:'Revisar activación de estrategia',summary:'La solicitud se registra en cola y queda sujeta a la vigencia de la señal.',
+      accountLabel:proposal?.account? `Cuenta ${proposal.account}`:undefined,
+      deadlineLabel:`Señal vigente hasta ${formatInstantChile(new Date(strategies[0].strategy!.expiresAt).toISOString())}`,
+      rows:strategies.map(row=>{
+        const {rule,family}=row.strategy!;
+        return {key:row.id,symbol:row.config.symbol,environmentLabel:environmentName[row.environment],
+          amountLabel:`${row.config.capital} USDT${row.strategy!.quantity?' · Cantidad estimada '+row.strategy!.quantity:''}`,startLabel:`${strategyLabels[family]} · ${rule.kind==='range'?
+            `Piso ${rule.floor}, techo ${rule.ceiling}, zona hasta ${rule.zoneTop}`:`Mínimo ${rule.low}, referencia ${rule.reference}`}`,
+          exitLabel:`Trailing BUY ${row.config.entryTrailingPercent} % · Stop inicial ${row.config.exitPercent} % · Venta 100 % · ${row.config.stopProtection?.name??'Tramos'}`};
+      })};
+  }
   const fixed = real.filter(row => row.config.capitalMode === 'amount');
   const total = fixed.reduce((sum, row) => sum.plus(row.config.capital), new Decimal(0));
   const proposalReal = proposal?.rows.filter(row => row.environment === 'real') ?? [];
@@ -101,6 +117,7 @@ let pendingReview: Promise<boolean> | undefined;
 let pendingResolve: ((value: boolean) => void) | undefined;
 let reviewHostMounted = false;
 let reviewScopeAtOpen = '';
+let reviewingStrategy = false;
 
 export function registerExecutionReviewHost(mounted: boolean) {
   reviewHostMounted = mounted;
@@ -111,20 +128,24 @@ export function settleExecutionReview(value: boolean) {
   const resolve = pendingResolve;
   pendingResolve = undefined;
   pendingReview = undefined;
+  reviewingStrategy = false;
   resolve?.(value);
 }
 
 export async function confirmExecution(rows: ConfirmationRow[], retry = false, afterSale = false, proposal?: ActivationProposal): Promise<boolean> {
   const real = rows.filter(row => row.environment === 'real');
-  if (!real.length) return true;
-  if (pendingReview) return pendingReview;
+  const strategy=!!proposal?.rows.some(row=>row.strategy);
+  if (!real.length&&!strategy) return true;
+  if (pendingReview) return strategy||reviewingStrategy?false:pendingReview;
   if (!reviewHostMounted || typeof window === 'undefined') return false;
   const review = buildExecutionReview(rows, { retry, afterSale, proposal });
   reviewScopeAtOpen = currentProfileScope();
+  reviewingStrategy = strategy;
   pendingReview = new Promise<boolean>(resolve => {
     pendingResolve = (value) => {
       pendingResolve = undefined;
       pendingReview = undefined;
+      reviewingStrategy = false;
       resolve(value && currentProfileScope() === reviewScopeAtOpen);
     };
   });
@@ -133,11 +154,12 @@ export async function confirmExecution(rows: ConfirmationRow[], retry = false, a
 }
 
 export async function prepareAndConfirmActivation(selection: ActivationSelection): Promise<string | null | undefined> {
-  if (!Object.keys(selection.confirmedReal ?? {}).length) return undefined;
+  if (!Object.keys(selection.confirmedReal ?? {}).length&&!selection.strategyReviewId) return undefined;
   const proposal = await api<ActivationProposal>('/activations/prepare', selection);
   const rows = proposal?.rows;
   if (!proposal?.id || !Array.isArray(rows) || rows.length !== selection.ids.length ||
     selection.ids.some(id => !rows.some(row => row.id === id)) ||
+    (selection.strategyReviewId && rows.some(row=>!row.strategy||row.strategy.expiresAt<=Date.now())) ||
     Object.entries(selection.confirmedReal ?? {}).some(([id, version]) =>
       !rows.some(row => row.id === id && row.environment === 'real' && row.updatedAt === version && !!row.config))) {
     throw new Error('No se pudo comprobar la propuesta de activación.');

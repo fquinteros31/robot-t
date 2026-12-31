@@ -13,8 +13,21 @@ import { ActivationProposals, ExecutionConfirmationError, requirePresetConfirmat
 import { activationPending, type ActivationProposal, type ActivationReceipt } from '../shared/activations';
 import { createHistoryReader, deleteCancelledHistory, deleteFinishedHistory, removeStoppedTracking } from './history';
 import { registerHistoryRoutes } from './routes/history';
+import { registerMarketReports } from './routes/market-reports';
+import { registerMarketSnapshotRoutes } from './routes/market-snapshots';
+import { registerMarketCaseRoutes } from './routes/market-cases';
+import { registerOpportunityRoutes } from './routes/opportunities';
+import type { OpportunityJobs } from './opportunity-jobs';
+import { MarketCases } from './market-cases';
 import { registerDiagnosticsRoutes, registerSystemRoutes } from './routes/system';
 import { registerBacktestRoutes } from './routes/backtest';
+import { strategyOriginSchema } from './backtest-validation';
+import { StrategyAdmission, assertStrategyAuthorization, assertStrategyEnabled } from './strategy-admission';
+import { researchSignature } from './strategy-evidence';
+import { STRATEGY_IDS } from '../shared/strategies/research-plan';
+import { strategyFromProposal, marketStrategySchema, strategyRequest, strategyRule } from '../shared/strategies/config';
+import { strategyRequestSchema } from '../shared/strategies/parameters';
+import { STRATEGY_DISABLED, type StrategyAuthorization, type StrategyCapabilities } from '../shared/strategies/transition';
 import { registerPresetRoutes } from './routes/presets';
 import express from 'express';
 import helmet from 'helmet';
@@ -46,7 +59,7 @@ import { BackgroundPausedError, maintenanceSafety, type BackgroundGate } from '.
 import { ServiceDrainingError, type ServiceLifecycle } from './service-drain';
 import type { Backups } from './backups';
 import type { RuntimeHealth } from './runtime-health';
-import { coinProtectionKey, expandProtectionTiers, manualStopChangeSchema, STOP_PROFILES_KEY, stopProtectionProfileSchema, type StopProtectionProfile } from '../shared/stop-protection';
+import { coinProtectionKey, expandProtectionTiers, manualStopChangeSchema, positionProfileSelectionSchema, STOP_PROFILES_KEY, stopProtectionProfileSchema, type StopProtectionProfile } from '../shared/stop-protection';
 import { MIN_PROTECTION_ALERT_PERCENT, MAX_PROTECTION_ALERT_PERCENT } from '../shared/protection-activity';
 import { normalizeSymbol } from '../shared/symbol';
 import { ReadBudgetError, withReadBudget } from './read-budget';
@@ -65,6 +78,7 @@ import { isAdmissionBlockedError, isEntryPauseError, publicAdmissionState, resum
 import { registerEarlySeparatedRoutes, registerLateSeparatedRoutes, separatedModeGuard } from './separated-routes';
 import type { EngineSendClient } from './engine-read';
 import type { EngineScope } from './worker-access';
+import type { SnapshotJobs } from './snapshot-jobs';
 
 
 export interface AppDependencies {
@@ -76,6 +90,9 @@ export interface AppDependencies {
   bstocksReader: BStocksReader;
   probabilityReader: ProbabilityReader;
   historyCache: BacktestHistoryCache;
+  reportDirectory: string;
+  snapshotJobs: SnapshotJobs;
+  opportunityJobs: OpportunityJobs;
   optimizationJobs: OptimizationJobs;
   backtestQueue: BacktestWorkQueue;
   request: typeof fetch;
@@ -105,7 +122,7 @@ export interface AppDependencies {
 
 export function createApp({
   store, runtime, health, backups, backgroundGate, bstocksReader, probabilityReader,
-  historyCache, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
+  historyCache, reportDirectory, snapshotJobs, opportunityJobs, optimizationJobs, backtestQueue, request, credentialGateway, allowedOrigins, staticDirectory,
   lifecycle, onShutdown, telegram, unprotectedSpot, credentialRotation, accessMode='local', auth, registryProfileId='personal', actionApproval,
   separatedMode: separatedModeOption, privateEngineClient, resolveEngineScope: resolveEngineScopeOption,
 }: AppDependencies) {
@@ -185,6 +202,11 @@ export function createApp({
     });
   }
   async function playPreset(preset:RobotPreset,requestId:string=randomUUID(),prepared=false,startDeadlineAt?:string){
+    if(preset.config.marketStrategy){
+      const engine=runtime.get(preset.environment), current=store.preset(preset.id);
+      assertStrategyEnabled(!separatedMode&&engine.strategyMonitor.canActivate(preset.environment,preset.config.marketStrategy.kind));
+      assertStrategyAuthorization(preset.strategyAuthorization,current,engine.effectiveStrategyConfig(current.config),engine.profileKey(),Date.now());
+    }
     if(preset.afterSalePositionId||preset.afterSaleExternal)throw new Error('Este robot está configurado para esperar una venta. Inícialo mediante su opción de espera');
     const activate=async()=>{
       const waiting=store.preset(preset.id).afterSale;
@@ -195,7 +217,7 @@ export function createApp({
       store.event(preset.id,'PRESET_PLAY_REQUESTED');
       if(preset.config.loop)store.updatePresetState(preset.id,current=>({...current,loopEnabled:true,loopStartingActivationId:requestId,loopRetryAt:undefined,loopRetryCount:undefined,loopError:undefined}),'ROBOT_LOOP_ENABLED');
       try{
-        const created=await runtime.get(preset.environment).create(configSchema.parse(prepared?withoutInactiveRise(preset.config):executionConfig(preset.config)),requestId,preset.id,undefined,undefined,startDeadlineAt);
+        const created=await runtime.get(preset.environment).create(configSchema.parse(prepared?withoutInactiveRise(preset.config):executionConfig(preset.config)),requestId,preset.id,undefined,undefined,startDeadlineAt,undefined,preset.strategyAuthorization);
         if(preset.config.loop&&store.findBot(requestId))store.updatePresetState(preset.id,current=>current.loopStartingActivationId===requestId?{...current,loopStartingActivationId:undefined}:current);
         return created;
       }catch(e){
@@ -806,8 +828,15 @@ export function createApp({
   if(telegram){
     app.get('/api/settings/telegram',(_req,res)=>res.json(telegram.settings()));
     app.put('/api/settings/telegram',(req,res)=>{
-      if(remoteAccess)return res.status(409).json({code:'TELEGRAM_PAIRING_REQUIRED',error:'Verifica el chat con el código de Telegram antes de activar las alertas.'});
-      res.json(telegram.save(telegramSettingsSchema.parse(req.body)));
+      const parsed=telegramSettingsSchema.parse(req.body);
+      const current=telegram.settings();
+      const sameDestination=!parsed.token&&(!parsed.chatId||parsed.chatId===current.chatId);
+      if(remoteAccess){
+        if(!current.configured||!sameDestination)return res.status(409).json({code:'TELEGRAM_PAIRING_REQUIRED',error:'Verifica el chat con el código de Telegram antes de activar las alertas.'});
+        res.json(telegram.savePreferences({stepPercent:parsed.stepPercent,summaryWindows:parsed.summaryWindows}));
+        return;
+      }
+      res.json(telegram.save(parsed));
     });
     app.delete('/api/settings/telegram',(_req,res)=>res.json(telegram.remove()));
     app.post('/api/settings/telegram/test',async(req,res)=>res.json(await telegram.test(telegramTestSchema.parse(req.body??{}))));
@@ -917,7 +946,11 @@ export function createApp({
   });
   app.put('/api/stop-protection/positions/:id/profile',async(req,res)=>{
     const id=z.uuid().parse(req.params.id);
-    res.json(await runtime.botEngine(id).setPositionProtectionProfile(id,stopProtectionProfileSchema.parse(req.body)));
+    const change=z.union([positionProfileSelectionSchema,stopProtectionProfileSchema]).parse(req.body);
+    const engine=runtime.botEngine(id);
+    res.json('profileId' in change
+      ?await engine.selectPositionProtectionProfile(id,change)
+      :await engine.setPositionProtectionProfile(id,change));
   });
   const credentialSchema=z.object({apiKey:z.string().min(16).max(256).regex(/^[A-Za-z0-9]+$/),apiSecret:z.string().min(16).max(256).regex(/^[A-Za-z0-9]+$/),environment:z.enum(['testnet','real'])}).strict();
   const binanceChangeSchema=credentialSchema.extend({intent:z.enum(['initial','replace','recover'])}).strict();
@@ -999,7 +1032,73 @@ export function createApp({
     const price=await runtime.get(selected(req.query.environment)).historicalMinimum(symbol,days);
     res.json({price});
   });
-  registerBacktestRoutes(app,{backtestQueue,optimizationJobs,request,historyCache,backgroundGate});
+  registerBacktestRoutes(app,{backtestQueue,optimizationJobs,request,historyCache,backgroundGate,
+    async simulateStrategy(body,signal){
+      if(separatedMode)throw new Error('Disponible solo en modo local.');
+      const config=runtime.get(body.environment).effectiveStrategyConfig(body.config);
+      if(!config.marketStrategy)throw new Error('Selecciona una familia de estrategia.');
+      let fixed;
+      if(body.mode==='signal'){
+        if(!body.origin)throw new Error('Selecciona una señal guardada.');
+        const {result}=await opportunityJobs.detail(body.origin.jobId,body.origin.resultId);
+        const assessment=result.assessments.find(row=>row.strategyId===body.origin!.family);
+        if(result.symbol!==config.symbol||!assessment?.configuration||assessment.decision?.signal!=='ready'||
+          researchSignature(strategyFromProposal(assessment.configuration,assessment.decision.rule))!==researchSignature(config.marketStrategy)||
+          assessment.configuration.params.entryTrailingPercent!==config.entryTrailingPercent||
+          assessment.configuration.params.exitPercent!==config.exitPercent)
+          throw new Error('La configuración cambió. Usa Evaluar la estrategia para simular los parámetros editados.');
+        fixed=assessment.decision;
+      }
+      return opportunityJobs.simulate(config,body.from,body.end,body.costPerSidePct,body.delaySeconds,signal,fixed,body.mode==='shadow');
+    }});
+  registerMarketReports(app,{store,reportDirectory,backtestQueue,request,historyCache,backgroundGate,profileFor:environment=>runtime.profileFor(environment)});
+  const marketCases=new MarketCases(reportDirectory,snapshotJobs);
+  registerMarketSnapshotRoutes(app,{snapshotJobs,marketCases});
+  registerMarketCaseRoutes(app,marketCases);
+  registerOpportunityRoutes(app,opportunityJobs);
+  const strategyAdmission=new StrategyAdmission();
+  app.get('/api/market-strategies/capabilities',(_req,res)=>{
+    const enabled=(environment:Environment)=>separatedMode?[]:STRATEGY_IDS.filter(family=>
+      runtime.get(environment).strategyMonitor.canActivate(environment,family));
+    const capabilities:StrategyCapabilities={canReadReports:!separatedMode,canResearch:!separatedMode,
+      canSimulateStrategy:!separatedMode,canObserveLive:!separatedMode,canActivateStrategy:{demo:enabled('demo'),testnet:[],real:[]},
+      reason:separatedMode?'Disponible solo en modo local.':STRATEGY_DISABLED};
+    res.json(capabilities);
+  });
+  app.post('/api/market-strategies/observe',(req,res)=>{
+    if(separatedMode)throw new Error('Disponible solo en modo local.');
+    const body=z.object({symbol:z.string().regex(/^[A-Z0-9]{1,36}USDT$/),marketStrategy:marketStrategySchema,
+      entryTrailingPercent:z.number(),exitPercent:z.number(),costPerSidePct:z.number().min(0).max(5)}).strict().parse(req.body);
+    const selection=strategyRequestSchema.parse(strategyRequest(body));
+    res.setHeader('Cache-Control','no-store');
+    res.json(opportunityJobs.observeLive(body.symbol,selection,body.costPerSidePct,strategyRule(body.marketStrategy)));
+  });
+  app.post('/api/market-strategies/review',async(req,res)=>{
+    const {presetId,origin}=z.object({presetId:z.uuid(),origin:strategyOriginSchema}).strict().parse(req.body);
+    const preset=store.preset(presetId), engine=runtime.get(preset.environment), family=preset.config.marketStrategy;
+    if(!family||family.kind!==origin.family)throw new ExecutionConfirmationError('La familia cambió. Vuelve a revisar.');
+    assertStrategyEnabled(!separatedMode&&engine.strategyMonitor.canActivate(preset.environment,family.kind));
+    assertPresetAvailable(preset.id);
+    const {result,evidence}=await opportunityJobs.detail(origin.jobId,origin.resultId);
+    const candidate=result.assessments.find(row=>row.strategyId===family.kind&&row.status==='candidate');
+    const proof=evidence.find(row=>row.id===candidate?.evidenceId);
+    const effective=engine.effectiveStrategyConfig(preset.config);
+    if(!candidate?.configuration||!candidate.decision?.rule||!proof?.candidate||!proof.verification||result.symbol!==effective.symbol||
+      effective.loop||proof.profile.capitalUsdt!==effective.capital||
+      researchSignature(expandProtectionTiers(proof.protection.tiers))!==researchSignature(expandProtectionTiers(effective.stopProtection!.tiers))||
+      researchSignature(strategyFromProposal(candidate.configuration,candidate.decision.rule))!==researchSignature(family)||
+      candidate.configuration.params.entryTrailingPercent!==effective.entryTrailingPercent||
+      candidate.configuration.params.exitPercent!==effective.exitPercent)
+      throw new ExecutionConfirmationError('La evidencia debe corresponder al par, monto, parámetros y tramos vigentes.');
+    const preview=await engine.preview(effective);
+    const decision=engine.strategySignal(effective);
+    if(!decision||preview.marketDigest!==proof.filterSignature||
+      researchSignature(decision.rule)!==researchSignature(candidate.decision.rule))
+      throw new ExecutionConfirmationError('Cambió la señal o los filtros. Actualiza el resultado y vuelve a revisar.');
+    const review=strategyAdmission.issue({preset,effectiveConfig:effective,marketDigest:preview.marketDigest,
+      ledgerScope:engine.profileKey(),decision,evidenceId:proof.id,quantity:preview.quantity});
+    res.json({reviewId:review.reviewId,expiresAt:review.expiresAt,quantity:preview.quantity});
+  });
   const operations=new ActivationOperations(store,activationQueue);
   runtime.activationPreparing=environment=>operations.environmentBusy(environment);
   app.get('/api/activations',(_req,res)=>res.json(activationQueue.list()));
@@ -1043,7 +1142,7 @@ export function createApp({
     res.status(202).json(afterSaleStarts.arm(positionId,preset.id));
   });
   app.post('/api/presets/:id/after-sale/cancel',(req,res)=>res.json(afterSaleStarts.cancel(z.uuid().parse(req.params.id))));
-  const activationSchema=z.object({ids:z.array(z.uuid()).min(1).max(500),confirmedReal:z.record(z.uuid(),z.string()).optional(),retryNow:z.literal(true).optional(),maxStartTime:z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/).optional()}).strict();
+  const activationSchema=z.object({ids:z.array(z.uuid()).min(1).max(500),confirmedReal:z.record(z.uuid(),z.string()).optional(),retryNow:z.literal(true).optional(),maxStartTime:z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/).optional(),strategyReviewId:z.uuid().optional()}).strict();
   const proposals=new ActivationProposals();
   function prepareActivation(body:z.infer<typeof activationSchema>){
     if(body.maxStartTime&&!body.retryNow)throw new Error('La hora máxima solo se aplica a Reintentar ahora');
@@ -1051,6 +1150,21 @@ export function createApp({
     if(body.retryNow&&body.ids.length!==1)throw new Error('Reintentar ahora admite un robot por solicitud');
     const ids=[...new Set(body.ids)];
     const presets=ids.map(id=>store.preset(id));
+    let authorization:StrategyAuthorization|undefined;
+    if(presets.some(preset=>preset.config.marketStrategy)||body.strategyReviewId){
+      const preset=presets[0],family=preset.config.marketStrategy;
+      if(presets.length!==1||body.ids.length!==1||!family||body.retryNow||waitsForSale(preset))
+        throw new ExecutionConfirmationError('Las estrategias requieren una revisión individual.');
+      const engine=runtime.get(preset.environment);
+      assertStrategyEnabled(!separatedMode&&engine.strategyMonitor.canActivate(preset.environment,family.kind));
+      authorization=strategyAdmission.read(body.strategyReviewId,preset,engine.effectiveStrategyConfig(preset.config),engine.profileKey());
+      const current=engine.strategySignal(preset.config);
+      if(current?.signal!=='ready'||researchSignature(current.rule)!==researchSignature(authorization.decision.rule))
+        throw new ExecutionConfirmationError('Cambió la señal. Actualiza y vuelve a revisar.');
+      if(store.liveBots().some(bot=>bot.environment===preset.environment&&engine.visibleBot(bot)&&bot.config.symbol===preset.config.symbol&&isActiveRun(bot))||
+        activationQueue.list().some(job=>job.presetId!==preset.id&&job.environment===preset.environment&&job.symbol===preset.config.symbol&&activationPending(job)))
+        throw new ExecutionConfirmationError('Ya hay una ejecución o activación pendiente para este par.');
+    }
     for(const preset of presets)assertPresetAvailable(preset.id);
     for(const preset of presets){
       const confirmed=body.confirmedReal?.[preset.id];
@@ -1064,14 +1178,16 @@ export function createApp({
     const waitingForSale=startPresets.filter(waitsForSale);
     if(body.retryNow&&waitingForSale.length)throw new Error('Este robot espera una compra manual; usa Play para confirmar la espera');
     for(const preset of waitingForSale)afterSaleStarts.validateSelection(preset);
-    const prepared=startPresets.filter(preset=>!waitsForSale(preset)).map(preset=>body.retryNow?prepareImmediateRetry(preset,store.bots(),activationQueue.list()):({...preset,config:executionConfig(preset.config)}));
+    const prepared=startPresets.filter(preset=>!waitsForSale(preset)).map(preset=>body.retryNow?prepareImmediateRetry(preset,store.bots(),activationQueue.list()):({...preset,config:executionConfig(preset.config),...(authorization?{strategyAuthorization:authorization}:{})}));
     for(const preset of prepared)if(preset.config.scheduledLocal&&Date.parse(chileToUtc(preset.config.scheduledLocal))<=Date.now())throw new Error(`La hora programada de ${preset.config.symbol} ya pasó hoy en Chile. Ajusta el horario antes de Play.`);
     const waitingIds=new Set(waitingForSale.map(preset=>preset.id));
     const perPreset=new Map([...waitingForSale,...prepared].map(preset=>[preset.id,preset]));
     const rows:ActivationProposal['rows']=presets.map(original=>{
       const preset=perPreset.get(original.id)!;
       return {
-        id:preset.id,environment:preset.environment,config:preset.config,updatedAt:original.updatedAt,
+        id:preset.id,environment:preset.environment,config:authorization?runtime.get(preset.environment).effectiveStrategyConfig(preset.config):preset.config,updatedAt:original.updatedAt,
+        ...(authorization?{strategy:{family:authorization.decision.strategyId,revision:authorization.revision,expiresAt:authorization.expiresAt,
+          capital:preset.config.capital,rule:authorization.decision.rule!,evidenceId:authorization.evidenceId,quantity:authorization.quantity}}:{}),
         effectiveStart:waitingIds.has(preset.id)?'afterSale':preset.config.scheduledLocal?'scheduled':'now',
         linkedSaleAlreadyCompleted:waitsForSale(original)&&!waitingIds.has(preset.id)?true:undefined,
       };
@@ -1083,9 +1199,9 @@ export function createApp({
     }
     const accountState=JSON.stringify(accountSnapshot());
     return {
-      presets,prepared,waitingForSale,startDeadlineAt,real,
+      presets,prepared,waitingForSale,startDeadlineAt,real,authorization,
       proposal:{rows,startDeadlineAt,maxStartTime:body.maxStartTime,account:real.length?runtime.profiles().find(profile=>profile.environment==='real')?.apiKey??null:null},
-      snapshot:[presets,rows,startDeadlineAt,!!body.retryNow,accountState],
+      snapshot:[presets,rows,startDeadlineAt,!!body.retryNow,accountState,authorization],
       validateRemaining(remaining:RobotPreset[]){
         if(JSON.stringify(accountSnapshot())!==accountState)throw new ExecutionConfirmationError();
         for(const preset of remaining){
@@ -1096,7 +1212,7 @@ export function createApp({
   }
   app.post('/api/activations/prepare',(req,res)=>{
     const plan=prepareActivation(activationSchema.parse(req.body));
-    res.json(proposals.issue(plan.proposal,plan.snapshot));
+    res.json(proposals.issue(plan.proposal,plan.snapshot,plan.authorization?.expiresAt));
   });
   app.post('/api/activations',async(req,res)=>{
     const {proposalId,operationId,...body}=activationSchema.extend({
@@ -1115,7 +1231,8 @@ export function createApp({
       let preflightError:unknown;
       try{
         plan=prepareActivation(body);
-        if(plan.real.length||proposalId)proposals.consume(proposalId,plan.snapshot);
+        if(plan.real.length||proposalId||plan.authorization)proposals.consume(proposalId,plan.snapshot);
+        if(plan.authorization)strategyAdmission.consume(plan.authorization.reviewId);
         activationQueue.reserve(operationId,plan.prepared.filter(preset=>!existingJobs.has(preset.id)).length);
       }catch(error){preflightError=error;}
 
@@ -1153,7 +1270,8 @@ export function createApp({
                 reservation:operationId,
                 write:jobs=>operations.write(operationId,jobs.map(job=>{
                   const row=rows.get(job.presetId)!;
-                  return {...row,activationId:job.id,state:job.id===row.activationId?'queued':'existing'};
+                  const strategy=plan.proposal.rows.find(entry=>entry.id===row.presetId)?.strategy;
+                  return {...row,activationId:job.id,state:job.id===row.activationId?'queued':'existing',...(strategy?{strategy}:{})};
                 })),
               });
             }catch(error){reject(prepared.map(preset=>rows.get(preset.id)!),error);}
@@ -1168,6 +1286,7 @@ export function createApp({
     }
     const plan=prepareActivation(body);
     const {prepared,waitingForSale,startDeadlineAt}=plan;
+    if(plan.authorization)throw new ExecutionConfirmationError('La activación de estrategias requiere un recibo de operación.');
     if(plan.real.length||proposalId)proposals.consume(proposalId,plan.snapshot);
     if(body.retryNow)store.event(prepared[0].id,'PRESET_IMMEDIATE_RETRY_REQUESTED');
     for(const preset of waitingForSale){
@@ -1250,5 +1369,5 @@ export function createApp({
       error:payloadTooLarge?'El cuerpo de la solicitud supera el límite de 512 KiB. Reduce el tamaño del archivo e inténtalo de nuevo.':error instanceof z.ZodError?error.issues.map(i=>i.path[0]==='presets'&&typeof i.path[1]==='number'?`Fila ${i.path[1]+1} · ${i.path.slice(2).join('.')}: ${i.message}`:i.message).join('\n'):error instanceof Error?error.message:'Error interno',
     });
   });
-  return { app, activationQueue, afterSaleStarts, dispose:()=>{admissionSubscription?.();} };
+  return { app, activationQueue, afterSaleStarts, dispose:()=>{admissionSubscription?.(); snapshotJobs.dispose();} };
 }

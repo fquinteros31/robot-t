@@ -112,7 +112,7 @@ export function useActivations(refresh:()=>Promise<void>){
     if(!hasUnconfirmed)return;
     return startVisualPolling({intervalMs:2000,keepWhenHidden:true,run:async()=>{await readReceipts();return true;}});
   },[hasUnconfirmed,readReceipts]);
-  const enqueue=async(presets:RobotPresetView[],retryNow=false,maxStartTime?:string)=>{
+  const enqueue=async(presets:RobotPresetView[],retryNow=false,maxStartTime?:string,strategyReviewId?:string)=>{
     const scope=currentProfileScope();
     const unresolved=new Set(pendingActivations().flatMap(operation=>operation.rows.map(row=>row.presetId)));
     const selected=presets.filter(p=>!reserved.current.has(p.id)&&!unresolved.has(p.id));if(!selected.length)return;
@@ -120,7 +120,7 @@ export function useActivations(refresh:()=>Promise<void>){
     setError('');for(const p of selected){reserved.current.add(p.id);submitting.current.add(p.id);}
     const optimistic:ActivationJob[]=selected.map(p=>({id:`pending-${p.id}`,presetId:p.id,symbol:p.config.symbol,environment:p.environment,status:'queued',createdAt:new Date().toISOString()}));
     try{
-      const selection:ActivationSelection={ids:selected.map(p=>p.id),...(real.length?{confirmedReal:Object.fromEntries(real.map(p=>[p.id,p.updatedAt]))}:{}),...(retryNow?{retryNow:true,...(maxStartTime?{maxStartTime}:{})}:{})};
+      const selection:ActivationSelection={ids:selected.map(p=>p.id),...(real.length?{confirmedReal:Object.fromEntries(real.map(p=>[p.id,p.updatedAt]))}:{}),...(retryNow?{retryNow:true,...(maxStartTime?{maxStartTime}:{})}:{}),...(strategyReviewId?{strategyReviewId}:{})};
       const proposalId=await prepareAndConfirmActivation(selection);
       if(proposalId===null){for(const p of selected)reserved.current.delete(p.id);return;}
       setJobs(previous=>[...previous,...optimistic]);

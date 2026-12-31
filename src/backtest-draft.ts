@@ -81,7 +81,7 @@ export function switchRepeat(config:BotConfig,enabled:boolean):BotConfig{
     cancelRiseMode:undefined,cancelOpenDropMode:undefined,cancelDropPercent:undefined,
     pursuitOnly:undefined,pursuit:undefined,pullback:undefined,secondOpportunity:undefined};
   return {...config,loop:false,nearLow:undefined,loopMaxLossPercent:undefined,
-    loopEntryTimeoutSeconds:undefined,loopMaxBuys:undefined,loopBuyWaitMinutes:undefined,
+    loopEntryTimeoutSeconds:undefined,loopMaxBuys:undefined,loopBuyWaitMinutes:undefined,loopReentry:undefined,
     loopActivationDropPercent:undefined,loopStopRisePercent:undefined,
     loopDropReference:undefined,loopDropWindowMinutes:undefined,cancelDropPercent:3};
 }

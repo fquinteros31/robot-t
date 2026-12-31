@@ -67,12 +67,14 @@ export function registerPresetRoutes(app: Express, deps: PresetRoutesDeps) {
   app.delete('/api/presets', async (req, res) => { const scope = z.enum(['scheduled', 'immediate', 'repeat']).parse(req.query.scope); const body = z.object({ expected: z.array(z.object({ id: z.uuid(), revision: z.number().int().nonnegative() }).strict()).min(1).max(500) }).strict().parse(req.body ?? {}); res.json({ deleted: deletePresetGroup(store, scope, new Set([...queuedPresetIds(), ...busyPresetIds()]), body.expected) }); });
   app.post('/api/presets/import/preview', (req, res) => {
     const parsed = z.object({ presets: z.array(presetSchema).min(1).max(500) }).strict().parse(req.body).presets;
+    if(parsed.some(row=>row.config.marketStrategy))throw new Error('El importador clásico no admite familias de estrategia.');
     const rows = parsed.map(({ revision: _rev, ...row }) => ({ ...row, config: storedConfig(row.config) }));
     const jsonBytes = Buffer.byteLength(JSON.stringify({ presets: parsed }), 'utf8');
     res.json(buildImportPreview(store, rows, { queuedPresetIds: queuedPresetIds(), busyPresetIds: busyPresetIds(), jsonBytes }));
   });
   app.post('/api/presets/import', async (req, res) => {
     const body = z.object({ presets: z.array(presetSchema).min(1).max(500), expected: expectedImportSchema }).strict().parse(req.body);
+    if(body.presets.some(row=>row.config.marketStrategy))throw new Error('El importador clásico no admite familias de estrategia.');
     const rows = body.presets.map(({ revision: _rev, ...row }) => ({ ...row, config: storedConfig(row.config) }));
     const jsonBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
     const result = await importPresetsAtomic(store, rows, {

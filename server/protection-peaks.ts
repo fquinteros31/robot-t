@@ -7,6 +7,20 @@ export function purchaseTime(bot:Bot){
   return Date.parse(bot.entryConfirmedAt??bot.exitConfirmedAt??bot.updatedAt);
 }
 
+export function recordTrailingPeak(bot:Bot, high:string, at:number, through?:number){
+  const order=bot.exitOrder,state=bot.stopProtection;
+  const startedAt=order?.trailingTime;
+  if(!state||!order||!startedAt||!Number.isFinite(startedAt)||startedAt<0||
+    !(Number(order.trailingDelta??bot.exitParams?.trailingDelta)>0)||
+    !['NEW','PARTIALLY_FILLED'].includes(order.status)||at<startedAt||!Number.isFinite(at))return;
+  const previous=state.trailingPeak;
+  const scoped=previous?.orderId===order.orderId&&previous.startedAt===startedAt?previous:undefined;
+  state.trailingPeak={
+    orderId:order.orderId,startedAt,high:scoped&&D(scoped.high).gt(high)?scoped.high:high,
+    historyThrough:through??scoped?.historyThrough,
+  };
+}
+
 /** Exact coverage after purchase, with complete aggregate candles and exact second edges. */
 export async function readProtectionPeak(start:number,end:number,
   load:(start:number,end:number,interval:'1s'|'1m'|'1h')=>Promise<HighPricePoint[]>){

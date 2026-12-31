@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
-  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MIN_TELEGRAM_STEP, type TelegramAlertOutcomeKind, type TelegramAlertOutcomeStatus, type TelegramAlertSettings,
+  DEFAULT_TELEGRAM_STEP, MAX_TELEGRAM_STEP, MAX_TELEGRAM_SUMMARY_WINDOWS, MIN_TELEGRAM_STEP,
+  type TelegramAlertOutcomeKind, type TelegramAlertOutcomeStatus, type TelegramAlertSettings, type TelegramSummaryWindow,
 } from '../shared/telegram-alerts';
 import { api, getClientSession } from './api';
 import {
@@ -21,7 +22,18 @@ const kindLabels: Record<TelegramAlertOutcomeKind, string> = {
   level: 'aviso de nivel o tramo',
   test: 'mensaje de prueba',
   health: 'salud de la conexión',
+  summary: 'resumen programado',
 };
+const DEFAULT_SUMMARY_PRESETS: Array<{ start: string; end: string }> = [
+  { start: '09:00', end: '23:59' },
+  { start: '00:00', end: '08:59' },
+  { start: '09:00', end: '19:00' },
+];
+function newSummaryId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+    : `w${Date.now().toString(36)}`;
+}
 const reasonLabels: Record<string, string> = {
   ok: 'Telegram confirmó la entrega.',
   unconfirmed: 'Telegram no confirmó el envío; revisa el chat antes de reenviar a mano.',
@@ -35,6 +47,7 @@ export function TelegramAlertSettingsCard() {
   const [token, setToken] = useState('');
   const [chatId, setChatId] = useState('');
   const [step, setStep] = useState(String(DEFAULT_TELEGRAM_STEP));
+  const [summaryWindows, setSummaryWindows] = useState<TelegramSummaryWindow[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -49,6 +62,7 @@ export function TelegramAlertSettingsCard() {
     // The summary never shows the full chat: keep only the masked label.
     setChatId(telegramChatLabel(saved));
     setStep(String(saved.stepPercent));
+    setSummaryWindows(saved.summaryWindows ?? []);
   }, []);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -163,7 +177,45 @@ export function TelegramAlertSettingsCard() {
     }
   }
 
+  async function savePreferences(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      const saved = await api<TelegramAlertSettings>(path, {
+        stepPercent: Number(step),
+        summaryWindows,
+      }, 'PUT');
+      applySettings(saved);
+      setNotice('Ajustes de alertas guardados.');
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addSummaryWindow() {
+    if (summaryWindows.length >= MAX_TELEGRAM_SUMMARY_WINDOWS) return;
+    const preset = DEFAULT_SUMMARY_PRESETS[summaryWindows.length] ?? { start: '09:00', end: '23:59' };
+    setSummaryWindows(current => [...current, { id: newSummaryId(), ...preset, enabled: true }]);
+  }
+
+  function updateSummaryWindow(id: string, patch: Partial<TelegramSummaryWindow>) {
+    setSummaryWindows(current => current.map(item => item.id === id ? { ...item, ...patch } : item));
+  }
+
+  function removeSummaryWindow(id: string) {
+    setSummaryWindows(current => current.filter(item => item.id !== id));
+  }
+
   const destination = { chatId: chatId.trim(), ...(token.trim() ? { token: token.trim() } : {}) };
+  const invalidSummary = summaryWindows.some(window => !window.start || !window.end || window.start === window.end);
+  const preferencesDirty = Boolean(settings?.configured && (
+    Number(step) !== settings.stepPercent ||
+    JSON.stringify(summaryWindows) !== JSON.stringify(settings.summaryWindows ?? [])
+  ));
   const dirty = Boolean(destination.token || destination.chatId !== settings?.chatId || Number(step) !== settings?.stepPercent);
   const canTest = /^-?[1-9]\d{0,18}$/.test(destination.chatId) && Boolean(settings?.configured || destination.token);
   return <section className="settings-card" aria-label="Alertas de Telegram">
@@ -187,8 +239,32 @@ export function TelegramAlertSettingsCard() {
         <span>Bot <strong>Token ingresado (oculto)</strong></span>
         <span>Paso del P/L <strong>{settings.stepPercent}%</strong></span>
       </div>
+      <form onSubmit={savePreferences}>
+        <fieldset disabled={busy}>
+          <label className="field">Paso del P/L (%)<input type="number" min={MIN_TELEGRAM_STEP} max={MAX_TELEGRAM_STEP} step="0.01" required value={step} onChange={event => setStep(event.target.value)}/></label>
+          <p className="hint">Se avisa cada vez que una compra sube o baja ese porcentaje. Puedes editarlo sin volver a ingresar el token ni el Chat ID.</p>
+          <div style={{ marginTop: 12 }}>
+            <strong>Resúmenes programados (hora de Chile · Binance Real)</strong>
+            <p className="hint">Configura hasta {MAX_TELEGRAM_SUMMARY_WINDOWS} rangos diarios. Al cerrar cada rango se envía ganancias, pérdidas, resultado final por moneda y compras activas (o «Sin actividad» si no hubo movimientos ni posiciones).</p>
+            {summaryWindows.map(window => <div key={window.id} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 8 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <input type="checkbox" checked={window.enabled} onChange={event => updateSummaryWindow(window.id, { enabled: event.target.checked })}/>
+                Activo
+              </label>
+              <label className="field" style={{ margin: 0 }}>Desde<input type="time" required value={window.start} onChange={event => updateSummaryWindow(window.id, { start: event.target.value })}/></label>
+              <label className="field" style={{ margin: 0 }}>Hasta<input type="time" required value={window.end} onChange={event => updateSummaryWindow(window.id, { end: event.target.value })}/></label>
+              <button type="button" className="text-danger" onClick={() => removeSummaryWindow(window.id)}>Quitar</button>
+            </div>)}
+            {invalidSummary && <p className="hint">Cada resumen debe tener una hora de inicio y fin distintas.</p>}
+            <div className="settings-actions" style={{ marginTop: 8 }}>
+              <button type="button" className="button secondary" disabled={summaryWindows.length >= MAX_TELEGRAM_SUMMARY_WINDOWS} onClick={addSummaryWindow}>Agregar resumen ({summaryWindows.length}/{MAX_TELEGRAM_SUMMARY_WINDOWS})</button>
+              <button className="button primary" disabled={!preferencesDirty || invalidSummary}>Guardar ajustes</button>
+            </div>
+          </div>
+        </fieldset>
+      </form>
       <p className="hint">Este destino está vinculado solo a tu perfil actual; cambiar de perfil no comparte este chat ni este bot.</p>
-      <p className="hint">Ya hay una configuración de Telegram ingresada y activa. Para agregar una nueva, elimina primero la configuración actual.</p>
+      <p className="hint">Para cambiar el bot o el Chat ID, elimina primero la configuración actual.</p>
       {deleting ? <div className="inline-confirm"><span>¿Eliminar la configuración de Telegram?</span><button className="button danger" disabled={busy} onClick={() => void remove()}>Confirmar eliminación</button><button className="button secondary" disabled={busy} onClick={() => setDeleting(false)}>Volver</button></div>
         : <div className="settings-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => void test()}>Enviar mensaje de prueba</button><button type="button" className="text-danger" disabled={busy} onClick={() => setDeleting(true)}>Eliminar configuración de Telegram</button></div>}
     </> : pairing ? <form onSubmit={save}>

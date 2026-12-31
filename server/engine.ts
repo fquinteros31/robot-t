@@ -35,21 +35,28 @@ import { isTransientError, retryDelay } from './transient-error';
 import { chileToUtc, START_GRACE_MS } from '../shared/schedule';
 import { randomUUID } from 'node:crypto';
 import Decimal from 'decimal.js';
-import type { Account, Bot, BotConfig, EntryStrategy, Dashboard, Fill, Order, SymbolInfo } from '../shared/types';
+import type { Account, Bot, BotConfig, EntryStrategy, Dashboard, Fill, Order, RobotPreset, SymbolInfo } from '../shared/types';
 import type { Gateway } from './binance';
 import { BinanceError } from './binance';
 import { checkSpotAccess } from './spot-access';
 import { Store } from './store';
 import { D, entryParams, quantity, price, bips, filter, floorStep } from './rules';
 import { effectiveEntryConfig } from '../shared/config-migration';
+import { configuredWatchPolicy, marketStrategyIssues, marketStrategySchema } from '../shared/strategies/config';
+import { STRATEGY_DISABLED, transitionStrategy, type StrategyAuthorization } from '../shared/strategies/transition';
+import { startWatch, type WatchEvent } from '../shared/strategies/watch';
+import { StrategyMonitor } from './strategy-monitor';
+import { assertStrategyAuthorization, assertStrategyEnabled } from './strategy-admission';
+import { researchSignature } from './strategy-evidence';
+import { filterSignature } from './strategy-research';
 import { configMarketErrors, protectionMarketErrors } from '../shared/market-limits';
-import { canSetManualStop, coinProtectionKey, expandProtectionTiers, lockedProtectionTier, protectionTierSchema, STOP_PROFILES_KEY, type ManualStopChange, type ProtectionAction, type StopProtectionProfile } from '../shared/stop-protection';
+import { canSetManualStop, coinProtectionKey, expandProtectionTiers, gainPrice, lockedProtectionTier, protectionTierSchema, reachedTier, STOP_PROFILES_KEY, stopProtectionProfileSchema, type ManualStopChange, type PositionProfileSelection, type ProtectionAction, type StopProtectionProfile } from '../shared/stop-protection';
 import { ProtectionPrices } from './protection-prices';
 import { hasWorkingExit, ProtectionOrders, protectionState, recoveryTrailingPercent } from './protection-orders';
 import { protectionReachedEvent } from './protection-activity';
 import { confirmedBuy, confirmedFills, confirmPositionExits, existingExitParams, positionChoices } from './protection-positions';
 import type { ExecutionReport } from './execution-report';
-import { purchaseTime, readProtectionPeak } from './protection-peaks';
+import { purchaseTime, readProtectionPeak, recordTrailingPeak } from './protection-peaks';
 import { hasCapitalFallback } from '../shared/entry-capital';
 import { accountByScope, identityActive, knownLedgerScope, personalAccountFor } from './profile-identity';
 import { assertEntriesAllowed, entriesPaused, isEntryPauseError } from './entry-pause';
@@ -86,7 +93,7 @@ export class Engine {
   private protectionTimer?: ReturnType<typeof setInterval>;
   private protectionSymbols = new Map<string,Bot[]>();
   private entryPriceSymbols = new Set<string>();
-  private protectionQuotes = new Map<string,{price:string;at:number;exchangeAt:number;version:number;batchHigh:string;batchHighAt:number;next:number;recentLows:Map<number,{low:string;time:number}>}>();
+  private protectionQuotes = new Map<string,{price:string;at:number;exchangeAt:number;version:number;batchHigh:string;batchHighAt:number;next:number;recentLows:Map<number,{low:string;time:number;exchangeAt:number}>}>();
   private peakReadAt=new Map<string,number>();
   private peakReaders=new Set<string>();
   private protectionWorking = new Set<string>();
@@ -228,6 +235,12 @@ export class Engine {
     if(!scope||this.gateway.environment!=='real')return;
     try{this.store.telegramTrades.record(scope,order,bot);}
     catch(error){diagnostics.log('warn','TELEGRAM_TRADE_RECORD_FAILED',{symbol:order.symbol},error);}
+  }
+  private recordTelegramCancellation(bot:Bot,reason?:string){
+    const scope=this.gateway.manualPnlScope;
+    if(!scope||this.gateway.environment!=='real'||bot.manualPosition||bot.userStopRequested)return;
+    try{this.store.telegramTrades.recordCancellation(scope,bot,reason??bot.error??'Cancelado antes de ejecutar la compra.',this.now());}
+    catch(error){diagnostics.log('warn','TELEGRAM_CANCEL_RECORD_FAILED',{symbol:bot.config.symbol},error);}
   }
   stop(){
     this.running=false;this.stopped=true;
@@ -420,7 +433,7 @@ export class Engine {
       bot.manualSaleWatch=undefined;
       bot.stopProtection??=protectionState();
       // After adopting a manual change, continue from the last confirmed tier.
-      bot.stopProtection.reached=bot.stopProtection.applied;
+      bot.stopProtection.reached=Math.max(bot.stopProtection.applied,bot.stopProtection.profileSwitchTier??-1);
       bot.stopProtection.fallback=false;
       bot.stopProtection.reachedViaHistory=false;
       bot.stopProtection.peakHistoryThrough=Math.ceil((this.gateway.marketNow?.()??this.now())/1000)*1000;
@@ -509,6 +522,57 @@ export class Engine {
     });
   }
 
+  async selectPositionProtectionProfile(id:string,selection:PositionProfileSelection){
+    return this.exclusiveBot(id,async()=>{
+      const bot=this.store.bot(id),previous=bot.config.stopProtection,buy=bot.averageBuyPrice;
+      if(bot.environment!==this.gateway.environment||bot.status!=='MONITORING_ONLY'||!buy||!previous||
+        bot.manualSaleWatch||!hasWorkingExit(bot.exitOrder))
+        throw new Error('Para cambiar de perfil, la posición debe tener una venta activa.');
+      if(bot.stopProtection?.pending||bot.stopProtection?.recovering)
+        throw new Error('Espera a que se confirme la protección antes de cambiar de perfil.');
+      if(previous.id!==selection.expectedProfileId)throw new Error('Los tramos cambiaron. Vuelve a abrir el editor.');
+      const load=()=>{
+        const profile=this.store.get<StopProtectionProfile[]>(STOP_PROFILES_KEY)?.find(row=>row.id===selection.profileId);
+        if(!profile)throw new Error('El perfil de tramos ya no está disponible.');
+        return stopProtectionProfileSchema.parse({...profile,tiers:expandProtectionTiers(profile.tiers)});
+      };
+      const profile=load();
+      const info=await withReadBudget(5000,()=>this.symbolInfo(bot.config.symbol));
+      if(!info||info.status!=='TRADING')throw new Error('Moneda Spot no disponible.');
+      const errors=protectionMarketErrors(profile,info);
+      if(errors.length)throw new Error(errors.join(' · '));
+      const market=await withReadBudget(5000,()=>this.gateway.ticker(bot.config.symbol));
+      if(!D(market).isFinite()||D(market).lte(0))throw new Error('Precio actual no disponible.');
+      if(JSON.stringify(load())!==JSON.stringify(profile))throw new Error('El perfil cambió. Vuelve a abrir el editor.');
+      if(this.store.trackingRemoved(id))throw new Error('La posición dejó de estar en seguimiento.');
+      const fresh=this.store.bot(id);
+      if(fresh.status!=='MONITORING_ONLY'||fresh.config.stopProtection?.id!==previous.id||
+        fresh.exitOrder?.orderId!==bot.exitOrder?.orderId||!hasWorkingExit(fresh.exitOrder)||
+        fresh.stopProtection?.pending||fresh.stopProtection?.recovering)
+        throw new Error('La protección cambió. Vuelve a abrir el editor.');
+      const state=fresh.stopProtection??=protectionState();
+      const previousTier=previous.tiers[lockedProtectionTier(fresh)];
+      const changedAt=this.gateway.marketNow?.()??this.now();
+      const quote=this.protectionQuotes.get(fresh.config.symbol),afterBuy=purchaseTime(fresh);
+      const observed=quote&&quote.batchHighAt>=afterBuy&&quote.batchHighAt<=changedAt?quote.batchHigh:market;
+      const peak=Decimal.max(market,observed,state.peakPrice??market,previousTier?gainPrice(buy,previousTier.rise):market);
+      const baseline=reachedTier(profile,buy,peak.toFixed());
+      fresh.config.stopProtection={...profile,id:randomUUID()};
+      state.reached=baseline;
+      state.applied=-1;
+      state.profileSwitchTier=baseline;
+      state.profileChangedAt=changedAt;
+      state.reachedViaHistory=false;
+      if(state.manualStopTier!==undefined)state.manualStopTier=baseline;
+      if(!state.peakPrice||peak.gt(state.peakPrice)){
+        state.peakPrice=peak.toFixed();
+        state.peakAt=changedAt;
+      }
+      this.store.save(fresh,'STOP_PROTECTION_POSITION_PROFILE_SELECTED');
+      return fresh;
+    });
+  }
+
   private async activateProtection(bot:Bot,input:ManualStopInput,info:SymbolInfo,fills:Fill[]) {
     if(input.initialStop!==undefined&&input.initialStopPercent!==undefined)throw new Error('Elige precio o porcentaje para el stop inicial');
     if(input.acceptExistingQuantity&&input.existingExitId===undefined)throw new Error('Selecciona el stop existente para aceptar su cantidad');
@@ -537,9 +601,18 @@ export class Engine {
     await this.protectionOrders.initialStop(bot,amount,level,market,info,input.replaceExistingExit?selected:undefined);
   }
 
+  readonly strategyMonitor = new StrategyMonitor();
+
+  strategySignal(config:BotConfig){
+    const now=this.now();
+    return this.strategyMonitor.decision(config,now,this.gateway.marketNow?.()??now);
+  }
+
   observeMarketTrade(symbol:string,value:string,exchangeAt:number) {
     const exchangeNow=this.gateway.marketNow?.();
     const at=exchangeNow===undefined?exchangeAt:this.now()+Math.min(0,exchangeAt-exchangeNow);
+    if(Number.isFinite(exchangeAt)&&Math.abs(exchangeAt-(exchangeNow??this.now()))<=5000)
+      this.strategyMonitor.observeTrade(symbol,Number(value),exchangeAt,at);
     this.observeProtectionPrice(symbol,value,at,exchangeAt);
   }
 
@@ -554,10 +627,10 @@ export class Engine {
       }
       return;
     }
-    const recentLows=old?.recentLows??new Map<number,{low:string;time:number}>();
+    const recentLows=old?.recentLows??new Map<number,{low:string;time:number;exchangeAt:number}>();
     if(this.entryPriceSymbols.has(symbol)){
       const second=Math.floor(at/1000)*1000,existing=recentLows.get(second);
-      if(!existing||D(value).lte(existing.low))recentLows.set(second,{low:value,time:at});
+      if(!existing||D(value).lte(existing.low))recentLows.set(second,{low:value,time:at,exchangeAt});
       for(const time of recentLows.keys())if(time<second-5000)recentLows.delete(time);
     }
     const keepHigh=old&&D(old.batchHigh).gt(value);
@@ -566,7 +639,7 @@ export class Engine {
     if(this.protectionSymbols.has(symbol))this.dispatchProtectionPrice(symbol);
   }
 
-  private async entryQuote(symbol:string,maxAge=1500){
+  private async entryQuote(symbol:string,maxAge=1500):Promise<{price:string;at:number;exchangeAt:number}>{
     const quote=this.protectionQuotes.get(symbol);
     if(quote&&this.now()-quote.at<=maxAge)return quote;
     const at=this.now();
@@ -582,7 +655,7 @@ export class Engine {
     // A price read that took too long cannot reuse an old observation.
     if(this.now()-at>5000)throw new ReadBudgetError();
     this.observeProtectionPrice(symbol,value,at);
-    return {price:value,at};
+    return {price:value,at,exchangeAt:at+(this.gateway.marketNow?.()??this.now())-this.now()};
   }
 
   private dispatchProtectionPrice(symbol:string) {
@@ -619,7 +692,7 @@ export class Engine {
           await this.protectionOrders.step(bot,latest.price,peak?.price??latest.price,latest.at,()=>this.symbolInfo(symbol),async()=>{
             const latest=this.protectionQuotes.get(symbol);
             return latest&&this.now()-latest.at<750?latest.price:withReadBudget(5000,()=>this.gateway.ticker(symbol));
-          },peak?.time??latest.exchangeAt);
+          },peak?.time??latest.exchangeAt,latest.exchangeAt);
         }finally{if(recovering)this.activating--;}
         if(bot.exitOrder?.status==='FILLED'||oldOrder!==bot.exitOrder?.orderId)await this.monitorExit(bot);
       }).catch(error=>{
@@ -645,15 +718,23 @@ export class Engine {
       const candidates=bots.flatMap(bot=>{
         const state=bot.stopProtection;
         const remaining=bot.config.stopProtection?.tiers.some((tier,i)=>tier&&i>(state?.reached??-1));
-        const from=Math.max(Math.ceil(purchaseTime(bot)/1000)*1000,state?.peakHistoryThrough??0);
-        if(!remaining||state?.paused||bot.userStopRequested&&!state?.resumedAfterStop||!Number.isFinite(from)||from>=end)return [];
-        return [{bot,from}];
+        const from=Math.max(Math.ceil(purchaseTime(bot)/1000)*1000,state?.peakHistoryThrough??0,
+          state?.profileChangedAt===undefined?0:Math.floor(state.profileChangedAt/1000)*1000+1000);
+        const tierFrom=remaining&&!state?.paused&&(!bot.userStopRequested||state?.resumedAfterStop)&&
+          Number.isFinite(from)&&from<end?from:undefined;
+        const order=bot.exitOrder,startedAt=order?.trailingTime,peak=state?.trailingPeak;
+        const historyThrough=peak&&peak.orderId===order?.orderId&&peak.startedAt===startedAt?peak.historyThrough:undefined;
+        const edge=startedAt&&startedAt>0?Math.max(Math.ceil(startedAt/1000)*1000,historyThrough??0):Infinity;
+        const trailingFrom=order&&['NEW','PARTIALLY_FILLED'].includes(order.status)&&
+          Number(order.trailingDelta??bot.exitParams?.trailingDelta)&&edge<end?edge:undefined;
+        return tierFrom===undefined&&trailingFrom===undefined?[]:[{bot,tierFrom,trailingFrom}];
       });
       if(!candidates.length)continue;
       this.peakReadAt.set(symbol,now+45_000);
       this.peakReaders.add(symbol);
       // Partition overlapping windows so each completed candle is requested only once per symbol.
-      const begins=[...new Set(candidates.map(item=>item.from))].sort((a,b)=>b-a);
+      const begins=[...new Set(candidates.flatMap(item=>[item.tierFrom,item.trailingFrom])
+        .filter((from):from is number=>from!==undefined))].sort((a,b)=>b-a);
       void withReadBudget(24_000,async()=>{
         const maxima=new Map<number,{high:string;time:number}>();
         let upper=end,maximum:{high:string;time:number}|undefined;
@@ -666,15 +747,25 @@ export class Engine {
         return maxima;
       }).then(async maxima=>{
         if(this.gateway!==gateway)return;
-        for(const {bot:candidate,from} of candidates)await this.exclusiveBot(candidate.id,async()=>{
+        for(const {bot:candidate,tierFrom,trailingFrom} of candidates)await this.exclusiveBot(candidate.id,async()=>{
           if(this.store.trackingRemoved(candidate.id))return;
           const bot=this.store.bot(candidate.id),state=bot.stopProtection;
-          if(finalBot.has(bot.status)||!state||state.paused||(state.peakHistoryThrough??0)>=end||
-             candidate.entryOrder?.orderId!==bot.entryOrder?.orderId)return;
-          const peak=maxima.get(from);
-          if(!peak)return;
-          const advanced=this.protectionOrders.recordPeak(bot,peak.high,peak.time,'history');
-          state.peakHistoryThrough=end;
+          if(finalBot.has(bot.status)||!state)return;
+          let savedTrailing=false,advanced=false;
+          const trailing=trailingFrom===undefined?undefined:maxima.get(trailingFrom);
+          if(trailing&&candidate.exitOrder?.orderId===bot.exitOrder?.orderId&&
+            candidate.exitOrder?.trailingTime===bot.exitOrder?.trailingTime&&(state.trailingPeak?.historyThrough??0)<end){
+            recordTrailingPeak(bot,trailing.high,trailing.time,end);
+            savedTrailing=state.trailingPeak?.historyThrough===end;
+          }
+          const peak=tierFrom===undefined?undefined:maxima.get(tierFrom);
+          const savedTier=!!peak&&!state.paused&&(state.peakHistoryThrough??0)<end&&
+            candidate.entryOrder?.orderId===bot.entryOrder?.orderId&&candidate.stopProtection?.profileChangedAt===state.profileChangedAt;
+          if(peak&&savedTier){
+            advanced=this.protectionOrders.recordPeak(bot,peak.high,peak.time,'history');
+            state.peakHistoryThrough=end;
+          }
+          if(!savedTrailing&&!savedTier)return;
           const reachedEvent=advanced?protectionReachedEvent(bot,'history'):undefined;
           this.store.save(bot,advanced?'STOP_TIER_RECOVERED_FROM_HISTORY':undefined,undefined,[],undefined,reachedEvent?[reachedEvent]:[]);
           if(advanced)this.protectionVersions.delete(bot.id);
@@ -687,7 +778,9 @@ export class Engine {
   pollStopProtection() {
     const groups=new Map<string,Bot[]>();
     const entries=new Set<string>();
+    const strategies=new Set<string>();
     for(const bot of this.liveBots()){
+      if(bot.marketStrategyState&&isActiveRun(bot))strategies.add(bot.config.symbol);
       if(bot.config.loop&&bot.config.nearLow&&!bot.tradingDisabled&&!bot.userStopRequested&&
         (bot.status==='WAITING_DROP'||bot.entrySubmitted&&!bot.buyCost))entries.add(bot.config.symbol);
       if((!bot.config.stopProtection&&!bot.stopProtection?.recovering&&!bot.stopProtection?.pending)||!bot.buyCost||!bot.tradingDisabled)continue;
@@ -696,6 +789,13 @@ export class Engine {
     }
     this.protectionSymbols=groups;
     this.entryPriceSymbols=entries;
+    for(const preset of this.store.presets())if(preset.config.marketStrategy&&preset.environment===this.gateway.environment&&
+      (preset.loopEnabled||this.strategyMonitor.canObserve(preset.environment,preset.config.marketStrategy.kind)))strategies.add(preset.config.symbol);
+    this.strategyMonitor.watch(strategies);
+    for(const symbol of strategies)entries.add(symbol);
+    for(const preset of this.store.presets()){
+      if(preset.loopEnabled&&preset.environment===this.gateway.environment&&preset.config.loopReentry)entries.add(preset.config.symbol);
+    }
     const watched=new Set([...groups.keys(),...entries]);
     const ids=new Set([...groups.values()].flatMap(bots=>bots.map(bot=>bot.id)));
     for(const id of this.protectionVersions.keys())if(!ids.has(id))this.protectionVersions.delete(id);
@@ -749,7 +849,18 @@ export class Engine {
     const total=D(usdt.free).add(usdt.locked);const base=total.add(invested);
     return {environment:this.gateway.environment,connected:!!account,stream:this.gateway.streamStatus,error:this.error,usdtTotal:account?total.toFixed():undefined,usdtLocked:account?usdt.locked:undefined,reserved:reserved.toFixed(),invested:invested.toFixed(),available:account?usdt.free:undefined,openPnl:pnl.toFixed(),openPnlPercent:valuedInvested.gt(0)?pnl.div(valuedInvested).mul(100).toFixed(2):'0',openPositionsCount,openPositionsUnpriced,openPositionsStale,utilization:base.gt(0)?Math.min(100,reserved.add(invested).div(base).mul(100).toNumber()):0,bots};
   }
+  effectiveStrategyConfig(config:BotConfig):BotConfig {
+    if(!config.marketStrategy)return config;
+    marketStrategySchema.parse(config.marketStrategy);
+    const issues=marketStrategyIssues(config);
+    if(issues.length)throw new Error(issues.map(issue=>issue.message).join(' · '));
+    const selected=this.store.get<StopProtectionProfile[]>(STOP_PROFILES_KEY)?.find(profile=>profile.id===config.stopProtection?.id);
+    const stopProtection=this.coinProtection(config.symbol)??selected;
+    if(!stopProtection)throw new Error('Selecciona un perfil de protección por tramos vigente.');
+    return {...config,stopProtection};
+  }
   async preview(config:BotConfig,account?:Account){
+    config=this.effectiveStrategyConfig(config);
     const scheduledAt=config.scheduledLocal?chileToUtc(config.scheduledLocal):undefined;
     if(scheduledAt&&Date.parse(scheduledAt)<=this.now())throw new Error('El inicio programado debe ser una fecha y hora futuras de Chile');
     account??=await this.gateway.account();
@@ -758,7 +869,8 @@ export class Engine {
     const errors=configMarketErrors(config,info);if(errors.length)throw new Error(errors.join(' · '));
     const params=entryParams(scheduledAt?{...initialEntryConfig(config),activationMode:'none',activationValue:0}:initialEntryConfig(config),info,current,target.toFixed());
     for(const next of [config.pursuit,config.pullback])if(next)entryParams({...config,...next,activationMode:'none',activationValue:0},info,current,target.toFixed());
-    return {target:target.toFixed(),reserved:reserved.toFixed(),price:current,quantity:params.quantity,activationPrice:params.stopPrice,estimatedSellQty:D(params.quantity).mul('0.999').mul(config.sellPercent).div(100).toFixed(),params,scheduledAt};
+    return {target:target.toFixed(),reserved:reserved.toFixed(),price:current,quantity:params.quantity,activationPrice:params.stopPrice,estimatedSellQty:D(params.quantity).mul('0.999').mul(config.sellPercent).div(100).toFixed(),params,scheduledAt,marketDigest:filterSignature(info),
+      ...(config.marketStrategy?{freeUsdt:account.balances.find(balance=>balance.asset==='USDT')?.free??'0',stopProtection:config.stopProtection?.name}:{})};
   }
   private registerFixedSchedule(config:BotConfig,requestId:string,presetId?:string):Bot{
     this.assertEntryAllowed();
@@ -773,14 +885,217 @@ export class Engine {
     this.assertTradingLimit(reserved,requestId);
     const bot:Bot={id:requestId,presetId,environment:this.gateway.environment,config,status:'SCHEDULED',scheduledAt,capitalReserved:reserved,entryClientId:`rb${token}`,exitClientId:`rs${token}`,entrySubmitted:false,exitSubmitted:false,tradingDisabled:false,createdAt:now,updatedAt:now};
     this.store.attributeBot(bot.id,this.profileKey());
-    if(config.loop){bot.loopCumulativePnlPercent='0';bot.loopSessionId=requestId;bot.loopIteration=1;bot.loopBuyCount=0;}
+    if(config.loop){bot.loopCumulativePnlPercent='0';bot.loopCumulativePnlUsdt='0';bot.loopSessionId=requestId;bot.loopIteration=1;bot.loopBuyCount=0;}
     // A scheduled BUY is validated against fresh permissions, balance and market data at its due time.
     this.store.save(bot,'ROBOT_SCHEDULED');return bot;
   }
-  async create(config:BotConfig,requestId:string,presetId?:string,generalStartedAt?:string,repeatSession?:{id:string;buys:number;cycle?:number;startPrice?:string;pnlPercent?:string;pnlUsdt?:string},startDeadlineAt?:string,secondOpportunityOf?:string):Promise<Bot>{
+  async create(config:BotConfig,requestId:string,presetId?:string,generalStartedAt?:string,repeatSession?:{id:string;buys:number;cycle?:number;startPrice?:string;pnlPercent?:string;pnlUsdt?:string},startDeadlineAt?:string,secondOpportunityOf?:string,authorization?:StrategyAuthorization,priorRun?:Bot):Promise<Bot>{
     if(!this.store.findBot(requestId)&&!this.admitting)throw new ServiceDrainingError();
+    if(config.marketStrategy)return this.trackWork(this.createStrategyRun(config,requestId,presetId,startDeadlineAt,authorization,priorRun));
     return this.trackWork(this.createOperation(config,requestId,presetId,generalStartedAt,repeatSession,startDeadlineAt,secondOpportunityOf));
   }
+  private async createStrategyRun(config:BotConfig,id:string,presetId?:string,deadline?:string,authorization?:StrategyAuthorization,priorRun?:Bot) {
+    return this.exclusive(async()=>{
+      const existing=this.store.findBot(id);
+      if(existing?.marketStrategyState&&existing.environment===this.gateway.environment&&this.visibleBot(existing)&&
+          existing.marketStrategyState.authorization.reviewId===authorization?.reviewId)return existing;
+      if(existing||this.store.trackingRemoved(id))throw new Error('Esta ejecución ya existe.');
+      const preset=presetId?this.store.preset(presetId):undefined;
+      config=this.effectiveStrategyConfig(config);
+      if(!preset||preset.environment!==this.gateway.environment)throw new Error('La estrategia necesita un preset de la cuenta seleccionada.');
+      assertStrategyEnabled(this.strategyMonitor.canActivate(this.gateway.environment,config.marketStrategy!.kind));
+      assertStrategyAuthorization(authorization,preset,config,this.profileKey(),this.now());
+      this.assertEntryAllowed();
+      assertActivationDeadline(deadline,this.now());
+      if(!this.admitting)throw new ServiceDrainingError();
+      if(this.liveBots().some(bot=>bot.config.symbol===config.symbol&&isActiveRun(bot)))throw new Error('Ya hay una ejecución activa para este par.');
+      const at=this.now(), policy=configuredWatchPolicy(config);
+      const prior=priorRun?.marketStrategyState;
+      const previousEpisode=!prior&&config.marketStrategy!.kind!=='range'?this.currentBots()
+        .filter(bot=>bot.marketStrategyState?.watch.strategyId===config.marketStrategy!.kind&&bot.config.symbol===config.symbol)
+        .sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt))[0]?.marketStrategyState?.watch:undefined;
+      const watch=prior?transitionStrategy(prior,{kind:'setup',at,decision:authorization.decision},policy).execution.watch:
+        startWatch(authorization.decision,at,policy,previousEpisode);
+      if(watch?.phase!=='armed')throw new Error('La estrategia no reúne las condiciones para vigilar una entrada.');
+      this.assertTradingLimit(config.capital,id);
+      const token=id.replaceAll('-',''), now=new Date(at).toISOString();
+      const bot:Bot={id,presetId,environment:this.gateway.environment,config,status:'WAITING_SIGNAL',
+        capitalReserved:D(config.capital).toFixed(),entryClientId:`rb${token}`,exitClientId:`rs${token}`,
+        entrySubmitted:false,exitSubmitted:false,tradingDisabled:false,createdAt:now,updatedAt:now,
+        startDeadlineAt:deadline,loopSessionId:config.loop?prior?.sessionId??id:undefined,loopBuyCount:watch.buys,
+        loopCumulativePnlPercent:config.loop&&!priorRun?'0':priorRun?.loopCumulativePnlPercent,
+        loopCumulativePnlUsdt:config.loop&&!priorRun?'0':priorRun?.loopCumulativePnlUsdt,
+        loopIteration:config.loop?(priorRun?.loopIteration??0)+1:undefined,
+        marketStrategyState:{authorization,armedAt:at,armedMarketAt:this.gateway.marketNow?.()??at,sessionId:prior?.sessionId??id,watch}};
+      this.strategyMonitor.track(config.symbol);
+      this.store.attributeBot(id,this.profileKey());
+      this.store.save(bot,'MARKET_STRATEGY_ARMED');
+      return bot;
+    });
+  }
+
+  private strategyEvent(bot:Bot,event:WatchEvent) {
+    if(!bot.marketStrategyState)return;
+    const prior=bot.marketStrategyState;
+    bot.marketStrategyState=transitionStrategy(prior,event,configuredWatchPolicy(bot.config)).execution;
+    if(prior.watch.phase!==bot.marketStrategyState.watch.phase)
+      diagnostics.log('info','MARKET_STRATEGY_TRANSITION',{botId:bot.id,presetId:bot.presetId,environment:bot.environment,
+        family:prior.watch.strategyId,strategyVersion:prior.watch.revision,phase:bot.marketStrategyState.watch.phase,
+        reason:bot.marketStrategyState.lastReason,signalAgeMs:event.at-prior.authorization.decision.decidedAt});
+    return bot.marketStrategyState;
+  }
+
+  private observeStrategy(bot:Bot) {
+    const at=this.now(),symbol=bot.config.symbol;
+    const state=bot.marketStrategyState!;
+    const marketAt=this.gateway.marketNow?.()??at;
+    const {quote,minutes,healthy,minuteGapAt}=this.strategyMonitor.take(symbol,at,marketAt);
+    const armedMarketAt=state.armedMarketAt??state.armedAt;
+    let minuteCursor=state.lastProcessedBarAt??Math.floor(armedMarketAt/60_000)*60_000;
+    let missingMinute=minuteGapAt!==undefined&&minuteGapAt>armedMarketAt;
+    for(const {bar,at:closedAt} of minutes){
+      if(closedAt<=minuteCursor||closedAt>marketAt)continue;
+      if(closedAt-minuteCursor>60_000)missingMinute=true;
+      minuteCursor=closedAt;
+      const eventAt=Math.max(bot.marketStrategyState!.watch.lastAt,closedAt+at-marketAt);
+      this.strategyEvent(bot,{kind:'minute-close',at:eventAt,barAt:closedAt,price:Number(bar.c)});
+    }
+    if(quote&&quote.at<=at){
+      const observedAt=Math.max(bot.marketStrategyState!.watch.lastAt,quote.at);
+      if(quote.at>=state.armedAt||state.watch.phase!=='armed'){
+        for(const price of [quote.low,quote.high])if(state.watch.phase!=='armed')
+          this.strategyEvent(bot,{kind:'price',at:observedAt,price});
+        if(state.watch.phase==='armed'){
+          const rule=state.watch.rule;
+          const hardBreak=rule.kind==='range'?(quote.low<Number(rule.floor)*(1-rule.breakBufferPct/100)||
+            quote.high>Number(rule.ceiling)*(1+rule.breakBufferPct/100)):quote.low<Number(rule.low);
+          if(hardBreak)this.strategyEvent(bot,{kind:'price',at:observedAt,price:quote.low<Number(rule.kind==='range'?rule.floor:rule.low)?quote.low:quote.high});
+          this.strategyEvent(bot,{kind:'price',at:observedAt,price:quote.price});
+        }
+      }
+      this.strategyMonitor.resetExtremes(symbol,quote.at);
+    }
+    const enabled=this.strategyMonitor.canActivate(bot.environment,bot.config.marketStrategy!.kind);
+    if(bot.userStopRequested||bot.generalCancelRequested||!enabled||entriesPaused(this.store))
+      this.strategyEvent(bot,{kind:'stop',at});
+    else if(!healthy||missingMinute||at-(quote?.at??state.armedAt)>5000||quote?.gapAt!==undefined&&quote.gapAt>=state.armedAt)
+      this.strategyEvent(bot,{kind:'data-lost',at});
+    else this.strategyEvent(bot,{kind:'clock',at});
+    if(bot.marketStrategyState!.watch.blocked)this.disableLoop(bot);
+    return healthy&&!missingMinute&&quote&&quote.at<=at&&at-quote.at<=2000&&quote.at>=state.armedAt?quote:undefined;
+  }
+
+  private async reconcileStrategy(bot:Bot) {
+    if(!bot.marketStrategyState){
+      if(!bot.entrySubmitted&&!bot.buyCost&&!bot.exitSubmitted)return this.stopBeforeBuy(bot,'MARKET_STRATEGY_UNSUPPORTED',STRATEGY_DISABLED);
+      this.disableLoop(bot);
+      if(bot.tradingDisabled){if(bot.exitOrder||bot.stopProtection?.pending)await this.monitorExit(bot);return;}
+      const entry=await this.queryEntry(bot);
+      if(entry){this.verify(bot,entry,'BUY');await this.settleUserStop(bot,entry);}
+      return;
+    }
+    const cancelRequested=bot.marketStrategyState.cancelRequestedAt;
+    const quote=this.observeStrategy(bot);
+    const state=bot.marketStrategyState;
+    this.store.save(bot,cancelRequested===undefined&&state.cancelRequestedAt!==undefined?'MARKET_STRATEGY_CANCEL_PENDING':undefined);
+    if(bot.tradingDisabled){if(bot.exitOrder||bot.stopProtection?.pending)await this.monitorExit(bot);return;}
+    if(bot.entrySubmitted){
+      const entry=await this.queryEntry(bot);
+      if(!entry){await this.settleMissingEntry(bot);return;}
+      this.verify(bot,entry,'BUY');
+      bot.entryOrder=entry;bot.orderReadRetry=undefined;
+      this.store.order(bot.environment,entry,this.botProfileKey(bot));
+      this.recordLoopPurchase(bot,entry);
+      if(!terminal.has(entry.status)&&D(entry.executedQty).gt(0)&&!state.cancelRequestedAt){
+        this.strategyEvent(bot,{kind:'stop',at:this.now()});
+        this.disableLoop(bot);
+        this.store.save(bot,'MARKET_STRATEGY_PARTIAL_CANCEL_REMAINDER');
+      }
+      if(terminal.has(entry.status)||bot.marketStrategyState.cancelRequestedAt)await this.settleUserStop(bot,entry);
+      return;
+    }
+    if(state.watch.phase==='stopped')return this.stopBeforeBuy(bot,'MARKET_STRATEGY_STOPPED',state.lastReason);
+    if(!quote||state.watch.phase!=='armed')return;
+    await this.exclusive(async()=>{
+      const preset=bot.presetId?this.store.preset(bot.presetId):undefined;
+      let effective:BotConfig|undefined, account:Account, info:SymbolInfo|undefined, open:Order[]|undefined;
+      try{
+        effective=preset&&this.effectiveStrategyConfig(preset.config);
+        [account,info,open]=await Promise.all([withReadBudget(8000,()=>checkSpotAccess(this.gateway)),
+          withReadBudget(5000,()=>this.symbolInfo(bot.config.symbol)),
+          withReadBudget(5000,async()=>this.gateway.openOrders?.(bot.config.symbol))]);
+      }catch(error){
+        if(this.store.bot(bot.id).tradingDisabled)return;
+        bot.entryMarketError=this.message(error);
+        this.observeStrategy(bot);
+        this.store.save(bot);
+        return;
+      }
+      const latest=this.store.bot(bot.id);
+      if(latest.tradingDisabled||latest.entrySubmitted)return;
+      bot.userStopRequested=latest.userStopRequested;
+      const current=this.observeStrategy(bot);
+      if(!current||bot.marketStrategyState?.watch.phase!=='armed'){this.store.save(bot);return;}
+      try{
+        if(!effective||!preset||!info||filterSignature(info)!==state.authorization.marketDigest||
+            researchSignature(this.effectiveStrategyConfig(this.store.preset(preset.id).config))!==researchSignature(effective))
+          throw new Error('Cambió la configuración, la protección o los filtros. Vuelve a revisar.');
+        assertStrategyAuthorization(state.authorization,this.store.preset(preset.id),effective,this.profileKey(),this.now());
+        const signal=this.strategySignal(effective);
+        if(signal?.signal!=='ready'||!signal.rule||researchSignature(signal.rule)!==researchSignature(state.authorization.decision.rule))
+          throw new Error('Cambió la señal de entrada. Actualiza y vuelve a revisar.');
+        this.assertEntryAllowed();
+        assertActivationDeadline(bot.startDeadlineAt,this.now());
+        if(!this.admitting||bot.config.loop&&!this.store.preset(preset.id).loopEnabled)throw new Error('La entrada fue detenida.');
+        if(!open||open.length||this.liveBots().some(other=>other.id!==bot.id&&other.config.symbol===bot.config.symbol&&isActiveRun(other)))
+          throw new Error('Hay otra orden o exposición para el mismo par, o no pudo comprobarse.');
+        const errors=configMarketErrors(effective,info);
+        if(errors.length)throw new Error(errors.join(' · '));
+        const target=accountEntryBudget(effective,account);
+        this.assertTradingLimit(target,bot.id);
+        price(D(current.price).mul(D(1).sub(D(effective.exitPercent).div(100))),info);
+        bot.entryParams={...entryParams(effective,info,String(current.price),target.toFixed()),newClientOrderId:bot.entryClientId};
+        if(state.authorization.quantity&&!D(bot.entryParams.quantity).eq(state.authorization.quantity))
+          throw new Error('La cantidad negociable cambió. Actualiza el monto y revisa de nuevo.');
+      }catch(error){
+        this.strategyEvent(bot,{kind:'stop',at:this.now()});
+        this.stopBeforeBuy(bot,'MARKET_STRATEGY_PRE_SEND_REJECTED',this.message(error));
+        return;
+      }
+      const at=this.now();
+      const pending=this.strategyEvent(bot,{kind:'buy-sent',at});
+      if(pending?.watch.phase!=='pending'){this.store.save(bot);return;}
+      bot.startedAt=new Date(at).toISOString();bot.entryAttemptStartedAt=bot.startedAt;bot.entrySubmitted=true;
+      bot.entryReferencePrice=String(current.price);bot.entryCurrentPrice=String(current.price);bot.entryMarketError=undefined;
+      this.store.save(bot,'MARKET_STRATEGY_ENTRY_SENT');
+      try{
+        const entry=await this.gateway.place(bot.entryParams!);
+        this.verify(bot,entry,'BUY');bot.entryOrder=entry;bot.status='ENTRY_PENDING';
+        this.store.order(bot.environment,entry,this.botProfileKey(bot));
+        this.store.save(bot,'MARKET_STRATEGY_ENTRY_ACCEPTED');
+      }catch(error){this.failEntry(bot,error,'MARKET_STRATEGY_ENTRY_ERROR');}
+    });
+  }
+
+  private async restartStrategy(preset:RobotPreset,previous:Bot) {
+    const state=previous.marketStrategyState;
+    if(!state||state.watch.phase!=='watching'||!this.strategyMonitor.canActivate(preset.environment,preset.config.marketStrategy!.kind)||
+      this.checkLoopLoss(previous,previous.config.loopMaxLossPercent)){this.disableLoop(previous);return;}
+    this.observeStrategy(previous);
+    this.store.save(previous);
+    if(previous.marketStrategyState?.watch.phase!=='watching')return;
+    if(this.now()<state.watch.cooldownUntil)return;
+    const config=this.effectiveStrategyConfig(preset.config);
+    if(state.authorization.configDigest!==researchSignature(config)||state.authorization.revision!==(preset.revision??0)){
+      this.disableLoop(previous);return;
+    }
+    const decision=this.strategySignal(config);
+    if(!decision||decision.signal!=='ready')return;
+    if(transitionStrategy(previous.marketStrategyState,{kind:'setup',at:this.now(),decision},configuredWatchPolicy(config)).execution.watch.phase!=='armed')return;
+    await this.create(config,randomUUID(),preset.id,undefined,undefined,undefined,undefined,
+      {...state.authorization,decision,approvedAt:this.now(),expiresAt:decision.validUntil,quantity:undefined},previous);
+  }
+
   private async createOperation(config:BotConfig,requestId:string,presetId?:string,generalStartedAt?:string,repeatSession?:{id:string;buys:number;cycle?:number;startPrice?:string;pnlPercent?:string;pnlUsdt?:string},startDeadlineAt?:string,secondOpportunityOf?:string):Promise<Bot>{
     this.activating++;
     try{return await this.createRun(config,requestId,presetId,generalStartedAt,repeatSession,startDeadlineAt,secondOpportunityOf);}
@@ -821,7 +1136,7 @@ export class Engine {
     this.assertTradingLimit(preview.target,requestId);
     const token=requestId.replaceAll('-','');const now=new Date(this.now()).toISOString();const bot:Bot={id:requestId,presetId,environment:this.gateway.environment,config,status:preview.scheduledAt?'SCHEDULED':'CREATING',scheduledAt:preview.scheduledAt,capitalReserved:preview.reserved,entryClientId:`rb${token}`,exitClientId:`rs${token}`,entrySubmitted:false,exitSubmitted:false,tradingDisabled:false,createdAt:now,updatedAt:now};
     this.store.attributeBot(bot.id,this.profileKey());
-    if(config.loop){bot.loopCumulativePnlUsdt=repeatSession?.pnlUsdt;bot.loopCumulativePnlPercent=repeatSession?.pnlPercent??'0';bot.loopSessionId=repeatSession?.id??requestId;bot.loopIteration=(repeatSession?.cycle??0)+1;bot.loopBuyCount=repeatSession?.buys??0;if(!preview.scheduledAt)bot.loopSessionStartPrice=repeatSession?.startPrice??preview.price;}
+    if(config.loop){bot.loopCumulativePnlUsdt=repeatSession?repeatSession.pnlUsdt:'0';bot.loopCumulativePnlPercent=repeatSession?.pnlPercent??'0';bot.loopSessionId=repeatSession?.id??requestId;bot.loopIteration=(repeatSession?.cycle??0)+1;bot.loopBuyCount=repeatSession?.buys??0;if(!preview.scheduledAt)bot.loopSessionStartPrice=repeatSession?.startPrice??preview.price;}
     bot.secondOpportunityOf=secondOpportunityOf;bot.startDeadlineAt=startDeadlineAt;bot.strategyOpenPrice=preview.price;bot.entryStrategy='main';bot.entryReferencePrice=preview.price;bot.entryCurrentPrice=preview.price;bot.entryPriceUpdatedAt=now;
     if(preview.scheduledAt){this.store.save(bot,'ROBOT_SCHEDULED');return bot;}
     if(config.loop&&this.checkLoopRise(bot,preview.price)){this.stopBeforeBuy(bot,'LOOP_SESSION_RISE_STOPPED',loopRiseMessage(bot));return this.store.bot(bot.id);}
@@ -1024,8 +1339,8 @@ export class Engine {
       bot.entrySubmitted=false;bot.entryParams=undefined;bot.mainEntryCancelled=true;
       if(bot.config.pursuit&&!bot.pursuitUsed&&!bot.pursuitFailed){bot.status='WAITING_SIGNAL';bot.error=bot.pullbackState!.reason;this.store.save(bot,'PULLBACK_REJECTED_WAITING_DEEP');return;}
     }
-    if(!bot.entryOrder&&!bot.buyCost&&!bot.exitSubmitted&&e instanceof BinanceError&&!e.ambiguous&&[-1021,-1022,-2014,-2015,-1013,-1100,-1101,-1102,-1111,-1121].includes(e.code)){bot.entrySubmitted=false;bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=`${prefix}Entrada rechazada: ${this.message(e)}. No se creó una compra.`;this.store.save(bot,'ENTRY_REJECTED_BEFORE_ACCEPTANCE');this.disableLoop(bot);return;}
-    if(!bot.entryOrder&&!bot.buyCost&&!bot.exitSubmitted&&e instanceof BinanceError&&e.code===-2010&&!e.ambiguous){bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=`${prefix}Cancelado por Binance: saldo disponible insuficiente o la cuenta rechazó la compra.`;this.store.save(bot,'ENTRY_CANCELLED_INSUFFICIENT_FUNDS');this.disableLoop(bot);return;}
+    if(!bot.entryOrder&&!bot.buyCost&&!bot.exitSubmitted&&e instanceof BinanceError&&!e.ambiguous&&[-1021,-1022,-2014,-2015,-1013,-1100,-1101,-1102,-1111,-1121].includes(e.code)){bot.entrySubmitted=false;bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=`${prefix}Entrada rechazada: ${this.message(e)}. No se creó una compra.`;this.store.save(bot,'ENTRY_REJECTED_BEFORE_ACCEPTANCE');this.disableLoop(bot);this.recordTelegramCancellation(bot,bot.error);return;}
+    if(!bot.entryOrder&&!bot.buyCost&&!bot.exitSubmitted&&e instanceof BinanceError&&e.code===-2010&&!e.ambiguous){bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=`${prefix}Cancelado por Binance: saldo disponible insuficiente o la cuenta rechazó la compra.`;this.store.save(bot,'ENTRY_CANCELLED_INSUFFICIENT_FUNDS');this.disableLoop(bot);this.recordTelegramCancellation(bot,bot.error);return;}
     bot.status='ERROR';bot.error=`${prefix}${this.message(e)}`;this.store.save(bot,kind);
   }
   private async queryEntry(bot:Bot){
@@ -1047,7 +1362,7 @@ export class Engine {
     finally{this.awaitingBuyReports.delete(id);}
   }
   private async settleMissingEntry(bot:Bot){
-    const stopping=bot.userStopRequested||bot.generalCancelRequested||bot.loopRiseStopped;
+    const stopping=bot.userStopRequested||bot.generalCancelRequested||bot.loopRiseStopped||bot.marketStrategyState?.cancelRequestedAt!==undefined;
     if(!stopping)return false;
     bot.status=bot.buyCost?'EXIT_CREATING':'ERROR';bot.error='Detención pendiente: se está comprobando la entrada en Binance. No se enviarán nuevas compras.';this.store.save(bot);
     if(bot.entryOrder||bot.buyQty||bot.buyCost||bot.exitSubmitted||bot.exitOrder)return false;
@@ -1166,6 +1481,7 @@ export class Engine {
     if(this.cancelExpiredStart(bot))return;
     if(this.retireLegacyNearLow(bot))return;
     const latest=this.store.bot(bot.id);if(latest.userStopRequested)bot.userStopRequested=true;if(latest.generalCancelRequested)bot.generalCancelRequested=true;if(latest.loopRiseStopped){bot.loopRiseStopped=true;bot.loopRiseStoppedAt=latest.loopRiseStoppedAt;}
+    if(bot.config.marketStrategy){await this.reconcileStrategy(bot);return;}
     if(bot.config.loop&&bot.entrySubmitted&&bot.entryCancelReason==='loop-timeout'){bot.pursuitCancelRequested=false;bot.entryCancelReason=undefined;this.store.save(bot,'LEGACY_ENTRY_TIMEOUT_DISABLED');}
     if(bot.status==='WAITING_DROP'&&bot.config.loop&&bot.config.nearLow&&!bot.entrySubmitted){await this.waitForDrop(bot);return;}
     let strategyQuote:string|undefined,priceReadFailed=false;
@@ -1402,6 +1718,7 @@ export class Engine {
   }
   private stopBeforeBuy(bot:Bot,kind:string,error?:string){
     bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.entryParams=undefined;bot.error=error;this.disableLoop(bot);this.store.save(bot,kind);
+    if(kind!=='USER_STOP_ENTRY_CONFIRMED_ABSENT')this.recordTelegramCancellation(bot,error??kind);
   }
   private cancelMainEntry(bot:Bot,reason:'rise'|'open-drop'){
     if(hasEntryStrategyFeatures(bot.config)&&bot.entrySubmitted&&bot.entryOrder&&terminal.has(bot.entryOrder.status)&&D(bot.entryOrder.executedQty).isZero()){
@@ -1562,7 +1879,8 @@ export class Engine {
   }
   private generalDeadlineDue(bot:Bot){return isGeneralDeadlineDue(bot,this.now());}
   async runPursuits(){
-    const candidates=this.liveBots().filter(b=>(!b.tradingDisabled&&(b.status==='WAITING_START'||b.status==='WAITING_DROP'||b.userStopRequested||b.pursuitCancelRequested||b.generalCancelRequested||(!b.config.loop&&(!b.pursuitUsed&&(canCancelRise(b.config)&&(b.config.cancelRisePercent||b.config.cancelOpenDropPercent)||b.config.cancelDropPercent))&&b.entrySubmitted&&!b.buyCost))||(!b.generalCancelRequested&&this.generalDeadlineDue(b))||(b.config.loopStopRisePercent&&b.loopSessionStartPrice&&!b.loopRiseStopped&&b.status!=='SCHEDULED')||b.loopRiseStopped&&!b.tradingDisabled||(b.routeTransition||hasEntryStrategyFeatures(b.config,false))&&!b.tradingDisabled&&b.status!=='SCHEDULED'));
+    const candidates=this.liveBots().filter(b=>b.marketStrategyState&&isActiveRun(b)&&(b.marketStrategyState.watch.phase!=='holding'||!!b.config.loop)||
+      (!b.tradingDisabled&&(b.status==='WAITING_START'||b.status==='WAITING_DROP'||b.userStopRequested||b.pursuitCancelRequested||b.generalCancelRequested||(!b.config.loop&&(!b.pursuitUsed&&(canCancelRise(b.config)&&(b.config.cancelRisePercent||b.config.cancelOpenDropPercent)||b.config.cancelDropPercent))&&b.entrySubmitted&&!b.buyCost))||(!b.generalCancelRequested&&this.generalDeadlineDue(b))||(b.config.loopStopRisePercent&&b.loopSessionStartPrice&&!b.loopRiseStopped&&b.status!=='SCHEDULED')||b.loopRiseStopped&&!b.tradingDisabled||(b.routeTransition||hasEntryStrategyFeatures(b.config,false))&&!b.tradingDisabled&&b.status!=='SCHEDULED'));
     if(this.pursuitRunning||!candidates.length)return;
     this.pursuitRunning=true;
     let next=0;
@@ -1570,6 +1888,11 @@ export class Engine {
         if(this.store.trackingRemoved(candidate.id))return;
         const bot=this.store.bot(candidate.id);if(finalBot.has(bot.status))return;
         try{
+          if(bot.config.marketStrategy){
+            if(bot.marketStrategyState?.watch.phase==='holding'&&bot.tradingDisabled){this.observeStrategy(bot);this.store.save(bot);}
+            else await this.reconcileBot(bot);
+            return;
+          }
           if(bot.status==='WAITING_DROP'&&bot.config.loop&&bot.config.nearLow&&!bot.entrySubmitted){await this.reconcileBot(bot);return;}
           if((bot.routeTransition||hasEntryStrategyFeatures(bot.config,false))&&!bot.tradingDisabled&&bot.status!=='SCHEDULED'){
             if(bot.entryOrder?.status==='FILLED'||bot.userStopRequested||bot.generalCancelRequested||this.generalDeadlineDue(bot)){await this.reconcileBot(bot);return;}
@@ -1761,6 +2084,58 @@ export class Engine {
     this.restartingLoops.add(presetId);
     try{await this.restartLoopOnce(presetId);}finally{this.restartingLoops.delete(presetId);}
   }
+  private async previousBuyLow(bot:Bot){
+    if(bot.loopReentryLow)return bot.loopReentryLow;
+    const order=bot.entryOrder;
+    if(!order)return;
+    if(this.gateway.observedBuyLow)return this.gateway.observedBuyLow(order);
+    const start=order.trailingTime;
+    const filledAt=order.updateTime??Date.parse(bot.entryConfirmedAt??'');
+    if(!start||start<0||!Number.isFinite(filledAt)||filledAt<start)return;
+    const first=Math.ceil(start/1000)*1000;
+    const end=Math.floor(filledAt/1000)*1000;
+    // Neither boundary candle can identify the order of trades inside the second.
+    const low=first<end?await this.fixedLowHistory.read(bot.config.symbol,first,end):undefined;
+    const opening=bot.entryTrackingPriceSource==='trade'?bot.entryTrackingPrice:
+      await this.gateway.trackingReference?.(bot.config.symbol,start).catch(()=>undefined);
+    const samples=[low,opening,bot.entryObservedLow].filter((value):value is string=>!!value&&Number.isFinite(Number(value))&&Number(value)>0);
+    return samples.length?Decimal.min(...samples).toFixed():undefined;
+  }
+  private async loopBreakReady(preset:RobotPreset,previous:Bot){
+    let reference:string|undefined;
+    let quote:Awaited<ReturnType<Engine['entryQuote']>>|undefined;
+    try{
+      reference=await withReadBudget(8000,()=>this.previousBuyLow(previous));
+      if(reference)quote=await this.entryQuote(preset.config.symbol);
+    }catch(error){
+      diagnostics.log('warn','LOOP_REENTRY_READ_PENDING',{symbol:preset.config.symbol,environment:preset.environment},error);
+    }
+    const fresh=this.store.preset(preset.id);
+    const latest=this.store.latestPresetRun(preset.id,this.gateway.environment,this.profileKey());
+    if(!fresh.loopEnabled||fresh.revision!==preset.revision||latest?.id!==previous.id||latest.userStopRequested||
+       entriesPaused(this.store)||!this.admitting)return false;
+    if(reference&&!latest.loopReentryLow){
+      latest.loopReentryLow=reference;
+      this.store.save(latest,'LOOP_REENTRY_LOW_CAPTURED');
+    }
+    if(!reference||!quote){
+      const loopError=reference?'Repetición en espera de una cotización reciente para verificar la ruptura.':
+        'Repetición en espera de un mínimo verificable del trailing BUY anterior.';
+      this.store.savePreset({...fresh,loopError,loopRetryAt:new Date(this.now()+5000).toISOString()},'LOOP_REENTRY_READ_PENDING');
+      return false;
+    }
+    if(fresh.loopError?.startsWith('Repetición en espera')){
+      this.store.savePreset({...fresh,loopError:undefined,loopRetryAt:undefined});
+    }
+    const soldAt=Date.parse(previous.finishedAt??'');
+    if(!Number.isFinite(soldAt))return false;
+    if(quote.exchangeAt>soldAt&&D(quote.price).lt(reference))return true;
+    // Retain a brief break seen between loop polls without arming on an old candle.
+    for(const tick of this.protectionQuotes.get(preset.config.symbol)?.recentLows.values()??[]){
+      if(tick.exchangeAt>soldAt&&tick.time>=this.now()-1500&&D(tick.low).lt(reference))return true;
+    }
+    return false;
+  }
   private async restartLoopOnce(presetId:string){
     if(!this.admitting||entriesPaused(this.store))return;
     if(this.preparingPresets.has(presetId))return;
@@ -1770,6 +2145,7 @@ export class Engine {
     const active=this.liveBots().some(b=>b.presetId===presetId&&isActiveRun(b));
     if(active)return;
     const previous=this.store.latestPresetRun(preset.id,this.gateway.environment,this.profileKey());
+    if(preset.config.marketStrategy){if(previous)await this.restartStrategy(preset,previous);return;}
     // An old cancellation of an already submitted BUY must not launch another BUY on upgrade.
     if(previous?.loopLossStopped){this.disableLoop(previous);return;}
     if(previous&&this.checkLoopLoss(previous,preset.config.loopMaxLossPercent))return;
@@ -1791,8 +2167,12 @@ export class Engine {
       }
     }
     if(previous?.status==='COMPLETED'){
-      const resumeAt=previous.loopRestartAt??(previous.finishedAt&&previous.config.loopBuyWaitMinutes?new Date(Date.parse(previous.finishedAt)+previous.config.loopBuyWaitMinutes*60_000).toISOString():undefined);
-      if(resumeAt&&this.now()<Date.parse(resumeAt))return;
+      if(preset.config.loopReentry==='lower-low'){
+        if(!await this.loopBreakReady(preset,previous))return;
+      }else{
+        const resumeAt=previous.loopRestartAt??(previous.finishedAt&&preset.config.loopBuyWaitMinutes?new Date(Date.parse(previous.finishedAt)+preset.config.loopBuyWaitMinutes*60_000).toISOString():undefined);
+        if(resumeAt&&this.now()<Date.parse(resumeAt))return;
+      }
     }
     if(!this.admitting||entriesPaused(this.store))return;
     // The next cycle is born from the preset as currently edited, tranches included
@@ -1878,11 +2258,16 @@ export class Engine {
       bot.averageSellPrice=soldQuote.div(soldQty).toFixed();
       bot.realizedPnl=soldQuote.sub(sellFee).sub(cost).sub(sellBaseFee.mul(bot.averageSellPrice)).sub(otherFees).toFixed();bot.realizedPercent=cost.gt(0)?D(bot.realizedPnl).div(cost).mul(100).toFixed(2):'0';
       bot.feesUsdt=D(fees.USDT??0).add(D(fees[bot.config.symbol.slice(0,-4)]??0).mul(bot.averageBuyPrice!)).add(otherFees).toFixed();
-      bot.remainingQty=Decimal.max(0,D(bot.sellableQty!).sub(soldQty).sub(sellBaseFee)).toFixed();bot.status='COMPLETED';const lastFillTime=fills.reduce((latest,fill)=>Math.max(latest,fill.time),0);const completedAt=Number.isFinite(lastFillTime)&&lastFillTime>0&&lastFillTime<=this.now()?lastFillTime:this.now();bot.finishedAt=new Date(completedAt).toISOString();if(bot.config.loop&&bot.config.loopBuyWaitMinutes&&!bot.loopLimitReached&&!bot.loopRiseStopped)bot.loopRestartAt=new Date(completedAt+bot.config.loopBuyWaitMinutes*60_000).toISOString();bot.error=undefined;bot.secondOpportunityPending=false;
+      bot.remainingQty=Decimal.max(0,D(bot.sellableQty!).sub(soldQty).sub(sellBaseFee)).toFixed();bot.status='COMPLETED';const lastFillTime=fills.reduce((latest,fill)=>Math.max(latest,fill.time),0);const completedAt=Number.isFinite(lastFillTime)&&lastFillTime>0&&lastFillTime<=this.now()?lastFillTime:this.now();bot.finishedAt=new Date(completedAt).toISOString();if(bot.config.loop&&!bot.config.loopReentry&&bot.config.loopBuyWaitMinutes&&!bot.loopLimitReached&&!bot.loopRiseStopped)bot.loopRestartAt=new Date(completedAt+bot.config.loopBuyWaitMinutes*60_000).toISOString();bot.error=undefined;bot.secondOpportunityPending=false;
       if(bot.config.loop){if(bot.loopCumulativePnlPercent===undefined)bot.loopCumulativePnlPercent=this.oldLoopPnl(bot,bot.id);const pct=cost.gt(0)?D(bot.realizedPnl).div(cost).mul(100):D(0);bot.loopCumulativePnlPercent=D(bot.loopCumulativePnlPercent??0).sub(bot.loopCountedPnlPercent??0).add(pct).toFixed();bot.loopCountedPnlPercent=pct.toFixed();bot.loopCumulativePnlUsdt=D(bot.loopCumulativePnlUsdt??0).sub(bot.loopCountedPnlUsdt??0).add(bot.realizedPnl).toFixed();bot.loopCountedPnlUsdt=bot.realizedPnl;}
+      if(bot.marketStrategyState?.watch.phase==='holding'){
+        const strategy=this.strategyEvent(bot,{kind:'position-closed',at:this.now(),netPct:Number(bot.realizedPercent??0)});
+        if(strategy?.watch.phase!=='watching')this.disableLoop(bot);
+      }
       this.store.save(bot,'SELL_FILLED_COMPLETED');
+      if(bot.config.loop)this.checkLoopLoss(bot);
       this.recordTelegramTrade({...order,cummulativeQuoteQty:soldQuote.toFixed()},bot);
-      if(bot.config.loop)this.checkLoopLoss(bot);if(bot.config.loop&&bot.presetId)queueMicrotask(()=>{void this.restartLoop(bot.presetId!);});return;
+      if(bot.config.loop&&bot.presetId)queueMicrotask(()=>{void this.restartLoop(bot.presetId!);});return;
     }
     if(terminal.has(order.status)){
       if(this.protectionOrders.startRecovery(bot)){this.store.save(bot);return;}
@@ -1942,6 +2327,12 @@ export class Engine {
   });}
   private async settleUserStop(bot:Bot,entry:Order){
     if(!terminal.has(entry.status)){
+      if(bot.marketStrategyState){
+        const at=this.now(),last=bot.marketStrategyState.lastCancelAttemptAt;
+        if(last!==undefined&&at-last<3000)return;
+        bot.marketStrategyState.lastCancelAttemptAt=at;
+        this.store.save(bot,'MARKET_STRATEGY_CANCEL_SENT');
+      }
       try{await this.gateway.cancel(bot.config.symbol,bot.entryClientId);}catch{/* Confirm the outcome independently, including a simultaneous fill. */}
       const confirmed=await this.gateway.order(bot.config.symbol,bot.entryClientId,bot.entryOrder?.orderId,bot.entryAttemptStartedAt);
       if(!confirmed)throw new Error('Cancelación de entrada sin confirmar; el loop está detenido y se seguirá consultando Binance');
@@ -1951,10 +2342,12 @@ export class Engine {
     if(!terminal.has(entry.status))throw new Error('La entrada aún no confirma su cancelación; el loop está detenido y se reintentará');
     bot.pursuitCancelRequested=false;
     if(D(entry.executedQty).gt(0)){
+      if(bot.marketStrategyState)this.strategyEvent(bot,{kind:'buy-filled',at:this.now()});
       // Protect any completed purchase; an existing SELL is queried and kept intact.
       bot.status='ENTRY_FILLED';this.store.save(bot,'USER_STOP_PURCHASE_CONFIRMED');
       await this.protect(bot);
     }else{
+      if(bot.marketStrategyState)this.strategyEvent(bot,{kind:'buy-cancelled',at:this.now()});
       bot.status='CANCELLED';bot.tradingDisabled=true;bot.finishedAt=new Date(this.now()).toISOString();bot.error=undefined;
       if(bot.loopRiseStopped)bot.error=loopRiseMessage(bot);
       if(bot.generalCancelRequested)bot.error=`Entrada cancelada por plazo general de ${bot.config.cancelAfterMinutes} minutos agotado.`;
@@ -1964,6 +2357,7 @@ export class Engine {
   requestStop(id:string){
     const bot=this.store.bot(id);if(bot.environment!==this.gateway.environment)throw new Error('El robot pertenece a otro entorno');
     this.disableLoop(bot);bot.userStopRequested=true;bot.secondOpportunityPending=false;bot.pursuitCancelRequested=false;
+    if(bot.marketStrategyState)this.strategyEvent(bot,{kind:'stop',at:this.now()});
     if(bot.stopProtection){
       bot.stopProtection.resumedAfterStop=false;
       if(!bot.stopProtection.pending)bot.stopProtection.recovering=false;

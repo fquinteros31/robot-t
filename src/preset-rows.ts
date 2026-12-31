@@ -38,7 +38,8 @@ export function presetSortKey(p: RobotPresetView, key: PresetSort, context: Pres
   if (key === 'active') return Number(presetIsActiveIn(p, context));
   if (key === 'lastExecution') {
     const execution = lastExecution(p);
-    return execution ? Date.parse(execution) : -Infinity;
+    const timestamp = execution ? Date.parse(execution) : NaN;
+    return Number.isFinite(timestamp) ? timestamp : -Infinity;
   }
   if (key === 'sortOrder') return p.sortOrder;
   if (key === 'symbol') return p.config.symbol;
@@ -136,7 +137,12 @@ export function paginatePresetRows<T>(rows: readonly T[], page: number, pageSize
 /** Ordena calculando la clave una sola vez por fila visible; desempate por número. */
 export function buildPresetRows(rows: readonly RobotPresetView[], sort: PresetOrdering, context: PresetRowContext): RobotPresetView[] {
   return rows
-    .map(preset => ({ preset, key: presetSortKey(preset, sort.key, context) }))
-    .sort((a, b) => comparePresetSortValues(a.key, b.key) * sort.direction || a.preset.sortOrder - b.preset.sortOrder)
+    .map(preset => {
+      const key = presetSortKey(preset, sort.key, context);
+      const recent = sort.key === 'active' && key === 0 ? presetSortKey(preset, 'lastExecution', context) : -Infinity;
+      return { preset, key, recent };
+    })
+    .sort((a, b) => comparePresetSortValues(a.key, b.key) * sort.direction ||
+      comparePresetSortValues(b.recent, a.recent) || a.preset.sortOrder - b.preset.sortOrder)
     .map(({ preset }) => preset);
 }

@@ -46,6 +46,7 @@
 .live-pnl .live-pnl-warning{color:#efb176}
 .live-pnl+.recent-pnl{border-top:1px solid #33483d;padding-top:10px;margin-top:5px}
 .presets-table.readable-presets th.preset-pnl-column{width:205px;min-width:205px}
+.recent-pnl-amount{font-size:12px;line-height:1.3;font-variant-numeric:tabular-nums}
 @media(max-width:760px){.robots-usdt-balance{padding:16px;gap:14px}.robots-usdt-balance>strong{margin-left:auto;font-size:23px}.robots-usdt-balance>small{margin-left:0;flex-basis:100%}}
 
 /* Robot options keep toggle headings, labels and controls on shared rows. */

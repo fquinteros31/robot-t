@@ -14,6 +14,7 @@ export class ActivationOperations {
     const versions=Object.entries(selection.confirmedReal??{}).sort(([a],[b])=>a.localeCompare(b));
     return createHash('sha256').update(JSON.stringify([
       [...new Set(selection.ids)].sort(),versions,!!selection.retryNow,selection.maxStartTime,proposalId,
+      ...(selection.strategyReviewId?[selection.strategyReviewId]:[]),
     ])).digest('hex');
   }
   private record(id:string){

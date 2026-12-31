@@ -6,6 +6,8 @@ import { CoinLink } from './CoinLink';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Bot, Environment } from '../shared/types';
 import { effectiveEntryConfig } from '../shared/config-migration';
+import { strategyLabel } from '../shared/strategies/config';
+import { strategyReasonLabel } from '../shared/strategies/transition';
 import { api } from './api';
 import { fmt, money, date, state, environmentName, Icon, Alert } from './ui-common';
 import { displayPrice, displayQuantity } from './format-number';
@@ -153,6 +155,8 @@ function HistoryCard({bot,busy,resetKey,action}:{bot:Bot;busy:boolean;resetKey:s
     {confirmDelete&&<div className="inline-confirm history-confirm"><span>¿Eliminar este registro local? No modifica órdenes ni movimientos en Binance.</span><button className="button danger" disabled={busy} onClick={()=>void action(()=>api(`/bots/${bot.id}/history`,undefined,'DELETE'),'Registro eliminado del historial.')}>Sí, eliminar</button><button className="button secondary" disabled={busy} onClick={()=>setConfirmDelete(false)}>Volver</button></div>}
     {bot.error&&<Alert>{bot.error}</Alert>}
     <details><summary>Ver detalle de la operación</summary><dl className="bot-data">
+      {bot.config.marketStrategy&&<div><dt>Familia y modo</dt><dd>{strategyLabel(bot.config.marketStrategy)} · {bot.config.loop?'Repetición':'Una compra'}</dd></div>}
+      {bot.marketStrategyState?.lastReason&&<div><dt>Última condición de entrada</dt><dd>{strategyReasonLabel(bot.marketStrategyState.lastReason)}</dd></div>}
       {bot.scheduledAt&&<div><dt>Inicio programado · Chile</dt><dd>{date(bot.scheduledAt)}</dd></div>}
       {bot.startedAt&&<div><dt>Entrada enviada · Chile</dt><dd>{date(bot.startedAt)}</dd></div>}
       <div><dt>Capital utilizado / referencia reservada</dt><dd>{money(bot.buyCost)} / {money(bot.capitalReserved)}</dd></div>

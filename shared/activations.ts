@@ -1,7 +1,10 @@
 import type { Environment, RobotPreset } from './types';
+import type { StrategyId, EntryRule } from './strategies/types';
+import { z } from 'zod';
 export interface ActivationJob {id:string;presetId:string;symbol:string;environment:Environment;status:'queued'|'running'|'completed'|'failed'|'cancelled'|'expired';createdAt:string;retryAt?:string;retryCount?:number;startDeadlineAt?:string;finishedAt?:string;error?:string;}
 export const activationPending=(job:ActivationJob)=>job.status==='queued'||job.status==='running';
-export interface ActivationSelection {ids:string[];retryNow?:true;maxStartTime?:string;confirmedReal?:Record<string,string>;}
+export interface ActivationSelection {ids:string[];retryNow?:true;maxStartTime?:string;confirmedReal?:Record<string,string>;strategyReviewId?:string;}
+export interface ActivationStrategyDetails {family:StrategyId;revision:number;expiresAt:number;capital:number;rule:EntryRule;evidenceId:string;quantity?:string}
 export interface ActivationReceiptRow {
   presetId:string;
   symbol:string;
@@ -11,6 +14,7 @@ export interface ActivationReceiptRow {
   positionId?:string;
   reasonCode?:'PREPARATION_INTERRUPTED'|'NOT_ACCEPTED';
   reason?:string;
+  strategy?:ActivationStrategyDetails;
 }
 export interface ActivationReceipt {
   version:1;
@@ -34,6 +38,20 @@ function nonEmptyText(value:unknown):string|undefined{
 function optionalText(value:unknown):string|undefined{
   return typeof value==='string'&&value?value:undefined;
 }
+
+const strategyPrice=z.string().max(80).regex(/^\d+(?:\.\d+)?(?:e-?\d+)?$/i)
+  .refine(value=>Number.isFinite(Number(value))&&Number(value)>0);
+const reboundRule={eventAt:z.number().finite(),low:strategyPrice,reference:strategyPrice,confirmationPrice:strategyPrice,
+  minReboundPct:z.number().positive(),maxChasePct:z.number().positive()};
+const activationStrategySchema=z.object({
+  family:z.enum(['range','flash-rebound','downtrend-rebound']),revision:z.number().int().nonnegative(),
+  expiresAt:z.number().int().positive(),capital:z.number().positive(),evidenceId:z.uuid(),quantity:strategyPrice.optional(),
+  rule:z.discriminatedUnion('kind',[
+    z.object({kind:z.literal('range'),floor:strategyPrice,ceiling:strategyPrice,zoneTop:strategyPrice,rearmAt:strategyPrice,breakBufferPct:z.number().positive()}),
+    z.object({kind:z.literal('flash-rebound'),...reboundRule}),
+    z.object({kind:z.literal('downtrend-rebound'),...reboundRule,requiredCloses:z.number().int(),resistance:strategyPrice}),
+  ]),
+}).refine(value=>value.family===value.rule.kind);
 
 /** M42: adaptador runtime de un trabajo de la cola; null si falta un campo crítico. */
 export function decodeActivationJob(value:unknown):ActivationJob|null{
@@ -82,6 +100,7 @@ function decodeActivationReceiptRow(value:unknown):ActivationReceiptRow|null{
   if(typeof value.state!=='string'||!ACTIVATION_RECEIPT_STATES.has(value.state))return null;
   const positionId=optionalText(value.positionId);
   const reason=optionalText(value.reason);
+  const strategy=activationStrategySchema.safeParse(value.strategy);
   return {
     presetId,symbol,activationId,
     environment:value.environment as Environment,
@@ -90,6 +109,7 @@ function decodeActivationReceiptRow(value:unknown):ActivationReceiptRow|null{
     ...(typeof value.reasonCode==='string'&&ACTIVATION_REASON_CODES.has(value.reasonCode)
       ?{reasonCode:value.reasonCode as ActivationReceiptRow['reasonCode']}:{}),
     ...(reason?{reason}:{}),
+    ...(strategy.success?{strategy:strategy.data}:{}),
   };
 }
 
@@ -138,5 +158,6 @@ export interface ActivationProposal {
   rows:Array<Pick<RobotPreset,'id'|'environment'|'config'|'updatedAt'>&{
     effectiveStart:'now'|'scheduled'|'afterSale';
     linkedSaleAlreadyCompleted?:true;
+    strategy?:ActivationStrategyDetails;
   }>;
 }

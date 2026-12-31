@@ -45,6 +45,7 @@ export class AfterSaleStarts {
     }
   }
   private source(positionId:string,preset:RobotPreset,allowSold=false){
+    if(preset.config.marketStrategy)throw new Error('Las familias de estrategia requieren una entrada inmediata revisada.');
     const position=this.store.findBot(positionId);
     if(!position)throw new Error('La compra vinculada ya no está disponible. Vuelve a seleccionar la compra manual.');
     const open=isActiveRun(position)&&!!position.exitOrder&&['NEW','PARTIALLY_FILLED'].includes(position.exitOrder.status);
@@ -54,6 +55,8 @@ export class AfterSaleStarts {
     return position;
   }
   validateSelection(preset:RobotPreset){
+    if(preset.config.marketStrategy&&(preset.afterSalePositionId||preset.afterSaleExternal||preset.afterSale))
+      throw new Error('Las familias de estrategia no admiten espera después de una venta.');
     if(preset.afterSalePositionId&&preset.afterSaleExternal)throw new Error('Selecciona una posición en seguimiento o una compra de Binance');
     if(preset.afterSalePositionId)this.source(preset.afterSalePositionId,preset,true);
     if(preset.afterSaleExternal&&!preset.config.loop)throw new Error('La espera de venta solo se permite en robots de repetición');

@@ -4,6 +4,7 @@ import { Store } from './store';
 import { D } from './rules';
 
 const prices:Record<string,string>={BTCUSDT:'64250',ETHUSDT:'2650',SOLUSDT:'148.50',BNBUSDT:'590.20'};
+const trailingSellHighKey=(orderId:number)=>'demo-trailing-high-'+orderId;
 export const demoSymbols:SymbolInfo[]=Object.keys(prices).map((symbol):SymbolInfo=>({symbol,baseAsset:symbol.slice(0,-4),quoteAsset:'USDT',status:'TRADING',isSpotTradingAllowed:true,allowTrailingStop:true,orderTypes:['STOP_LOSS','MARKET'],filters:[{filterType:'LOT_SIZE',minQty:'0.00001',maxQty:'100000',stepSize:'0.00001'},{filterType:'PRICE_FILTER',minPrice:'0.01',maxPrice:'10000000',tickSize:'0.01'},{filterType:'MIN_NOTIONAL',minNotional:'5'},{filterType:'TRAILING_DELTA',minTrailingAboveDelta:10,maxTrailingAboveDelta:2000,minTrailingBelowDelta:10,maxTrailingBelowDelta:2000}]}));
 // Deterministic test fixture: events are injected manually. No local trailing logic.
 export class Demo implements Gateway {
@@ -45,11 +46,30 @@ export class Demo implements Gateway {
   async order(_symbol:string,id:string,orderId?:number){return this.orders().find(o=>o.clientOrderId===id||orderId!==undefined&&o.orderId===orderId&&o.clientOrderId===id);}
   async openOrders(symbol:string){return this.orders().filter(o=>o.symbol===symbol&&['NEW','PARTIALLY_FILLED'].includes(o.status));}
   async orderById(symbol:string,orderId:number){return this.orders().find(o=>o.symbol===symbol&&o.orderId===orderId);}
+  observedBuyLow(order:Order){return this.store.get<string>('demo-trailing-low-'+order.orderId);}
+  observedSellHigh(order:Order){return this.store.get<string>(trailingSellHighKey(order.orderId));}
+  private observeBuyLow(order:Order,current:string){
+    if(order.side!=='BUY'||!order.trailingDelta||!['NEW','PARTIALLY_FILLED'].includes(order.status))return;
+    const previous=this.observedBuyLow(order);
+    if(previous===undefined&&D(current).lt(order.stopPrice||0))return;
+    if(previous===undefined||D(current).lt(previous))this.store.set('demo-trailing-low-'+order.orderId,current);
+  }
   async place(params:Record<string,string>){
+    // En Demo, la cotización local al aceptar un trailing SELL sin umbral
+    // es su primera observación. Las ventas con umbral esperan a que se cumpla.
+    const initialSellPrice=params.side==='SELL'&&Number(params.trailingDelta)>0&&!(Number(params.stopPrice)>0)
+      ?await this.ticker(params.symbol):undefined;
     if(await this.order(params.symbol,params.newClientOrderId))throw new Error('Orden duplicada');
     const order:Order={symbol:params.symbol,orderId:Number(this.store.db.prepare('SELECT COALESCE(MAX(json_extract(data,\'$.orderId\')),0)+1 AS id FROM demo_orders').get()!.id),clientOrderId:params.newClientOrderId,side:params.side as 'BUY'|'SELL',type:params.type,status:'NEW',origQty:params.quantity,executedQty:'0',cummulativeQuoteQty:'0',stopPrice:params.stopPrice,time:Date.now(),updateTime:Date.now()};
     if(params.trailingDelta)order.trailingDelta=Number(params.trailingDelta);
-    this.save(order,params);
+    this.store.transaction(()=>{
+      if(initialSellPrice!==undefined){
+        order.trailingTime=order.time;
+        this.store.set(trailingSellHighKey(order.orderId),initialSellPrice);
+      }
+      this.save(order,params);
+    });
+    if(order.side==='BUY'&&order.trailingDelta)this.observeBuyLow(order,await this.ticker(order.symbol));
     if(order.side==='SELL'&&order.type==='MARKET'){await this.inject(order.clientOrderId,'sell');return (await this.order(order.symbol,order.clientOrderId))!;}
     return order;
   }
@@ -70,6 +90,7 @@ export class Demo implements Gateway {
     if(event==='price'){
       if(!newPrice||!D(newPrice).isFinite()||D(newPrice).lte(0))throw new Error('Precio inválido');
       this.store.set(`demo-price-${order.symbol}`,newPrice);
+      for(const buy of this.orders())if(buy.symbol===order.symbol)this.observeBuyLow(buy,newPrice);
       await this.advanceManagedExits(order.symbol,newPrice);
       this.onEvent?.();
       return;
@@ -79,6 +100,7 @@ export class Demo implements Gateway {
     if(!['sell','sell-partial'].includes(event)&&order.side!=='BUY')throw new Error('Selecciona una orden BUY');
     const target=['partial','sell-partial'].includes(event)?D(order.origQty).div(2):D(order.origQty);const qty=target.sub(order.executedQty);if(qty.lte(0))throw new Error('Evento parcial ya aplicado');
     const p=await this.ticker(order.symbol);const quote=qty.mul(p);const commission=order.side==='BUY'?qty.mul('0.001'):quote.mul('0.001');
+    this.observeBuyLow(order,p);
     if(order.side==='BUY'){const account=await this.account();const free=account.balances.find(b=>b.asset==='USDT')?.free??'0';if(D(free).lt(quote)){order.status='REJECTED';this.save(order);this.onEvent?.();return;}}
     this.store.transaction(()=>{const id=Number(this.store.db.prepare('SELECT COALESCE(MAX(id),0)+1 AS id FROM demo_fills').get()!.id);const fill:Fill={id,orderId:order.orderId,price:p,qty:qty.toFixed(),quoteQty:quote.toFixed(),commission:commission.toFixed(),commissionAsset:order.side==='BUY'?order.symbol.slice(0,-4):'USDT',time:Date.now()};this.store.db.prepare('INSERT INTO demo_fills VALUES(?,?)').run(id,JSON.stringify(fill));order.executedQty=target.toFixed();order.cummulativeQuoteQty=D(order.cummulativeQuoteQty).add(quote).toFixed();order.status=['partial','sell-partial'].includes(event)?'PARTIALLY_FILLED':'FILLED';this.save(order);});
     this.onEvent?.();
@@ -91,7 +113,7 @@ export class Demo implements Gateway {
       if(!order||!['NEW','PARTIALLY_FILLED'].includes(order.status))continue;
       if(order.trailingDelta){
         if(order.stopPrice&&D(order.stopPrice).gt(0)&&order.trailingTime===undefined&&D(current).gt(order.stopPrice))continue;
-        const key='demo-trailing-high-'+order.orderId;
+        const key=trailingSellHighKey(order.orderId);
         const prior=this.store.get<string>(key);
         const high=prior&&D(prior).gt(current)?prior:current;
         this.store.set(key,high);

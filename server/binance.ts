@@ -145,6 +145,8 @@ export interface Gateway {
   recentTrades?(symbol:string):Promise<AccountTrade[]>;
   tradeHistorySince?(symbol:string,fromId:number):Promise<{trades:AccountTrade[];complete:boolean}>;
   trackingReference?(symbol:string,time:number):Promise<string|undefined>;
+  observedBuyLow?(order:Order):string|undefined;
+  observedSellHigh?(order:Order):string|undefined;
   openingPrice?(symbol:string,time:number):Promise<string>;
   lowPrices?(symbol:string,start:number,end:number,interval?:'1s'|'1m'|'1h'):Promise<import('../shared/types').LowPricePoint[]>;
   account():Promise<Account>;symbols():Promise<SymbolInfo[]>;symbolInfo?(symbol:string):Promise<SymbolInfo|undefined>;ticker(symbol:string):Promise<string>;
